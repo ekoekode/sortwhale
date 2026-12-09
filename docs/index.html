@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SortWhale: tidy a huge media archive</title>
+<meta name="description" content="A free, self-hosted Docker app that maps a large media archive, finds duplicates, plans a tidy-up and applies it as renames you can undo.">
+<style>
+:root{
+  --ink:#141416; --ink2:#1c1c1f; --card:#222226; --line:rgba(255,255,255,.09);
+  --text:#f2f1ee; --mute:#a9a7a0; --faint:#74726c;
+  --violet:#e0a836; --violet2:#f8d27a; --gold:#f6c453; --rose:#ff9d5c; --teal:#5fe0c2;
+  --serif: "Iowan Old Style","Palatino Linotype",Palatino,"Book Antiqua",Georgia,serif;
+  --sans: -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{background:var(--ink);color:var(--text);font-family:var(--sans);line-height:1.6;-webkit-font-smoothing:antialiased;overflow-x:hidden}
+a{color:inherit;text-decoration:none}
+img{display:block;max-width:100%}
+.wrap{max-width:1160px;margin:0 auto;padding:0 24px}
+
+/* ambient glow */
+.orb{position:absolute;border-radius:50%;filter:blur(80px);opacity:.7;pointer-events:none;animation:drift 14s ease-in-out infinite alternate;will-change:transform}
+.o1{width:520px;height:520px;background:radial-gradient(circle,#c88a12,transparent 70%);top:-120px;left:-120px}
+.o2{width:460px;height:460px;background:radial-gradient(circle,#ff9d5c,transparent 70%);top:80px;right:-140px;opacity:.28;animation-delay:-6s}
+.o3{width:420px;height:420px;background:radial-gradient(circle,#f6c453,transparent 70%);top:520px;left:38%;opacity:.14;animation-delay:-11s}
+@keyframes drift{from{transform:translate(-60px,-30px) scale(.9)}to{transform:translate(120px,90px) scale(1.3)}}
+
+/* nav */
+nav{position:sticky;top:0;z-index:50;backdrop-filter:blur(14px);background:rgba(20,20,22,.75);border-bottom:1px solid var(--line)}
+.nav{display:flex;align-items:center;gap:28px;height:64px}
+.logo{display:flex;align-items:center;gap:10px;font-family:var(--serif);font-size:22px;font-weight:600;letter-spacing:.2px}
+.logo i{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,var(--violet),var(--rose));display:grid;place-items:center;font-style:normal;font-size:17px;color:#fff;box-shadow:0 6px 20px rgba(246,196,83,.45)}
+.nav .links{display:flex;gap:26px;margin-left:auto;font-size:14.5px;color:var(--mute)}
+.nav .links a:hover{color:#fff}
+.btn{display:inline-flex;align-items:center;gap:8px;padding:12px 22px;border-radius:999px;font-weight:600;font-size:15px;border:1px solid var(--line);transition:.2s;cursor:pointer}
+.btn.pri{background:linear-gradient(135deg,var(--violet),#f6c453 55%,var(--rose));color:#231a04;border:0;box-shadow:0 10px 30px rgba(246,196,83,.38)}
+.btn.pri{position:relative;overflow:hidden}
+.btn.pri::after{content:"";position:absolute;top:0;left:-60%;width:40%;height:100%;background:linear-gradient(100deg,transparent,rgba(255,255,255,.55),transparent);transform:skewX(-20deg);animation:shine 4.5s ease-in-out infinite}
+@keyframes shine{0%,60%{left:-60%}100%{left:130%}}
+.btn.pri:hover{transform:translateY(-4px) scale(1.04);box-shadow:0 22px 50px rgba(246,196,83,.65)}
+.btn.ghost{background:rgba(255,255,255,.04)}
+.btn.ghost:hover{background:rgba(255,255,255,.09)}
+.nav .btn{padding:9px 18px;font-size:14px}
+
+/* hero */
+.hero{position:relative;padding:92px 0 40px;text-align:center;overflow:hidden}
+.eyebrow{display:inline-flex;gap:8px;align-items:center;padding:6px 14px;border:1px solid var(--line);border-radius:999px;font-size:13px;color:var(--violet2);background:rgba(246,196,83,.08)}
+.eyebrow b{width:7px;height:7px;border-radius:50%;background:var(--teal);box-shadow:0 0 10px var(--teal)}
+h1{font-family:var(--serif);font-weight:600;font-size:clamp(40px,7vw,84px);line-height:1.04;letter-spacing:-1.5px;margin:24px auto 22px;max-width:15ch}
+h1 em{font-style:italic;background:linear-gradient(100deg,var(--violet2),var(--rose),var(--gold),var(--violet2));background-size:250% 100%;animation:sheen 6s linear infinite;-webkit-background-clip:text;background-clip:text;color:transparent}
+@keyframes sheen{to{background-position:250% 0}}
+.lead{font-size:clamp(17px,2vw,21px);color:var(--mute);max-width:640px;margin:0 auto 34px}
+.cta{display:flex;gap:14px;justify-content:center;flex-wrap:wrap}
+.trust{display:flex;gap:10px 26px;justify-content:center;flex-wrap:wrap;margin-top:26px;font-size:13.5px;color:var(--faint)}
+.trust span::before{content:"✦";color:var(--gold);margin-right:8px}
+
+.stage{position:relative;margin:64px auto 0;max-width:1060px;perspective:1100px}
+.win{border-radius:16px;overflow:hidden;border:1px solid var(--line);background:#1b1b1e;box-shadow:0 40px 120px rgba(0,0,0,.65),0 0 0 1px rgba(255,255,255,.04),0 0 120px rgba(246,196,83,.25);transition:transform .15s ease-out;transform-style:preserve-3d;will-change:transform}
+.win .bar{display:flex;gap:7px;align-items:center;padding:11px 14px;background:#2a2a2e80;border-bottom:1px solid var(--line)}
+.win .bar i{width:11px;height:11px;border-radius:50%;background:#ff5f57}
+.win .bar i:nth-child(2){background:#febc2e}.win .bar i:nth-child(3){background:#28c840}
+.win img{width:100%}
+.chip{position:absolute;padding:12px 18px;border-radius:14px;background:rgba(34,32,28,.93);border:1px solid rgba(246,196,83,.45);backdrop-filter:blur(10px);font-size:14px;box-shadow:0 24px 60px rgba(0,0,0,.6),0 0 30px rgba(246,196,83,.25);animation:bob 5s ease-in-out infinite;transform:translateZ(80px);will-change:transform}
+.chip b{display:block;font-size:12px;color:var(--mute);font-weight:500}
+.chip.a{left:-34px;top:22%;} .chip.b{right:-30px;top:48%;animation-delay:-2s} .chip.c{left:6%;bottom:-22px;animation-delay:-4s}
+@keyframes bob{0%,100%{translate:0 0;rotate:-1.5deg}50%{translate:0 -22px;rotate:1.5deg}}
+
+/* band */
+.band{border-block:1px solid var(--line);background:linear-gradient(180deg,rgba(255,255,255,.02),transparent);margin-top:100px}
+.band .wrap{display:grid;grid-template-columns:repeat(4,1fr);gap:20px;padding-block:38px;text-align:center}
+.band strong{display:block;font-family:var(--serif);font-size:clamp(22px,2.5vw,32px);white-space:nowrap;font-weight:600;background:linear-gradient(120deg,#fff,var(--violet2));-webkit-background-clip:text;background-clip:text;color:transparent}
+.band span{font-size:14px;color:var(--mute)}
+
+/* sections */
+section{position:relative;padding:112px 0}
+.tag{font-size:13px;letter-spacing:.16em;text-transform:uppercase;color:var(--violet2);font-weight:600}
+h2{font-family:var(--serif);font-weight:600;font-size:clamp(32px,4.4vw,54px);line-height:1.1;letter-spacing:-.8px;margin:14px 0 18px}
+p.sub{color:var(--mute);font-size:18px;max-width:560px}
+.split{display:grid;grid-template-columns:1fr 1.25fr;gap:64px;align-items:center}
+.split.flip{grid-template-columns:1.25fr 1fr}
+.split.flip .copy{order:2}
+ul.tick{list-style:none;margin-top:26px;display:grid;gap:14px}
+ul.tick li{display:flex;gap:12px;color:#dedcd5;font-size:16.5px}
+ul.tick li::before{content:"";flex:none;width:20px;height:20px;margin-top:3px;border-radius:50%;background:radial-gradient(circle at 35% 30%,var(--violet2),var(--violet));box-shadow:0 0 14px rgba(246,196,83,.55)}
+.shot{border-radius:14px;overflow:hidden;border:1px solid var(--line);background:#1b1b1e;box-shadow:0 30px 80px rgba(0,0,0,.55),0 0 90px rgba(246,196,83,.16)}
+.shot img{width:100%}
+.shot.tilt{transform:perspective(1200px) rotateY(var(--ry,-12deg)) rotateX(var(--rx,3deg)) scale(var(--sc,1));transition:transform .18s ease-out,box-shadow .3s;will-change:transform;box-shadow:calc(var(--ry,-12deg) * -2.2) 40px 90px rgba(0,0,0,.65),0 0 110px rgba(246,196,83,.26)}
+
+/* phone trio */
+.trio{display:grid;grid-template-columns:repeat(3,1fr);gap:26px;margin-top:56px}
+.ph{background:var(--card);border:1px solid var(--line);border-radius:22px;padding:14px 14px 22px;transition:.3s}
+.ph{transform-style:preserve-3d;will-change:transform}
+.ph:hover{border-color:rgba(246,196,83,.6);box-shadow:0 40px 90px rgba(246,196,83,.3)}
+.ph .img{border-radius:14px;overflow:hidden;height:420px;background:#1b1b1e}
+.ph .img img{width:100%;height:100%;object-fit:cover;object-position:top}
+.ph h3{font-family:var(--serif);font-size:23px;margin:20px 8px 6px}
+.ph p{color:var(--mute);font-size:15px;margin:0 8px}
+
+/* chips */
+.kinds{display:flex;flex-wrap:wrap;gap:10px;margin-top:28px}
+.kinds span{padding:9px 16px;border-radius:999px;border:1px solid var(--line);background:rgba(255,255,255,.04);font-size:14.5px;color:#dcdaf0}
+.kinds span:nth-child(3n+1){border-color:rgba(246,196,83,.45)}
+.kinds span:nth-child(3n+2){border-color:rgba(242,196,109,.4)}
+.kinds span:nth-child(3n){border-color:rgba(95,224,194,.4)}
+
+/* grid */
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:18px;margin-top:56px}
+.fc{padding:26px 22px;border-radius:18px;background:var(--card);border:1px solid var(--line);transition:.25s;position:relative;overflow:hidden}
+.fc{will-change:transform}
+.fc:hover{border-color:rgba(246,196,83,.6);box-shadow:0 30px 70px rgba(246,196,83,.2)}
+.fc::after{content:"";position:absolute;inset:auto -30% -60% auto;width:160px;height:160px;border-radius:50%;background:radial-gradient(circle,rgba(246,196,83,.22),transparent 70%)}
+.fc .ic{width:44px;height:44px;border-radius:12px;display:grid;place-items:center;font-size:21px;margin-bottom:16px;background:rgba(246,196,83,.14);border:1px solid rgba(246,196,83,.3)}
+.fc:nth-child(4n+2) .ic{background:rgba(242,196,109,.12);border-color:rgba(242,196,109,.32)}
+.fc:nth-child(4n+3) .ic{background:rgba(95,224,194,.12);border-color:rgba(95,224,194,.3)}
+.fc:nth-child(4n) .ic{background:rgba(255,126,182,.12);border-color:rgba(255,126,182,.3)}
+.fc h3{font-family:var(--serif);font-size:20px;margin-bottom:8px}
+.fc p{color:var(--mute);font-size:14.5px}
+
+/* gallery */
+.gal{display:flex;gap:20px;overflow-x:auto;padding:10px 24px 30px;margin:48px -24px 0;scroll-snap-type:x mandatory;scrollbar-width:thin;scrollbar-color:#4a463a transparent}
+.gal figure{flex:none;width:min(560px,82vw);scroll-snap-align:start;border-radius:16px;overflow:hidden;border:1px solid var(--line);background:var(--card)}
+.gal figure.tall{width:min(300px,70vw)}
+.gal img{width:100%;height:340px;object-fit:cover;object-position:top}
+.gal figure.tall img{height:340px}
+.gal figcaption{padding:14px 18px;font-size:14px;color:var(--mute)}
+
+/* install */
+.install{background:linear-gradient(180deg,transparent,rgba(246,196,83,.07),transparent)}
+.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:22px;margin-top:50px;counter-reset:s}
+.step{padding:28px;border-radius:18px;background:var(--card);border:1px solid var(--line);counter-increment:s}
+.step::before{content:counter(s);display:grid;place-items:center;width:38px;height:38px;border-radius:50%;background:linear-gradient(135deg,var(--violet),var(--rose));font-weight:700;margin-bottom:16px;color:#231a04}
+.step h3{font-family:var(--serif);font-size:21px;margin-bottom:8px}
+.step p{color:var(--mute);font-size:15px}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;background:rgba(255,255,255,.07);padding:2px 7px;border-radius:6px;color:var(--violet2)}
+.private{margin-top:72px;padding:40px;border-radius:24px;border:1px solid rgba(95,224,194,.28);background:linear-gradient(135deg,rgba(95,224,194,.08),rgba(246,196,83,.06));display:grid;grid-template-columns:auto 1fr;gap:28px;align-items:center}
+.private .lock{font-size:46px}
+.private h3{font-family:var(--serif);font-size:26px;margin-bottom:6px}
+.private p{color:var(--mute)}
+
+footer{border-top:1px solid var(--line);padding:46px 0;color:var(--faint);font-size:14px}
+footer .wrap{display:flex;gap:20px;flex-wrap:wrap;justify-content:space-between;align-items:center}
+
+/* reveal */
+.rv{opacity:0;transform:perspective(900px) translateY(70px) rotateX(14deg) scale(.94);transition:opacity .9s ease,transform 1s cubic-bezier(.2,.8,.2,1)}
+.rv.in{opacity:1;transform:none}
+#progress{position:fixed;top:0;left:0;height:3px;width:100%;transform-origin:left;transform:scaleX(0);background:linear-gradient(90deg,var(--violet),var(--rose),var(--gold));z-index:60}
+@media (prefers-reduced-motion:reduce){.rv{opacity:1;transform:none;transition:none}.orb,.chip{animation:none}html{scroll-behavior:auto}}
+
+@media (max-width:940px){
+  .split,.split.flip{grid-template-columns:1fr;gap:38px}.split.flip .copy{order:0}
+  .grid{grid-template-columns:repeat(2,1fr)}.trio,.steps{grid-template-columns:1fr}
+  .band .wrap{grid-template-columns:repeat(2,1fr)}
+  .chip{display:none}.nav .links{display:none}.nav .btn{margin-left:auto}
+  .shot.tilt,.flip .shot.tilt{transform:none}.private{grid-template-columns:1fr}
+}
+@media (max-width:560px){.grid{grid-template-columns:1fr}section{padding:76px 0}.hero{padding-top:60px}}
+</style>
+</head>
+<body>
+<div id="progress"></div>
+<nav><div class="wrap nav">
+  <a class="logo" href="#top"><i>🐳</i>SortWhale</a>
+  <div class="links"><a href="#see">See</a><a href="#plan">Plan</a><a href="#apply">Apply</a><a href="#install">Install</a></div>
+  <a class="btn pri" href="https://github.com/ekoekode/sortwhale">GitHub</a>
+</div></nav>
+
+<header class="hero" id="top">
+  <div class="orb o1"></div><div class="orb o2"></div><div class="orb o3"></div>
+  <div class="wrap" style="position:relative">
+    <span class="eyebrow"><b></b>Free, self-hosted, runs in Docker</span>
+    <h1>A whale of an archive. <em>Sorted.</em></h1>
+    <p class="lead">Years of footage, old drives and copies of copies. SortWhale maps it, finds the duplicates, lets you plan a clean layout, then renames it into place only when you say so.</p>
+    <div class="cta"><a class="btn pri" href="https://github.com/ekoekode/sortwhale">Get SortWhale</a><a class="btn ghost" href="#see">Take a look ↓</a></div>
+    <div class="trust"><span>MIT licensed</span><span>Nothing leaves your machine</span><span>Nothing is deleted</span><span>Early release</span></div>
+    <div class="stage">
+      <div class="win" id="tilt"><div class="bar"><i></i><i></i><i></i></div><img src="img/sunburst.jpg" alt="SortWhale showing an archive as a sunburst with a folder list"></div>
+      <div class="chip a"><b>Duplicates</b>Found by sampling, proven on request</div>
+      <div class="chip b"><b>Plan first</b>See every move before it happens</div>
+      <div class="chip c"><b>Read-only</b>Until you decide otherwise</div>
+    </div>
+  </div>
+</header>
+
+<div class="band"><div class="wrap">
+  <div class="rv"><strong>Rename only</strong><span>no copy, delete or overwrite</span></div>
+  <div class="rv"><strong>Undo</strong><span>any run, move by move</span></div>
+  <div class="rv"><strong>Docker</strong><span>server, NAS or laptop</span></div>
+  <div class="rv"><strong>Free</strong><span>open source</span></div>
+</div></div>
+
+<section id="see"><div class="wrap split"><div class="copy rv"><div class="tag">See</div><h2>Watch it fill in.</h2><p class="sub">A first scan of a big archive takes hours. The folder map grows while it runs, so you learn something straight away.</p><ul class="tick"><li>Treemap and sunburst of where the space goes</li><li>Pause and resume</li><li>Search, filter and group by type, year or month</li></ul></div><div class="rv"><div class="shot tilt"><img src="img/live-map.jpg" alt="A scan in progress with a live folder map" loading="lazy"></div></div></div></section>
+<section id="dupes"><div class="wrap split flip"><div class="rv"><div class="shot tilt"><img src="img/duplicates.jpg" alt="The duplicates screen" loading="lazy"></div></div><div class="copy rv"><div class="tag">Find</div><h2>Copies of copies.</h2><p class="sub">Likely duplicates are found by reading small samples, so even very large files are quick to compare.</p><ul class="tick"><li>See how much space each set would free</li><li>Choose which copy to keep</li><li>Compare every byte before you trust a match</li></ul></div></div></section>
+<section id="plan"><div class="wrap split"><div class="copy rv"><div class="tag">Plan</div><h2>Try it before you move it.</h2><p class="sub">SortWhale suggests a layout. Change it, branch it, and compare it with what you have now.</p><ul class="tick"><li>New size and deleted size up front</li><li>Every move listed, old path and new</li><li>Nothing changes on disk while you plan</li></ul></div><div class="rv"><div class="shot tilt"><img src="img/diff.jpg" alt="A diff between the current archive and a plan" loading="lazy"></div></div></div></section>
+<section id="apply"><div class="wrap split flip"><div class="rv"><div class="shot tilt"><img src="img/apply.jpg" alt="The apply screen before a run" loading="lazy"></div></div><div class="copy rv"><div class="tag">Apply</div><h2>Carefully, and reversibly.</h2><p class="sub">A dry run checks the disk against the index. Only then can a run start, and only if you allowed moves.</p><ul class="tick"><li>"Deleted" files go to a folder, not away</li><li>Stops rather than overwrite</li><li>Pause, verify or undo</li></ul></div></div></section>
+<section id="features" style="padding-top:20px"><div class="wrap"><div class="rv" style="text-align:center;max-width:720px;margin:0 auto"><div class="tag">And more</div><h2>Built to be careful.</h2></div><div class="grid"><div class="fc rv"><div class="ic">🎞️</div><h3>Knows your projects</h3><p>Reads Premiere and Final Cut XML, and warns before a move breaks a media link.</p></div><div class="fc rv"><div class="ic">🌿</div><h3>Plans and branches</h3><p>Try two layouts side by side. Nothing on disk changes until you apply.</p></div><div class="fc rv"><div class="ic">🐢</div><h3>Stays out of the way</h3><p>Slows or pauses when the machine is busy, and resumes by itself.</p></div><div class="fc rv"><div class="ic">🔒</div><h3>Read-only by default</h3><p>The archive is mounted read-only until you deliberately allow moves.</p></div><div class="fc rv"><div class="ic">↩️</div><h3>Undo</h3><p>Every move is logged and checked, so a run can be paused, verified or reversed.</p></div><div class="fc rv"><div class="ic">📦</div><h3>One small program</h3><p>Written in Rust. An empty image with one static binary.</p></div><div class="fc rv"><div class="ic">🤖</div><h3>Claude, if you want</h3><p>Claude Code can suggest changes on a branch. It cannot touch files.</p></div><div class="fc rv"><div class="ic">🏠</div><h3>Yours only</h3><p>No account, no cloud, no tracking. Password and HTTPS on your network.</p></div></div></div></section>
+<section class="install" id="install"><div class="wrap">
+  <div class="rv" style="text-align:center;max-width:720px;margin:0 auto"><div class="tag">Get started</div><h2>Three commands.</h2><p class="sub" style="margin:0 auto">You need Docker with Compose, and openssl.</p></div>
+  <div class="steps">
+    <div class="step rv"><h3>Get it</h3><p><code>git clone https://github.com/ekoekode/sortwhale</code></p></div>
+    <div class="step rv"><h3>Point it at a folder</h3><p><code>cd sortwhale &amp;&amp; ./setup.sh /path/to/folder</code></p></div>
+    <div class="step rv"><h3>Start</h3><p><code>docker compose up -d --build</code></p></div>
+  </div>
+  <div class="cta rv" style="margin-top:44px"><a class="btn pri" href="https://github.com/ekoekode/sortwhale">Get it on GitHub</a><a class="btn ghost" href="https://github.com/ekoekode/sortwhale#readme">Read the guide</a></div>
+  <div class="private rv"><div class="lock">⚠️</div><div><h3>Early software. Keep a backup.</h3><p>SortWhale has not had an independent security review. Take a snapshot before moving files, and do not expose it to the internet.</p></div></div>
+</div></section>
+
+<footer><div class="wrap"><span class="logo" style="font-size:18px"><i style="width:24px;height:24px;font-size:14px">🐳</i>SortWhale</span><span>Free and open source, MIT licensed. Screenshots show made-up files.</span><span><a href="https://github.com/ekoekode/sortwhale">GitHub</a> · <a href="#top">Back to top ↑</a></span></div></footer>
+<script>
+  var reduce = matchMedia('(prefers-reduced-motion:reduce)').matches;
+  var io = new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target);var n=e.target.querySelector('[data-count]');if(n)count(n)}})},{threshold:.12});
+  document.querySelectorAll('.rv').forEach(function(el,i){el.style.transitionDelay=(i%4)*90+'ms';io.observe(el)});
+
+  /* numbers count up when they appear */
+  function count(el){
+    if(reduce||el.dataset.done)return; el.dataset.done=1;
+    var to=+el.dataset.count,t0=performance.now(),dur=1400;
+    (function step(t){var k=Math.min(1,(t-t0)/dur),e=1-Math.pow(1-k,3);el.textContent=Math.round(to*e).toLocaleString('en-US');if(k<1)requestAnimationFrame(step)})(t0);
+  }
+
+  if(!reduce){
+    /* mouse tilt: the hero window, the cards and the phone frames lean toward the pointer */
+    function tilt(el,mx,my,lift){
+      el.addEventListener('mousemove',function(e){var r=el.getBoundingClientRect(),x=(e.clientX-r.left)/r.width-.5,y=(e.clientY-r.top)/r.height-.5;
+        el.style.transition='transform .08s';el.style.transform='perspective(900px) rotateY('+(x*mx)+'deg) rotateX('+(-y*my)+'deg) translateY('+lift+'px) scale(1.03)'});
+      el.addEventListener('mouseleave',function(){el.style.transition='transform .5s';el.style.transform=''});
+    }
+    var win=document.getElementById('tilt'),stage=win.parentElement,chips=[].slice.call(document.querySelectorAll('.chip'));
+    stage.addEventListener('mousemove',function(e){var r=stage.getBoundingClientRect(),x=(e.clientX-r.left)/r.width-.5,y=(e.clientY-r.top)/r.height-.5;
+      win.style.transform='rotateY('+(x*18)+'deg) rotateX('+(-y*12)+'deg)';
+      chips.forEach(function(c,i){var d=(i+1)*22;c.style.marginLeft=(-x*d)+'px';c.style.marginTop=(-y*d)+'px'})});
+    stage.addEventListener('mouseleave',function(){win.style.transform='';chips.forEach(function(c){c.style.marginLeft=c.style.marginTop=''})});
+    document.querySelectorAll('.ph').forEach(function(el){tilt(el,16,12,-10)});
+    document.querySelectorAll('.fc').forEach(function(el){tilt(el,14,12,-6)});
+
+    /* scroll: screenshots swing from tilted to flat as they reach the middle, the lights drift, and a bar tracks the page */
+    var shots=[].slice.call(document.querySelectorAll('.shot.tilt')),orbs=[].slice.call(document.querySelectorAll('.orb')),bar=document.getElementById('progress'),ticking=false;
+    function frame(){
+      var vh=innerHeight,y=scrollY;
+      shots.forEach(function(el){var r=el.getBoundingClientRect(),p=Math.max(-1,Math.min(1,(r.top+r.height/2-vh/2)/(vh*.7))),flip=el.closest('.flip')?-1:1;
+        el.style.setProperty('--ry',(flip*-(4+Math.abs(p)*16)*(p<0?-1:1)*(p<0?-1:1))+'deg');
+        el.style.setProperty('--rx',(p*10)+'deg');el.style.setProperty('--sc',(1-Math.abs(p)*.06));});
+      orbs.forEach(function(o,i){o.style.top=(['-120px','80px','520px'][i]);o.style.translate='0 '+(y*(.18+i*.08))+'px'});
+      bar.style.transform='scaleX('+(y/Math.max(1,document.body.scrollHeight-vh))+')';
+      ticking=false;
+    }
+    addEventListener('scroll',function(){if(!ticking){ticking=true;requestAnimationFrame(frame)}},{passive:true});
+    addEventListener('resize',frame);frame();
+  } else {
+    document.querySelectorAll('[data-count]').forEach(function(n){n.textContent=(+n.dataset.count).toLocaleString('en-US')});
+  }
+</script>
+</body>
+</html>

@@ -1,0 +1,64 @@
+# 🐳 SortWhale
+
+Index a large media archive, see where the space goes, plan a tidy-up, and apply it as plain
+renames you can undo. A single Rust program in a Docker container, with a web page.
+
+**Status: early.** It has not had an independent security review. Keep backups.
+
+- Folder map that fills in while the first scan runs
+- Likely duplicates found by sampling, with a full comparison on request
+- Premiere (`.prproj`) and Final Cut XML (`.fcpxml`) projects read, so moves do not silently
+  break media links
+- Plans and branches: try layouts side by side without touching a file
+- Apply: dry run, pause, resume, verify, undo. Renames only; nothing is deleted or overwritten
+- Eases off when the machine is busy
+
+## Quick start
+Needs Docker with Compose, and `openssl`.
+
+```sh
+git clone https://github.com/ekoekode/sortwhale
+cd sortwhale
+./setup.sh /path/to/your/folder                  # only this machine
+./setup.sh /path/to/your/folder 192.168.1.10     # or: this machine's address on your network
+docker compose up -d --build
+```
+
+Open the address `setup.sh` prints and sign in with the password in `secrets/password`. The browser
+warns once about the self-made certificate. Then Index → Start.
+
+Do not expose the port to the internet. From outside your network, use a VPN.
+
+The folder must be readable by the user who ran `setup.sh`. Folders on other disks mounted inside
+it are skipped.
+
+## Moving files
+The archive is mounted read-only, so Apply can only check. To let it move files: take a snapshot or
+backup, remove `:ro` from the archive line in `compose.yaml`, add `--allow-moves` to the command,
+and `docker compose up -d`. Put both back afterwards.
+
+## Updating
+```sh
+git pull
+docker compose up -d --build
+```
+The index, password and certificate stay in `state/` and `secrets/`.
+
+## Claude access (optional)
+Lets Claude Code read a redacted copy of the index and queue plan changes on a branch for you to
+review. It has no request that touches files. Make a key (`openssl rand -hex 32 > secrets/claude.key`),
+add `--claude-key-file /secrets/claude.key` to the command, then on a Mac with the program built:
+
+```sh
+security add-generic-password -s sortwhale-claude -a claude -w
+claude mcp add sortwhale -- /path/to/sortwhale mcp https://ADDRESS:8765 --ca secrets/cert.pem
+```
+
+## Development
+```sh
+cargo test
+```
+The page in `web/` is built into the program.
+
+## Licence
+MIT. See [SECURITY.md](SECURITY.md) for what is protected and what is not.

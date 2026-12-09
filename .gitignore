@@ -1,0 +1,8 @@
+target/
+state/
+secrets/
+.env
+*.db
+*.db-journal
+*.bak
+.DS_Store

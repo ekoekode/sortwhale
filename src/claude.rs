@@ -1,0 +1,321 @@
+//! What Claude may do, and nothing more: read a redacted copy of the index with SQL, and
+//! queue changes to the plan on its own branch. Private items are not in the copy. Claude's
+//! login reaches only these requests, and never real files.
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::limits::Limit;
+use rusqlite::types::ValueRef;
+use rusqlite::{params, Connection, OpenFlags};
+use serde_json::{json, Value};
+
+use crate::browse::{name, raw};
+use crate::plan::{edit, Edit, Model, CLAUDE};
+use crate::Result;
+
+const MOST_ROWS: usize = 200;
+const MOST_BYTES: usize = 2_000_000; // in one reply: the server has little memory
+const MOST_MATCHES: usize = 200_000;
+const PATIENCE: Duration = Duration::from_secs(30);
+
+pub fn copy_path(database: &Path) -> PathBuf {
+    let mut p = database.as_os_str().to_owned();
+    p.push(".claude");
+    PathBuf::from(p)
+}
+
+/// Count every change to decisions, so the copy is rebuilt only when something moved on.
+pub fn prepare(con: &Connection) -> Result<()> {
+    for event in ["INSERT", "UPDATE", "DELETE"] {
+        con.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS edits_{event} AFTER {event} ON decisions BEGIN
+               INSERT OR REPLACE INTO meta VALUES ('edits',
+                 COALESCE((SELECT value FROM meta WHERE key='edits'),0)+1);
+             END;"
+        ))?;
+    }
+    Ok(())
+}
+
+/// Bring the redacted copy up to date. It is built beside the old one and swapped in.
+pub fn refresh(model: &Model, database: &Path) -> Result<()> {
+    model.refresh()?;
+    let stamp = format!("{:?} {} {:?}", model.meta("generation")?, model.open_line()?, model.meta("edits")?);
+    let target = copy_path(database);
+    if target.exists() && model.meta("copied")?.as_deref() == Some(&stamp) {
+        return Ok(());
+    }
+    let mut new = target.clone().into_os_string();
+    new.push(".new");
+    let new = PathBuf::from(new);
+    let _ = fs::remove_file(&new);
+    OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
+    let con = model.con;
+    con.execute("ATTACH DATABASE ?1 AS red", [new.to_str().ok_or("Database path")?])?;
+    let built = fill(model);
+    con.execute_batch("DETACH DATABASE red")?;
+    built?;
+    fs::rename(&new, &target)?;
+    model.set_meta("copied", &stamp)
+}
+
+fn fill(model: &Model) -> Result<()> {
+    let con = model.con;
+    let said = model.rows(model.open_line()?)?;
+    let yours: HashSet<i64> = said.iter().filter(|(_, v)| v.1 == "user").map(|(k, _)| k.0).collect();
+    let t = con.unchecked_transaction()?;
+    t.execute_batch(
+        "CREATE TABLE red.files (id INTEGER PRIMARY KEY, path TEXT, planned TEXT, kind TEXT,
+         size INTEGER, modified TEXT, categories TEXT, delete_marked INTEGER, score INTEGER,
+         reason TEXT, note TEXT, verified INTEGER, locked INTEGER, hash TEXT)",
+    )?;
+    {
+        let mut q = t.prepare(
+            "SELECT n.id,n.path,e.vpath,e.isdir,e.size,
+             strftime('%Y-%m-%d',e.mtime,'unixepoch','localtime'),e.cats,e.dele,e.score,e.ver,n.sample_hash
+             FROM eff e JOIN nodes n ON n.id=e.id WHERE e.priv=0 AND n.parent_id IS NOT NULL",
+        )?;
+        let mut put = t.prepare("INSERT INTO red.files VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)")?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let text = |field: &str| said.get(&(id, field.to_string())).map(|s| s.0.clone());
+            put.execute(params![
+                id,
+                name(&r.get::<_, Vec<u8>>(1)?),
+                name(&r.get::<_, Vec<u8>>(2)?),
+                if r.get::<_, bool>(3)? { "dir" } else { "file" },
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, bool>(7)?,
+                r.get::<_, Option<i64>>(8)?,
+                text("reason"),
+                text("note"),
+                r.get::<_, bool>(9)?,
+                yours.contains(&id),
+                r.get::<_, Option<String>>(10)?,
+            ])?;
+        }
+    }
+    t.commit()?;
+    Ok(())
+}
+
+/// A connection that can only read the redacted copy.
+fn reader(database: &Path) -> Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let con = Connection::open_with_flags(copy_path(database), flags)?;
+    con.set_limit(Limit::SQLITE_LIMIT_LENGTH, 1_000_000)?;
+    con.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
+    con.authorizer(Some(|c: AuthContext| match c.action {
+        AuthAction::Select | AuthAction::Read { .. } | AuthAction::Function { .. } | AuthAction::Recursive => {
+            Authorization::Allow
+        }
+        _ => Authorization::Deny,
+    }));
+    let started = Instant::now();
+    con.progress_handler(10_000, Some(move || started.elapsed() > PATIENCE));
+    Ok(con)
+}
+
+pub fn query(database: &Path, sql: &str) -> Result<Value> {
+    let con = reader(database)?;
+    let mut q = con.prepare(sql)?;
+    let columns: Vec<String> = q.column_names().into_iter().map(String::from).collect();
+    let mut rows = q.query([])?;
+    let (mut out, mut bytes, mut truncated) = (Vec::new(), 0, false);
+    while let Some(r) = rows.next()? {
+        if out.len() == MOST_ROWS || bytes > MOST_BYTES {
+            truncated = true;
+            break;
+        }
+        let mut row = Vec::new();
+        for i in 0..columns.len() {
+            row.push(match r.get_ref(i)? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(n) => n.into(),
+                ValueRef::Real(n) => n.into(),
+                ValueRef::Text(t) | ValueRef::Blob(t) => {
+                    bytes += t.len();
+                    String::from_utf8_lossy(t).into_owned().into()
+                }
+            });
+        }
+        out.push(Value::Array(row));
+    }
+    Ok(json!({ "columns": columns, "rows": out, "truncated": truncated }))
+}
+
+/// (id, path) of the rows a WHERE clause picks.
+pub fn matching(database: &Path, clause: &str) -> Result<Vec<(i64, String)>> {
+    let con = reader(database)?;
+    let mut q = con.prepare(&format!("SELECT id,path FROM files WHERE {clause}"))?;
+    let mut rows = q.query([])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        if out.len() == MOST_MATCHES {
+            return Err("More than 200,000 matches; narrow the filter".into());
+        }
+        out.push((r.get(0)?, r.get(1)?));
+    }
+    Ok(out)
+}
+
+/// Edit the plan for the matched rows; previews unless `apply`.
+pub fn change(model: &Model, rows: &[(i64, String)], a: &Value) -> Result<Value> {
+    model.refresh()?;
+    let action = a["action"].as_str().unwrap_or("");
+    let label: String = a["label"].as_str().unwrap_or("Claude").chars().take(200).collect();
+    let value = a["value"].as_str().map(String::from).or_else(|| a["value"].as_i64().map(|n| n.to_string()));
+    let apply = a["apply"] == true;
+    let paths: HashSet<&str> = rows.iter().map(|r| r.1.as_str()).collect();
+    // a selected folder already carries its contents when it moves
+    let covered = |mut path: &str| {
+        while let Some((above, _)) = path.rsplit_once('/') {
+            if paths.contains(above) {
+                return true;
+            }
+            path = above;
+        }
+        false
+    };
+    let all: Vec<i64> = rows.iter().map(|r| r.0).collect();
+    let outermost: Vec<i64> = rows.iter().filter(|r| !covered(&r.1)).map(|r| r.0).collect();
+    let mut matched = all.len();
+    let edits: Vec<Edit> = match action {
+        "accept_move" | "reject_move" => {
+            let own: HashSet<i64> = model.id_list("SELECT node_id FROM proposals", &[])?.into_iter().collect();
+            let ids: Vec<i64> =
+                rows.iter().filter(|r| own.contains(&r.0) || !covered(&r.1)).map(|r| r.0).collect();
+            matched = ids.len();
+            if action == "accept_move" { model.accept_edits(&ids)? } else { model.reject_edits(&ids)? }
+        }
+        "move" | "rename" => {
+            let value = value.ok_or("move and rename need a value")?;
+            matched = outermost.len();
+            let (into, rename) = if action == "move" { (value.as_str(), None) } else { ("", Some(raw(&value))) };
+            model.move_edits(&outermost, &[], &raw(into), rename.as_deref())?
+        }
+        "mark_delete" | "keep" => {
+            let mark = if action == "keep" { "0" } else { "1" };
+            all.iter().map(|&i| edit(i, "delete", Some(mark))).collect()
+        }
+        "score" => {
+            let reason = a["reason"].as_str().filter(|r| !r.is_empty());
+            let score = value.filter(|v| v.parse::<u8>().is_ok_and(|n| (1..=10).contains(&n)));
+            let (Some(score), Some(reason)) = (score, reason) else {
+                return Err("score needs a value from 1 to 10 and a reason".into());
+            };
+            all.iter()
+                .flat_map(|&i| [edit(i, "score", Some(&score)), edit(i, "reason", Some(reason))])
+                .collect()
+        }
+        "note" => all.iter().map(|&i| edit(i, "note", value.as_deref())).collect(),
+        _ => return Err("Unknown action".into()),
+    };
+    let done = model.apply_as(CLAUDE, &label, &edits, &HashMap::new(), !apply)?;
+    let mut out = json!({ "changes": done.changes, "locked": done.locked, "matched": matched, "applied": apply });
+    if let Some(branch) = done.branch {
+        out["branch"] = branch.into();
+    }
+    Ok(out)
+}
+
+/// Suggested moves and editing projects, leaving out private items.
+pub fn suggestions(model: &Model, project: &str) -> Result<Value> {
+    model.refresh()?;
+    let con = model.con;
+    let mut visible = con.prepare("SELECT n.path FROM eff e JOIN nodes n ON n.id=e.id WHERE e.id=?1 AND e.priv=0")?;
+    let mut path_of = |id: i64| -> Result<Option<String>> {
+        let mut rows = visible.query([id])?;
+        Ok(match rows.next()? {
+            Some(r) => Some(name(&r.get::<_, Vec<u8>>(0)?)),
+            None => None,
+        })
+    };
+    let split: HashSet<i64> = model.broken()?.iter().filter_map(|b| b["clip_id"].as_i64()).collect();
+    let groups: Vec<(i64, String, String)> = con
+        .prepare("SELECT id,name,status FROM groups")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let wanted = project.to_lowercase();
+    let mut found = Vec::new();
+    let mut members = con.prepare("SELECT node_id,role FROM members WHERE group_id=?1")?;
+    for (id, title, status) in groups {
+        if found.len() == if project.is_empty() { MOST_ROWS } else { 5 } {
+            break;
+        }
+        let all: Vec<(i64, String)> =
+            members.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let (mut files, mut projects, mut parted, mut hidden) = (Vec::new(), String::new(), 0, false);
+        for (node, role) in all {
+            match path_of(node)? {
+                None => hidden |= role == "project", // a private project: say nothing about it
+                Some(path) => {
+                    if role == "project" {
+                        projects += &path.to_lowercase();
+                        projects.push(' ');
+                    }
+                    parted += usize::from(split.contains(&node));
+                    files.push(json!({ "id": node, "path": path, "role": role, "split": split.contains(&node) }));
+                }
+            }
+        }
+        if hidden || files.is_empty() || !projects.contains(&wanted) {
+            continue;
+        }
+        let listed = if project.is_empty() {
+            json!(files.len())
+        } else {
+            json!(files.into_iter().take(2000).collect::<Vec<_>>())
+        };
+        found.push(json!({ "name": title, "status": status, "files": listed, "split": parted }));
+    }
+    if !project.is_empty() {
+        return Ok(json!({ "projects": found }));
+    }
+    let moves = model.moves("", "", "", "size", b"", true)?;
+    let rows: Vec<Value> = moves["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(MOST_ROWS)
+        .map(|r| {
+            json!({ "id": r["id"], "path": r["path"], "dest": r["dest"], "reason": r["reason"],
+                "state": r["state"], "size": r["size"] })
+        })
+        .collect();
+    let mut queued = Vec::new();
+    if let Ok(branch) = model.claude_branch().and_then(|b| model.branch_changes(&b, usize::MAX)) {
+        for c in branch {
+            if queued.len() < MOST_ROWS && path_of(c.node)?.is_some() {
+                queued.push(json!({ "id": c.node, "field": c.field, "value": c.value }));
+            }
+        }
+    }
+    Ok(json!({ "queued_for_review": queued, "moves": rows, "total_moves": moves["total"], "projects": found }))
+}
+
+/// Everything a request needs from the database before the shared lock can be let go.
+pub fn answer(database: &Path, model: &Model, route: &str, a: &Value) -> Result<Value> {
+    match route {
+        "suggestions" => suggestions(model, a["project"].as_str().unwrap_or("")),
+        "change" => {
+            refresh(model, database)?;
+            let rows = matching(database, a["where"].as_str().ok_or("change needs a where clause")?)?;
+            change(model, &rows, a)
+        }
+        _ => Err("Unknown request".into()),
+    }
+}
+
+/// So a stale copy from before never outlives turning Claude's access off.
+pub fn remove(database: &Path) {
+    let _ = fs::remove_file(copy_path(database));
+}
+

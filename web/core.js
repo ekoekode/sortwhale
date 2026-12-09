@@ -1,0 +1,142 @@
+"use strict";
+// File names are untrusted: they are only ever set as text, never as HTML.
+let token = location.hash.slice(1) || sessionStorage.getItem("t") || "";
+sessionStorage.setItem("t", token);
+history.replaceState(null, "", "/");
+
+const COLORS = { conflict: "#ff4d8d", deleted: "#ff7a6b", duplicate: "#a78bfa", candidate: "#f6c453",
+  moved: "#8fb8a8", verified: "#4ade80", private: "#71717a", unreviewed: "#d6d6db" };
+const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const $ = id => document.getElementById(id);
+let TOP = "sorted"; // the sorted folder, from Settings
+const panes = { planned: { path: "", branch: "" }, current: { path: "" }, other: { path: "" } };
+const selected = new Map(); // key -> {ids, folder, e, side}
+let view = "planned", chart = "sunburst", dragging = null;
+let sort = { key: "size", dir: -1 }, focus = "planned", pileCount = -1, turn = 0;
+// Per-viewer conveniences only; the page works without them.
+const pref = (key, value) => {
+  try { if (value === undefined) return localStorage.getItem(key); localStorage.setItem(key, value); } catch (e) { /* ignore */ }
+  return null;
+};
+let levels = Math.min(6, Math.max(1, Number(pref("levels")) || 3));
+
+function h(tag, attrs = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k.startsWith("on")) el[k] = v; else if (v !== false && v != null) el.setAttribute(k, v);
+  }
+  el.append(...kids.filter(x => x != null));
+  return el;
+}
+const s = (tag, attrs = {}) => {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  return el;
+};
+// Icons: 24px line drawings. Folders and files take the colour of their state.
+const ICONS = {
+  folder: "M3 7a2 2 0 0 1 2-2h4.5l2 2.5H19a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z",
+  open: "M3 17V7a2 2 0 0 1 2-2h4.5l2 2.5H18a2 2 0 0 1 2 2V11M3 18l2.6-6a1.6 1.6 0 0 1 1.5-1H21a1 1 0 0 1 .9 1.4L19.6 18a1.6 1.6 0 0 1-1.5 1H4a1 1 0 0 1-1-1Z",
+  file: "M6 3h8l5 5v11a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM14 3v5h5",
+  video: "M4 6h11a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1ZM16 10.5 21 7v10l-5-3.5",
+  audio: "M9 18V6l11-2v12M9 18a3 2.5 0 1 1-6 0 3 2.5 0 1 1 6 0ZM20 16a3 2.5 0 1 1-6 0 3 2.5 0 1 1 6 0Z",
+  image: "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM3 17l5-5 4 4 3-3 6 6M15.5 8.5h.01",
+  project: "M12 3 21 8l-9 5-9-5ZM3 12.5l9 5 9-5M3 17l9 5 9-5",
+  archive: "M4 4h16v5H4ZM5 9v11h14V9M10 13h4",
+  planned: "M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18ZM8 12l3 3 5-6",
+  current: "M4 5h16v5H4ZM4 14h16v5H4ZM8 7.5h.01M8 16.5h.01",
+  both: "M4 4h16v16H4ZM12 4v16",
+  candidates: "M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2Z",
+  changes: "M4 12a8 8 0 1 0 2.6-5.9M4 4v4h4M12 8v4l3 2",
+  conflicts: "M12 4 22 20H2ZM12 10v4M12 17h.01",
+  apply: "M7 5l12 7-12 7Z",
+  index: "M4 12a8 8 0 0 1 14-5.3M20 12a8 8 0 0 1-14 5.3M18 3v4h-4M6 21v-4h4",
+  diff: "M5 4v6c0 5 14 3 14 10M19 4v6c0 5-14 3-14 10",
+  duplicates: "M9 8h10a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1ZM16 8V4a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h3",
+  moves: "M4 12h15M14 6l6 6-6 6",
+  trash: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5",
+};
+const TYPES = {
+  video: "mp4 mov mxf avi mkv m4v r3d braw mts", audio: "wav mp3 aif aiff m4a aac flac",
+  image: "jpg jpeg png gif tif tiff heic psd cr2 cr3 arw nef dng raw ai svg",
+  project: "prproj aep fcpbundle drp logicx ptx", archive: "zip dmg iso pkg rar 7z sparsebundle",
+};
+const typeOf = name => {
+  const ext = name.includes(".") ? name.split(".").pop().toLowerCase() : "";
+  return Object.keys(TYPES).find(k => TYPES[k].split(" ").includes(ext)) || "file";
+};
+function icon(name, color) {
+  const svg = s("svg", { class: "ic " + name, viewBox: "0 0 24 24", "aria-hidden": "true" });
+  if (color) svg.style.color = color;
+  svg.append(s("path", { d: ICONS[name] }));
+  return svg;
+}
+const size = n => { for (const u of ["B", "KB", "MB", "GB"]) { if (n < 999.5) return n.toFixed(0) + " " + u; n /= 1000; } return n.toFixed(1) + " TB"; };
+const btn = (label, onclick, cls = "") => h("button", { class: "btn " + cls, onclick }, label);
+
+// One easing loop for everything that is not plain CSS.
+function tween(ms, step) {
+  if (still) return step(1);
+  const start = performance.now();
+  const frame = now => {
+    const k = Math.min(1, Math.max(0, (now - start) / ms));
+    step(1 - Math.pow(1 - k, 4));
+    if (k < 1) requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+}
+
+let toastTimer;
+function say(text, undo, bad) {
+  const t = $("toast");
+  t.replaceChildren(h("span", {}, text), ...(undo ? [btn("Undo", async () => { t.className = ""; await call("flip", { id: undo }); refresh(); })] : []));
+  t.className = bad ? "up bad" : "up";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.className = ""; }, 4500);
+}
+
+// Only the served-over-the-network setup has a password; one dialog however many requests are waiting.
+let signingIn = null;
+function login() {
+  return signingIn ||= new Promise(done => {
+    const d = h("dialog", { class: "login" }), why = h("p", { class: "meta" });
+    const field = h("input", { type: "password", autocomplete: "current-password", "aria-label": "Password" });
+    d.append(h("h2", {}, "SortWhale"), h("form", { onsubmit: async e => {
+      e.preventDefault();
+      const r = await fetch("/api/login", { method: "POST", body: JSON.stringify({ password: field.value }) });
+      const out = await r.json();
+      if (!r.ok) { why.textContent = out.error; return; }
+      token = out.token;
+      sessionStorage.setItem("t", token);
+      d.remove(); signingIn = null; done();
+    } }, field, why, h("div", { class: "acts" }, h("button", { class: "btn pri" }, "Sign in"))));
+    d.oncancel = e => e.preventDefault();
+    document.body.append(d);
+    d.showModal();
+  });
+}
+
+async function call(route, args = {}) {
+  const send = () => fetch("/api/" + route, { method: "POST", headers: { "X-Token": token }, body: JSON.stringify(args) });
+  let r = await send();
+  if (r.status === 401) { await login(); r = await send(); }
+  const out = await r.json();
+  if (!r.ok) { say(out.error, null, true); throw new Error(out.error); }
+  return out;
+}
+
+// Animated replacement for prompt() and confirm().
+function ask(title, { input = true, ok = "Apply", value = "" } = {}) {
+  const d = $("ask");
+  const field = input ? h("input", { type: "text", autocomplete: "off" }) : null;
+  if (field) field.value = value;
+  return new Promise(done => {
+    const finish = v => { d.close(); done(v); };
+    d.replaceChildren(h("h2", {}, title), h("form", { onsubmit: e => { e.preventDefault(); finish(input ? field.value : true); } },
+      field, h("div", { class: "acts" }, h("button", { type: "button", class: "btn", onclick: () => finish(null) }, "Cancel"),
+        h("button", { class: "btn pri" }, ok))));
+    d.oncancel = () => done(null);
+    d.showModal();
+    field?.focus();
+  });
+}

@@ -1,0 +1,21 @@
+[package]
+name = "sortwhale"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+rusqlite = { version = "0.37", features = ["bundled", "functions", "hooks", "limits"] }
+serde_json = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+blake3 = "1"
+libc = "0.2"
+quick-xml = "0.41"
+flate2 = "1"
+unicode-normalization = "0.1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "unwind"

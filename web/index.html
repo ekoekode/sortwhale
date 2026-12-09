@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SortWhale</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="orb o1"></div><div class="orb o2"></div><div class="orb o3"></div>
+<div class="app">
+  <aside id="side">
+    <div class="top"><div class="logo" title="SortWhale"><i>🐳</i>SortWhale</div><button id="burger" title="Show or hide the sidebar ( [ )" aria-label="Show or hide the sidebar">☰</button></div>
+    <nav id="nav"></nav>
+    <button id="pile"></button>
+  </aside>
+  <main>
+    <div class="toolbar" id="toolbar"></div>
+    <div id="view"></div>
+    <div id="actions" role="toolbar" aria-label="Selection"></div>
+  </main>
+  <aside id="inspector"></aside>
+</div>
+<div id="menu"></div>
+<div id="toast" role="status"></div>
+<div id="tip"></div>
+<div id="indexing" hidden><button></button><label title="Keep the folder map updating"><input type="checkbox"> Live</label></div>
+<dialog id="preview"></dialog>
+<dialog id="ask"></dialog>
+<script src="/core.js"></script>
+<script src="/selection.js"></script>
+<script src="/charts.js"></script>
+<script src="/filters.js"></script>
+<script src="/review.js"></script>
+<script src="/screens.js"></script>
+<script src="/run.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

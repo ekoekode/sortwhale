@@ -1,0 +1,12 @@
+# Builds from source; the result is one static program in an empty image.
+FROM rust:1.100.1-alpine AS build
+RUN apk add --no-cache build-base
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY src ./src
+COPY web ./web
+RUN cargo build --release --locked
+
+FROM scratch
+COPY --from=build /src/target/release/sortwhale /sortwhale
+ENTRYPOINT ["/sortwhale"]

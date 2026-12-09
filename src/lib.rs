@@ -1,0 +1,23 @@
+pub mod analyze;
+pub mod api;
+pub mod bridge;
+pub mod browse;
+pub mod claude;
+pub mod dupes;
+pub mod executor;
+pub mod find;
+pub mod jobs;
+pub mod load;
+pub mod media;
+pub mod server;
+pub mod writes;
+pub mod db;
+pub mod groups;
+pub mod lines;
+pub mod plan;
+pub mod tree;
+pub mod projects;
+pub mod runner;
+pub mod scan;
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

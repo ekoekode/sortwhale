@@ -1,0 +1,243 @@
+//! The questions the web page asks, answered as JSON. Only reads here; changes are in
+//! `writes`.
+use std::path::{Path, PathBuf};
+
+use rusqlite::Connection;
+use serde_json::{json, Value};
+
+use crate::browse::{name, raw};
+use crate::find::Filter;
+use crate::plan::Model;
+use crate::{db, Result};
+
+/// A read-only look at a line that is not open: its own connection, with the browsable tree
+/// built in temporary tables that stand in front of the real ones. Nothing is copied.
+struct View {
+    line: i64,
+    stamp: String,
+    con: Connection,
+}
+
+pub struct Reader {
+    path: PathBuf,
+    view: Option<View>,
+}
+
+fn stamp(model: &Model, line: i64) -> Result<String> {
+    let mut rows: Vec<_> = model.rows(line)?.into_iter().collect();
+    rows.sort();
+    let generation = model.meta("generation")?;
+    Ok(blake3::hash(format!("{generation:?}{rows:?}").as_bytes()).to_hex().to_string())
+}
+
+impl Reader {
+    pub fn new(path: &Path) -> Self {
+        Reader { path: path.to_path_buf(), view: None }
+    }
+
+    /// The model to answer from: the open one, or a view of the line asked for.
+    fn of<'a>(&'a mut self, model: &'a Model<'a>, wanted: &str) -> Result<Model<'a>> {
+        let open = Model { con: model.con, view: None };
+        if wanted.is_empty() {
+            return Ok(open);
+        }
+        let line = model.id_of(wanted)?;
+        if line == model.open_line()? {
+            return Ok(open);
+        }
+        let stamp = stamp(model, line)?;
+        if self.view.as_ref().is_none_or(|v| v.line != line || v.stamp != stamp) {
+            self.view = None;
+            let con = db::connect(&self.path)?;
+            con.execute_batch(&crate::tree::SCHEMA.replace("CREATE TABLE", "CREATE TEMP TABLE"))?;
+            let t = con.unchecked_transaction()?;
+            Model { con: &con, view: Some(line) }.rebuild()?;
+            t.commit()?;
+            self.view = Some(View { line, stamp, con });
+        }
+        let view = self.view.as_ref().ok_or("no view")?;
+        Ok(Model { con: &view.con, view: Some(line) })
+    }
+
+    pub fn answer(&mut self, model: &Model, route: &str, a: &Value) -> Result<Value> {
+        model.refresh()?;
+        let on_view = matches!(route, "list" | "search" | "diff");
+        let model = self.of(model, if on_view { text(a, "branch") } else { "" })?;
+        answer(&model, route, a)
+    }
+}
+
+pub(crate) fn text<'a>(a: &'a Value, key: &str) -> &'a str {
+    a[key].as_str().unwrap_or("")
+}
+
+pub(crate) fn number(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_str()?.parse().ok())
+}
+
+pub(crate) fn flag(v: &Value) -> bool {
+    v.as_bool().unwrap_or_else(|| number(v).is_some_and(|n| n != 0))
+}
+
+fn ids(a: &Value, most: usize) -> Vec<i64> {
+    a["ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).take(most).collect()
+}
+
+pub(crate) fn filter(a: &Value) -> Filter {
+    let f = &a["filter"];
+    Filter {
+        q: text(f, "q").into(),
+        kind: text(f, "type").into(),
+        year: number(&f["year"]).filter(|&y| (1..9999).contains(&y)),
+        min: number(&f["min"]).unwrap_or(0),
+    }
+}
+
+/// The items a Review list is limited to: filter, "Undecided only" and folder.
+pub(crate) fn within(model: &Model, a: &Value, kind: &str, folder: bool) -> Result<bool> {
+    let mut active = if flag(&a["todo"]) {
+        model.undecided(&filter(a), kind)?;
+        true
+    } else {
+        model.hits(&filter(a))?
+    };
+    if folder && !text(a, "under").is_empty() {
+        model.inside(&raw(text(a, "under")), active)?;
+        active = true;
+    }
+    Ok(active)
+}
+
+/// Add each listed file's projects to a table of files.
+fn tagged(model: &Model, mut folder: Value) -> Result<Value> {
+    for entry in folder["children"].as_array_mut().into_iter().flatten() {
+        if entry["kind"] == "dir" {
+            continue;
+        }
+        let found = model.tags(&ids(entry, usize::MAX))?;
+        let mut names: Vec<&String> = found.values().flatten().collect();
+        names.sort();
+        names.dedup();
+        entry["projects"] = json!(names);
+    }
+    Ok(folder)
+}
+
+pub(crate) fn branch_list(model: &Model) -> Result<Value> {
+    let current = model.open_line()?;
+    let rows: Vec<Value> = model
+        .list()?
+        .into_iter()
+        .map(|l| json!({ "name": l.name, "plan": l.plan, "changes": l.changes }))
+        .collect();
+    let plan = model.name_of(model.plan_of(current)?)?;
+    Ok(json!({ "current": model.name_of(current)?, "plan": plan, "branches": rows, "result": {} }))
+}
+
+fn answer(model: &Model, route: &str, a: &Value) -> Result<Value> {
+    let depth = |usual: i64| number(&a["depth"]).unwrap_or(usual).clamp(1, 6) as usize;
+    let sort = text(a, "sort");
+    let under = raw(text(a, "under"));
+    Ok(match route {
+        "years" => model.years()?,
+        "list" => {
+            let found = model.listing(text(a, "side"), &raw(text(a, "path")), depth(2), text(a, "needle"), sort)?;
+            tagged(model, found)?
+        }
+        "search" => {
+            let found = model.search(text(a, "side"), &raw(text(a, "path")), &filter(a), sort)?;
+            tagged(model, found)?
+        }
+        "info" => {
+            let ids = ids(a, 50);
+            let mut tags = model.tags(&ids)?;
+            let mut out = Vec::new();
+            for id in ids {
+                let mut node = model.node(id)?;
+                node["projects"] = json!(tags.remove(&id).unwrap_or_default());
+                node["suggested"] = json!(model.suggested(id)?.map(|s| name(&s)));
+                out.push(node);
+            }
+            Value::Array(out)
+        }
+        "tags" => Value::Object(
+            model.tags(&ids(a, 5000))?.into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect(),
+        ),
+        "moves" => model.moves(text(a, "q"), text(a, "state"), text(a, "reason"), sort, &under, false)?,
+        "projects" => {
+            let limit = number(&a["limit"]).unwrap_or(50).clamp(1, 500) as usize;
+            let sort = if sort.is_empty() { "unused" } else { sort };
+            model.projects(&filter(a), sort, limit, &under, text(a, "review"))?
+        }
+        "folders" => {
+            let active = within(model, a, text(a, "tab"), false)?;
+            model.folder_counts(text(a, "tab"), &under, active)?
+        }
+        "deletions" => {
+            let active = within(model, a, "deletes", true)?;
+            let score = number(&a["min_score"]).unwrap_or(0);
+            let mut out = model.deletions(text(a, "category"), flag(&a["marked"]), score, sort, active)?;
+            model.add_marks(out["rows"].as_array_mut().into_iter().flatten())?;
+            out
+        }
+        "duplicates" => {
+            let active = within(model, a, "duplicates", true)?;
+            let offset = number(&a["offset"]).unwrap_or(0).max(0) as usize;
+            let mut out = model.duplicates(offset, sort, active)?;
+            let files = out["groups"].as_array_mut().into_iter().flatten();
+            model.add_marks(files.flat_map(|g| g["files"].as_array_mut().into_iter().flatten()))?;
+            out
+        }
+        "diff" => {
+            let pick: Vec<(String, String)> = ["src", "dst", "kind"]
+                .iter()
+                .filter_map(|&k| Some((k.to_string(), a["pick"][k].as_str()?.to_string())))
+                .collect();
+            let active = model.hits(&filter(a))?;
+            model.diff(depth(2), &pick, active)?
+        }
+        "tiers" => {
+            let names: Vec<String> =
+                a["names"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).take(4).collect();
+            let active = model.hits(&filter(a))?;
+            model.tiers(&names, depth(2), active)?
+        }
+        "pile" => {
+            if model.hits(&filter(a))? {
+                model.marked(sort)?
+            } else {
+                model.pile(&raw(text(a, "path")))?
+            }
+        }
+        "conflicts" => {
+            let active = model.hits(&filter(a))?;
+            model.collisions(active)?
+        }
+        "history" => model.history()?,
+        "changes" => model.changes(number(&a["id"]).ok_or("Unknown id")?)?,
+        "branches" => branch_list(model)?,
+        "branch_changes" => model
+            .branch_changes(text(a, "name"), 500)?
+            .into_iter()
+            .map(|c| {
+                json!({ "id": c.node, "path": name(&c.path), "field": c.field, "main": c.main,
+                    "value": c.value, "author": (!c.author.is_empty()).then_some(c.author), "conflict": c.conflict })
+            })
+            .collect(),
+        "compare" => {
+            let base = match a["base"].as_str() {
+                Some(b) if !b.is_empty() => b.to_string(),
+                _ => model.current()?,
+            };
+            let found = model.compare(&base, text(a, "name"), flag(&a["original"]))?;
+            let show = |p: &Option<Vec<u8>>| p.as_ref().map_or("(delete)".to_string(), |p| name(p));
+            let rows: Vec<Value> = found
+                .iter()
+                .take(500)
+                .map(|d| json!({ "id": d.node, "path": name(&d.path), "here": show(&d.here), "there": show(&d.there), "size": d.size }))
+                .collect();
+            json!({ "current": base, "other": text(a, "name"), "total": found.len(), "rows": rows })
+        }
+        _ => return Err("Unknown request".into()),
+    })
+}

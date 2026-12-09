@@ -1,0 +1,24 @@
+# Run ./setup.sh <folder> first: it writes .env and secrets/.
+services:
+  sortwhale:
+    build: .
+    image: sortwhale
+    user: "${PUID}:${PGID}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    cpu_shares: 256 # give way to everything else on the machine
+    ports: ["${BIND}:${PORT}:${PORT}"]
+    environment:
+      SQLITE_TMPDIR: /state
+    tmpfs: ["/tmp:size=64m,noexec,nosuid"]
+    volumes:
+      - "${ARCHIVE}:/data/archive:ro" # read-only: see "Moving files" in the README
+      - ./state:/state
+      - ./secrets:/secrets:ro
+    command: >
+      serve /state/index.db --folder /data/archive --host 0.0.0.0 --port ${PORT}
+      --name ${ADDRESS} --password-file /secrets/password
+      --tls-cert /secrets/cert.pem --tls-key /secrets/key.pem
+    restart: unless-stopped
