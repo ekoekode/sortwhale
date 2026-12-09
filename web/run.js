@@ -21,7 +21,8 @@ function runPanel(plan_) {
 
   const act = async (action, extra = {}) => paint(await call("run", { action, depth: levels, ...extra }));
   const start = async () => {
-    const warning = plan_.broken ? `${plural(plan_.broken, "project link")} will break. ` : "";
+    const warning = (plan_.broken ? `${plural(plan_.broken, "project link")} will break. ` : "")
+      + (plan_.unproven ? `${plural(plan_.unproven, "file")} marked for deletion matched another only by samples, not read in full (Verify on Duplicates does that). ` : "");
     if (await ask(`${warning}Files will be renamed now. Have you just taken a snapshot or backup?`, { input: false, ok: "Yes, start" }))
       act("start", { snapshot: true, links_ok: plan_.broken });
   };

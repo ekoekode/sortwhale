@@ -181,7 +181,7 @@ function row(side, e, largest) {
   };
   el.ondragend = () => { dragging = null; };
   if (kindOf(side) === "planned" && e.kind === "dir" && !readOnly(side)) dropTarget(el, moveInto(e.path));
-  el.append(h("span", { class: "name" }, icon(e.kind === "dir" ? "folder" : typeOf(e.name), color), e.label || e.name, ...projectChips(e.projects)),
+  el.append(h("span", { class: "name" }, icon(e.kind === "dir" ? "folder" : typeOf(e.name), color), e.label || e.name, ...projectChips(e.projects), ...recodeChips(e)),
     h("span", { class: "meta" }, size(e.size)), h("span", { class: "meta" }, e.kind === "dir" ? String(e.count) : kind(e)),
     h("span", { class: "meta" }, date(e.mtime)), h("span", { class: "meta" }, date(e.born) || "—"),
     h("span", { class: "share", style: `background:${color};width:${100 * e.size / (largest || 1)}%` }));

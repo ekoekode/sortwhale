@@ -25,7 +25,7 @@ async function deletions() {
   h("p", { class: "meta" }, `${out.total.toLocaleString()} files${out.total > 500 ? ", first 500 shown" : ""}`),
   waiting ? h("div", { class: "bar" }, h("span", { class: "meta" }, `${plural(waiting, "suggested delete")} not reviewed. Apply is blocked until then.`),
     btn(`Confirm all ${waiting.toLocaleString()}`, confirmAll)) : null,
-  h("div", { "data-list": "candidates" }, ...out.rows.map((r, i) => {
+  windowed(out.rows.map((r, i) => {
     // Unused and personal files matter most, so they set the colour when there are several reasons.
     const first = ["user_file", "unused", ...Object.keys(REASON_COLORS)].find(c => r.categories.includes(c));
     const el = line(i, h("div", { class: "why" }, icon(typeOf(r.path), REASON_COLORS[first] || COLORS.deleted),
@@ -38,7 +38,7 @@ async function deletions() {
     el.className += decidedClass(r.mark);
     selectable(el, "d" + r.id, { ids: [r.id], size: r.size });
     return el;
-  }))];
+  }), { "data-list": "candidates" })];
 }
 
 // Plans and their branches: look at what a branch holds, then merge or throw away.
@@ -111,12 +111,12 @@ async function pile() {
   if (filtering("pile")) {
     const out = await call("pile", { filter: criteria("pile"), sort: filters.pile.sort });
     return [h("div", { class: "bar" }, h("h1", {}, "Trash"), h("span", { class: "meta" }, `${plural(out.total, "match").replace("matchs", "matches")}`)), bar,
-      h("div", { "data-list": "pile" }, ...out.rows.map(r => {
+      windowed(out.rows.map(r => {
         const el = h("div", { class: "copy" }, h("span", { class: "path" }, r.path, h("small", { class: "meta born" }, made(r))), h("span", { class: "meta" }, size(r.size)),
           btn("Keep", async ev => { ev.stopPropagation(); await finish(await call("edit", { action: "keep", ids: [r.id] })); }));
         selectable(el, "p" + r.path, { ids: [r.id], size: r.size });
         return el;
-      }))];
+      }), { "data-list": "pile" })];
   }
   const root = await call("pile", { path: "" });
   const restore = async c => {
@@ -160,11 +160,11 @@ async function pile() {
 }
 
 // ---------- duplicates ----------
-let dupes = 100; // groups on screen
-
 async function duplicates() {
-  const pages = await Promise.all(Array.from({ length: dupes / 100 }, (_, i) => call("duplicates", { offset: i * 100, todo: todoOnly, under: reviewUnder, filter: criteria("duplicates"), sort: (filters.duplicates || {}).sort })));
-  const { total, extra } = pages[0];
+  // one page of 100 groups now, the next when the end of the list is reached
+  const ask_ = offset => call("duplicates", { offset, todo: todoOnly, under: reviewUnder, filter: criteria("duplicates"), sort: (filters.duplicates || {}).sort });
+  const first = await ask_(0);
+  const { total, extra } = first;
   const done = async (route, args) => finish(await call(route, args));
   // Reading whole files runs as a job, with progress and pause on the Index page.
   const verify = async args => {
@@ -173,7 +173,9 @@ async function duplicates() {
     await watch();
     go("index");
   };
-  const tags = await call("tags", { ids: pages.flatMap(p => p.groups).flatMap(g => g.files.map(f => f.id)) });
+  const tags = {};
+  const loadTags = async groups => Object.assign(tags, await call("tags", { ids: groups.flatMap(g => g.files.map(f => f.id)) }));
+  await loadTags(first.groups);
   const below = await call("folders", { tab: "duplicates", under: reviewUnder, todo: todoOnly, filter: criteria("duplicates") });
   const group = (g, i) => {
     const first = g.files[0];
@@ -195,12 +197,24 @@ async function duplicates() {
       g.count > g.files.length ? h("p", { class: "meta" }, `${g.count - g.files.length} more copies not shown.`) : null);
   };
   // Groups sharing a folder arrive next to each other: put one folder heading around them.
-  const blocks = [];
-  for (const [i, g] of pages.flatMap(p => p.groups).entries()) {
-    const path = g.folder?.path ?? null, last = blocks[blocks.length - 1];
-    if (path !== null && last?.folder?.path === path) last.cards.push([g, group(g, i)]);
-    else blocks.push({ folder: g.folder, cards: [[g, group(g, i)]] });
-  }
+  const blocksOf = (groups, base) => {
+    const blocks = [];
+    for (const [i, g] of groups.entries()) {
+      const path = g.folder?.path ?? null, last = blocks[blocks.length - 1];
+      if (path !== null && last?.folder?.path === path) last.cards.push([g, group(g, base + i)]);
+      else blocks.push({ folder: g.folder, cards: [[g, group(g, base + i)]] });
+    }
+    return blocks.map(block);
+  };
+  let loaded = first.groups.length;
+  const nextPage = async () => {
+    if (loaded >= total) return [];
+    const page = await ask_(loaded);
+    await loadTags(page.groups);
+    const els = blocksOf(page.groups, loaded);
+    loaded += page.groups.length;
+    return page.groups.length ? els : [];
+  };
   const block = ({ folder, cards }) => {
     if (!folder) return cards[0][1];
     const most = folder.dirs[0].files, tied = folder.dirs.filter(d => d.files === most).length;
@@ -228,8 +242,7 @@ async function duplicates() {
     })) : null,
   filterBar("duplicates", show, { sorts: [["extra", "Most space to save"], ["size", "Largest file"], ["copies", "Most copies"], ["name", "Name"]] }),
   folderNav(below),
-  h("div", { "data-list": "dupes" }, ...blocks.map(block)),
-  total > dupes ? btn("Show more", () => { dupes += 100; show(); }) : null].filter(Boolean);
+  windowed(blocksOf(first.groups, 0), { "data-list": "dupes", more: nextPage })].filter(Boolean);
 }
 
 // ---------- diff: where the data goes ----------
@@ -272,12 +285,12 @@ async function branchDiff() {
   const out = await call("compare", { base: diffFrom, name: diffTo || BRANCHES.current });
   const { flows } = await call("diff", { branch: diffTo, depth: 1 });
   return [diffPickers(), diffStats(flows), h("p", { class: "meta" }, out.total ? `${plural(out.total, "file")} differ${out.total === 1 ? "s" : ""}${out.total > out.rows.length ? `, ${out.rows.length} shown` : ""}` : "No differences."),
-    h("div", { "data-list": "diff" }, ...out.rows.map(r => {
+    windowed(out.rows.map(r => {
       const el = h("div", { class: "hunk" }, h("div", { class: "meta" }, r.path),
         h("div", { class: "minus" }, `${out.current}: ${r.here}`), h("div", { class: "plus" }, `${out.other}: ${r.there}`));
       selectable(el, "c" + r.id, { ids: [r.id], size: r.size });
       return el;
-    }))];
+    }), { "data-list": "diff" })];
 }
 
 async function diff() {
@@ -387,7 +400,7 @@ async function diff() {
   return [diffPickers(), bar, diffStats(flows), svg, stack, ...extra,
     h("div", { class: "bar" }, h("span", { class: "meta" }, plural(total, "file") + (shown < total ? `, ${shown} shown` : "")),
       picked ? btn("Show all", () => { picked = null; clearSelection(); show(); }) : null),
-    h("div", { "data-list": "diff" }, ...groups.flatMap(g => {
+    windowed(groups.flatMap(g => {
       const rows = g.files.map(f => {
         const gone = g.kind === "delete", same = g.kind === "stay";
         const el = h("div", { class: "hunk" },
@@ -397,12 +410,12 @@ async function diff() {
         return el;
       });
       return [section(`${label(g.src)} → ${label(g.dst)}`, rows, g.size), ...rows];
-    }))];
+    }), { "data-list": "diff" })];
 }
 
 // ---------- phase 1: indexing ----------
 let busy = false, indexed = true, polling;
-const STAGES = ["Folders", "Duplicates", "Suggestions", "View"];
+const STAGES = ["Folders", "Duplicates", "Media", "Suggestions", "View"];
 
 const loadNote = load => !load || load.level === "full" ? ""
   : load.level === "paused" ? `Paused: ${load.why}. Resumes by itself when it calms down.` : `Running slower: ${load.why}.`;
@@ -434,11 +447,272 @@ function progressCard(state) {
     h("div", { class: "bar", style: "margin:12px 0 0" }, ...(state.running ? [btn("❚❚ Pause", act("index_stop"))] : [
       st.unfinished ? btn("▶ Resume", act("index_start", { mode: "update" }), "pri") : null,
       btn(st.finished ? "↻ Full re-index" : st.unfinished ? "Start over" : "▶ Start", async () => {
-        if (st.finished && !await ask("Run a full index again? Every possible duplicate is re-read. Your decisions are kept.", { input: false, ok: "Run" })) return;
-        await act("index_start", { mode: "run" })();
+        const proof = st.finished || st.unfinished ? await sure("Read every folder and file again, and throw away the duplicate comparisons made so far? Your plans and decisions are kept.", state) : {};
+        if (!proof) return;
+        if (await tryCall("index_start", { mode: "run", ...proof })) { await watch(); show(); }
       }, st.finished || st.unfinished ? "" : "pri"),
       st.finished && !st.unfinished ? btn("Update", act("index_start", { mode: "update" }), "pri") : null])));
 }
+
+// ---------- index phases: one big total, four phases you can open, run and switch off ----------
+const PHASES = [
+  ["folders", "Folders", "folder", "Read every folder name, size and date"],
+  ["duplicates", "Duplicates", "duplicates", "Find copies by comparing parts of files"],
+  ["media", "Media", "project", "Codec, bit rate, resolution and bit depth of audio and video"],
+  ["suggestions", "Suggestions", "candidates", "Work out what to review and where things could go"],
+  ["view", "View", "both", "Build the plan you work in"],
+];
+const TASKS = {
+  scan: ["Read folders", "Folder names, sizes and dates"],
+  ends: ["Compare ends", "64 KB at each end of files with the same size"],
+  samples: ["Sample inside", "Five 128 KB pieces where the ends match"],
+  media: ["Read media details", "Codec, bit rate, resolution and bit depth (needs ffprobe)"],
+  projects: ["Read project files", "Premiere and Final Cut projects"],
+  candidates: ["Find files to review", "System files, caches, copies, unused footage"],
+  moves: ["Suggest folders", "Dated events, libraries, backups"],
+  build: ["Build the plan", "Plan 1 (Suggested) from the results"],
+};
+const bigSize = n => {
+  let u = 0;
+  for (; n >= 999.5 && u < 4; u++) n /= 1000;
+  return [n.toFixed(u < 3 ? 0 : n < 10 ? 2 : n < 100 ? 1 : 0), ["B", "KB", "MB", "GB", "TB"][u]];
+};
+const ibtn = (name, text, onclick, cls = "") => h("button", { class: "btn " + cls, onclick }, icon(name), text);
+let rulesOpen = false, openPhase = null, phaseSig = "", pinned = false; // pinned: you picked a phase, so it stays open
+
+// What each task is doing right now, as the page names it.
+function taskState(state, t) {
+  const job = state.job || {};
+  if (state.running) {
+    const planned = (job.plan || []).includes(t.id);
+    if (t.status === "running") return "running";
+    if (planned && !(t.finished >= job.started)) return "waiting";
+  }
+  return t.enabled === false && t.status === "never" ? "off" : t.status;
+}
+const STATE_TEXT = { running: "Running", waiting: "Waiting", never: "Not run", done: "Done", outdated: "Outdated", partial: "Stopped part way",
+  interrupted: "Interrupted", failed: "Failed", off: "Switched off" };
+
+function phaseOf(state, key) {
+  const tasks = (state.running ? state.job.tasks : state.tasks).filter(t => t.phase === key);
+  const states = tasks.map(t => taskState(state, t));
+  const first = o => o.find(x => states.includes(x));
+  const worst = first(["running", "failed", "interrupted", "partial", "outdated", "waiting"]);
+  const all = states.every(x => x === "done") ? "done" : states.every(x => x === "never" || x === "off") ? "never" : "mixed";
+  const status = worst || (all === "mixed" ? "partial" : all);
+  const off = tasks.every(t => t.enabled === false);
+  const n = id => tasks.find(t => t.id === id)?.count ?? 0;
+  const line = { folders: () => `${plural(n("scan"), "file")}`, duplicates: () => `${n("samples").toLocaleString()} compared`, media: () => `${n("media").toLocaleString()} read`,
+    suggestions: () => `${n("candidates").toLocaleString()} to review · ${plural(n("moves"), "move")}`, view: () => "Plan 1 ready" }[key]();
+  return { key, tasks, status: off ? "off" : status, off, line: status === "done" ? line : STATE_TEXT[off ? "off" : status] };
+}
+
+function switchEl(on, disabled, change) {
+  const el = h("span", { class: "sw" + (on ? " on" : ""), role: "switch", "aria-checked": String(on), tabindex: disabled ? "-1" : "0", title: disabled ? "Wait for the job to finish" : on ? "Switch off" : "Switch on",
+    onclick: e => { e.stopPropagation(); if (!disabled) change(!on); } }, h("i"));
+  el.onkeydown = e => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); el.click(); } };
+  return el;
+}
+
+function indexHero(state) {
+  const job = state.job || {}, st = state.stats || {}, running = state.running;
+  const bytes = running ? job.bytes || 0 : st.size || 0;
+  // a stop, crash or failure part way: one button carries on from there
+  const cut = !running && (state.tasks || []).some(t => ["interrupted", "partial", "failed"].includes(t.status));
+  const unfinished = st.unfinished || cut;
+  const [num, unit] = bigSize(bytes);
+  const act = (route, args) => async () => { await call(route, args); await watch(); show(); };
+  const stage = running ? `Step ${Math.min(job.stage || 1, 5)} of 5 · ${job.label}` : cut ? "Stopped part way" : st.finished ? "Indexed" : st.unfinished ? "Paused part way" : "Not indexed yet";
+  const rate = running && job.stage <= 1 && job.elapsed > 5 ? `${bigSize(bytes / job.elapsed).join(" ")}/s` : null;
+  const buttons = running ? [ibtn("pause", "Pause", act("index_stop"), "pri")] : [
+    // carry on with what is not done, without reading finished tasks again
+    unfinished ? ibtn("apply", "Resume", cut ? act("index_run", { tasks: state.tasks.filter(t => t.status !== "done" && t.enabled).map(t => t.id) }) : act("index_start", { mode: "update" }), "pri") : null,
+    st.finished && !unfinished ? ibtn("apply", "Update", act("index_start", { mode: "update" }), "pri") : null,
+    !st.finished && !unfinished ? ibtn("apply", "Start", act("index_start", { mode: "run" }), "pri") : null,
+    st.finished || unfinished ? ibtn("index", st.finished ? "Full re-index" : "Start over", async () => {
+      const proof = await sure("Read every folder and file again, and throw away the duplicate comparisons made so far? Your plans and decisions are kept.", state);
+      if (!proof) return;
+      if (await tryCall("index_start", { mode: "run", ...proof })) { await watch(); show(); }
+    }) : null];
+  const total = job.stage === 1 && job.expected ? job.expected : job.total, done = job.stage === 1 && job.expected ? Math.min(job.files, job.expected) : job.done;
+  const share = running && total ? Math.min(1, done / total) : 0;
+  const left = running && done > 0 && total > done && job.step > 2 ? job.step / done * (total - done) : null;
+  return h("div", { class: "card wide hero", id: "hero", role: "status" },
+    h("div", { class: "eyebrow" }, icon(running ? "index" : cut ? "conflicts" : st.finished ? "planned" : "clock"), h("span", {}, stage),
+      running ? h("span", { class: "grow" }) : null, running ? h("span", { class: "meta", id: "hero-time" }, icon("clock"), ` ${duration(job.elapsed || 0)}`) : null),
+    h("div", { class: "herorow" },
+      h("div", { class: "big" }, h("span", { class: "num", id: "bignum" }, num), h("span", { class: "unit", id: "bigunit" }, unit), h("small", {}, running ? "indexed so far" : "in the index")),
+      h("div", { class: "hstats" },
+        h("div", { class: "hstat" }, icon("file"), h("div", {}, h("b", { id: "hs-files" }, (running ? job.files || 0 : st.files || 0).toLocaleString()), h("small", {}, running ? "items found" : "files"))),
+        running ? h("div", { class: "hstat" }, icon("folder"), h("div", {}, h("b", { id: "hs-folders" }, (job.folders || 0).toLocaleString()), h("small", {}, "folders"))) : null,
+        rate ? h("div", { class: "hstat" }, icon("index"), h("div", {}, h("b", { id: "hs-rate" }, rate), h("small", {}, "speed"))) : null,
+        !running && st.finished ? h("div", { class: "hstat" }, icon("clock"), h("div", {}, h("b", {}, new Date(st.finished * 1000).toLocaleDateString()), h("small", {}, "last indexed"))) : null),
+      h("div", { class: "acts" }, ...buttons.filter(Boolean))),
+    running ? h("div", { class: "meter" + (total ? "" : " wait") }, h("i", { id: "hero-meter", style: total ? `width:${100 * share}%` : "" })) : null,
+    running ? h("div", { class: "meta", id: "hero-line" }, [total ? `${Math.floor(100 * share)}% of this step` : null,
+      left != null ? `about ${duration(left)} left in this step` : total ? "estimating…" : "time left unknown until the folders are counted"].filter(Boolean).join(" · ")) : null,
+    running && state.load && loadNote(state.load) ? h("div", { class: "meta busy-note" }, loadNote(state.load)) : null,
+    running && job.path ? h("div", { class: "meta path", id: "hero-path" }, icon("open"), " ", job.path) : null,
+    job.error ? h("div", { class: "meta", style: `color:${COLORS.deleted}` }, job.error) : !running && job.label && !["Finished", "Starting"].includes(job.label) ? h("div", { class: "meta" }, job.label) : null);
+}
+
+function phaseRow(state) {
+  const locked = !!state.running;
+  return h("div", { class: "phases", id: "phases" }, ...PHASES.map(([key, name, ic]) => {
+    const p = phaseOf(state, key);
+    return h("button", { class: `phase ${p.status}${openPhase === key ? " sel" : ""}`, onclick: () => { openPhase = key; pinned = true; phaseSig = ""; paintIndex(state); }, "aria-pressed": String(openPhase === key) },
+      h("span", { class: "ptop" }, icon(ic), h("b", {}, name),
+        switchEl(!p.off, locked, async on => { await call("index_enable", { phase: key, enabled: on }); phaseSig = ""; await watch(); show(); })),
+      h("span", { class: "pline" }, p.status === "running" ? icon("index") : null, p.line));
+  }));
+}
+
+function phasePanel(state) {
+  const [key, name, ic, about] = PHASES.find(p => p[0] === openPhase);
+  const p = phaseOf(state, key), job = state.job || {}, busyNow = !!state.running;
+  const run = async (args, warning) => {
+    const proof = warning ? await sure(warning, state) : {};
+    if (!proof) return;
+    if (await tryCall("index_run", { ...args, ...proof })) { await watch(); show(); }
+  };
+  const rows = p.tasks.map(t => {
+    const s = taskState(state, t), [label, note] = TASKS[t.id];
+    const hash = t.id === "ends" || t.id === "samples";
+    const live = s === "running" && job.total ? Math.min(1, job.done / job.total) : null;
+    const detail = s === "done" && t.count ? `${t.count.toLocaleString()} · ${duration(t.seconds || 0)}` : s === "failed" ? t.detail : STATE_TEXT[s];
+    const action = s === "running" ? ibtn("pause", "Pause", async () => { await call("index_stop"); await watch(); show(); })
+      : ibtn("index", s === "done" ? "Re-run" : "Run", () => run({ tasks: [t.id], force: hash && s === "done" },
+        hash && s === "done" ? "Read these files again? The comparisons made so far are thrown away, and it can take hours or days on a large archive." : null));
+    if (busyNow && s !== "running") action.disabled = true;
+    return h("div", { class: `trow ${s}` },
+      h("span", { class: "tic" }, icon(s === "done" ? "planned" : s === "failed" || s === "interrupted" ? "conflicts" : s === "running" ? "index" : s === "outdated" ? "changes" : "clock")),
+      h("div", {}, h("b", {}, label), h("small", {}, note)),
+      live != null ? h("div", { class: "meter" }, h("i", { style: `width:${100 * live}%` })) : h("span"),
+      h("span", { class: "tstate" }, detail), action);
+  });
+  const next = ibtn("apply", "Run phase", () => run({ phase: key }));
+  if (busyNow) next.disabled = true;
+  return h("div", { class: "card wide panel", id: "phasepanel" },
+    h("div", { class: "phead2" }, icon(ic), h("h2", {}, name), h("span", { class: "meta" }, about), h("span", { class: "grow" }), next), ...rows,
+    key === "suggestions" ? rulesBox(state) : null);
+}
+
+// What counts as a system file, cache, backup, project or library folder. Editable; each change
+// marks the task that uses it as outdated. Counts say how much of the index each name matches.
+let rulesCache = null, rulesKey = "";
+const RULE_GROUPS = [["system", "System files and caches", "folder"], ["backups", "Backups", "changes"],
+  ["duplicates", "Copies and unused footage", "file"], ["moves", "Suggested folders", "planned"]];
+
+async function loadRules(state, into) {
+  const key = (state.tasks || []).map(t => t.finished).join();
+  if (!rulesCache || key !== rulesKey) { rulesCache = await call("index_rules"); rulesKey = key; }
+  into.replaceChildren(into.querySelector("summary"), ...rulesNodes(state, rulesCache));
+}
+
+function rulesBox(state) {
+  const box = h("details", { class: "rules", id: "rulespanel", open: rulesOpen ? "" : null },
+    h("summary", {}, icon("changes"), "Rules: what counts as a system file, backup or project"));
+  box.ontoggle = () => { rulesOpen = box.open; if (box.open) loadRules(state, box); };
+  if (rulesOpen) { if (rulesCache) box.append(...rulesNodes(state, rulesCache)); loadRules(state, box); }
+  return box;
+}
+
+function rulesNodes(state, data) {
+  const locked = !!state.running, counts = data.counts || {};
+  const edit = async (id, change) => {
+    try { await call("index_rule", { id, ...change }); } catch (e) { say(e.message || "Could not save"); return; }
+    rulesCache = null; phaseSig = ""; await watch(); show();
+  };
+  const chip = (e, v) => {
+    const [n, bytes] = counts[e.id]?.[v] || [0, 0];
+    const label = v.includes(":") ? v.replace(":", " → ") : v;
+    return h("span", { class: "chip rule" + (n ? " hit" : ""), title: n ? `${n.toLocaleString()} found · ${size(bytes)}` : "None found" },
+      label, n ? h("em", {}, n.toLocaleString()) : null,
+      e.list && !locked ? h("button", { class: "x", "aria-label": `Remove ${v}`, onclick: ev => { ev.stopPropagation(); edit(e.id, { values: e.values.filter(x => x !== v) }); } }, "×") : null);
+  };
+  const adder = e => {
+    const input = h("input", { type: "text", placeholder: e.id === "move_library" ? "name:Folder" : e.id.endsWith("_ext") ? ".ext" : "name", spellcheck: "false", "aria-label": `Add to ${e.label}` });
+    const add = () => { const v = input.value.trim().toLowerCase(); if (v && !e.values.includes(v)) edit(e.id, { values: [...e.values, v] }); };
+    input.onkeydown = ev => { if (ev.key === "Enter") { ev.preventDefault(); add(); } };
+    return h("span", { class: "adder" }, input, h("button", { class: "btn", onclick: add }, "Add"));
+  };
+  const row = e => {
+    const total = Object.values(counts[e.id] || {}).reduce((a, [n]) => a + n, 0);
+    return h("div", { class: "rrow" + (e.enabled ? "" : " off") },
+      switchEl(e.enabled, locked, on => edit(e.id, { enabled: on })),
+      h("div", {}, h("b", {}, e.label), total ? h("small", {}, `${total.toLocaleString()} found`) : null),
+      e.list ? h("div", { class: "chips" }, ...e.values.map(v => chip(e, v)), locked ? null : adder(e)) : h("span"));
+  };
+  const groups = RULE_GROUPS.map(([g, name, ic]) => h("div", { class: "rgroup" },
+    h("h3", {}, icon(ic), name), ...data.rules.filter(e => e.group === g).map(row)));
+  const types = data.rules.filter(e => e.group === "projects" && e.id !== "type_other");
+  const cards = types.map(e => {
+    const c = counts[e.id] || {}, unread = (c.unreadable || 0) + (c.missing || 0);
+    const readable = !!e.reader;
+    return h("div", { class: "ptype" + (e.enabled ? "" : " off") },
+      h("div", { class: "pt-top" }, h("b", {}, e.label), switchEl(e.enabled, locked, on => edit(e.id, { enabled: on }))),
+      h("div", { class: "pt-n" }, (c.found || 0).toLocaleString(), h("small", {}, c.found === 1 ? "project" : "projects")),
+      h("div", { class: "pt-s" }, !e.enabled ? "Not scanned. Its media is never marked unused." : readable ? (c.read ? `${c.read.toLocaleString()} read` : "Reads media lists") + (unread ? ` · ${unread.toLocaleString()} not fully read` : "")
+        : "Found, not read yet. Media beside it is kept."),
+      h("div", { class: "chips" }, ...e.values.map(v => h("span", { class: "chip" }, v))));
+  });
+  return [...groups, h("div", { class: "rgroup" }, h("h3", {}, icon("file"), "Projects"),
+    h("p", { class: "meta" }, "Switch a type off to stop reading it. Folders that hold a project are still protected."), h("div", { class: "ptypes" }, ...cards))];
+}
+
+// A signature of what is drawn; the cards are rebuilt only when it changes.
+function indexSig(state) {
+  const job = state.job || {};
+  const tasks = (state.running ? job.tasks : state.tasks) || [];
+  return JSON.stringify([!!state.running, openPhase, tasks.map(t => [t.id, t.status, t.enabled, t.count, t.finished]),
+    state.running ? [job.label, job.error, state.load?.level, Math.floor(100 * (job.done || 0) / (job.total || 1)), job.stage] : [state.stats?.finished, job.label, job.error]]);
+}
+
+function indexNodes(state) {
+  const tasks = state.running ? state.job.tasks : state.tasks;
+  const going = state.running && tasks.find(t => t.status === "running");
+  if (!state.running) pinned = false;
+  if (going && !pinned) openPhase = going.phase; // follow the work
+  openPhase ||= (tasks.find(t => t.status !== "done") || tasks[0]).phase;
+  phaseSig = indexSig(state);
+  return [indexHero(state), phaseRow(state), phasePanel(state)];
+}
+
+// Called on every poll: numbers move in place, the cards are replaced only when something changed.
+function paintIndex(state) {
+  const job = state.job || {};
+  if (indexSig(state) !== phaseSig) {
+    const [hero, row, panel] = indexNodes(state);
+    for (const [id, el] of [["hero", hero], ["phases", row], ["phasepanel", panel]]) {
+      const old = $(id);
+      el.classList.add("calm");
+      if (old) old.replaceWith(el);
+    }
+  } else if (state.running) {
+    const [num, unit] = bigSize(job.bytes || 0);
+    const put = (id, v) => { const el = $(id); if (el && el.textContent !== v) el.textContent = v; };
+    put("bignum", num); put("bigunit", unit);
+    put("hs-files", (job.files || 0).toLocaleString()); put("hs-folders", (job.folders || 0).toLocaleString());
+    const time = $("hero-time"); if (time) time.lastChild.textContent = ` ${duration(job.elapsed || 0)}`;
+    const total = job.stage === 1 && job.expected ? job.expected : job.total, done = job.stage === 1 && job.expected ? Math.min(job.files, job.expected) : job.done;
+    const meter = $("hero-meter"); if (meter && total) meter.style.width = `${100 * Math.min(1, done / total)}%`;
+    const path = $("hero-path"); if (path) path.lastChild.textContent = job.path || "";
+  }
+}
+
+const READ_ONLY_USER = [
+  "On the file server, create a user just for SortWhale, with a long, unique password. Save it in your password manager.",
+  "Give it read-only access to the archive share, and no access to any other share.",
+  "Allow only file sharing (SMB or NFS) for it. Deny everything else.",
+  "Mount the share on this computer signed in as that user.",
+  "Check it: try making a new folder there. It should be refused.",
+];
+// "?" beside the title drops the read-only user steps.
+const userHelp = () => h("details", { class: "help" },
+  h("summary", { title: "How to create a read-only user", "aria-label": "How to create a read-only user" }, "?"),
+  h("h3", {}, "Create a read-only user"),
+  h("ol", { class: "steps" }, ...READ_ONLY_USER.map(t => h("li", {}, t))),
+  h("p", { class: "meta", style: "white-space:normal" }, "Use it for indexing and preview. Moving files in phase 3 needs write access, so keep that separate."));
 
 function settingsCard(state) {
   const s_ = state.settings;
@@ -448,25 +722,35 @@ function settingsCard(state) {
   const skip = h("input", { type: "text", value: s_.skip.join(", "), placeholder: "Folder names, comma separated" });
   const into = h("input", { type: "text", value: s_.sorted, spellcheck: "false" });
   const bin = h("input", { type: "text", value: s_.deleted, spellcheck: "false" });
+  const again = h("input", { type: "text", value: s_.recode || "re-encode", spellcheck: "false" });
+  const link = h("input", { type: "text", value: s_.link.template, placeholder: "https://files.example.com/open?path={path}", spellcheck: "false" });
+  const base = h("input", { type: "text", value: s_.link.base, placeholder: "/archive", spellcheck: "false" });
   const save = async ev => {
     ev.preventDefault();
-    await call("index_settings", { sorted: into.value, deleted: bin.value, root: root.value, hash: dup.checked, skip: skip.value.split(","), autopause: auto.checked });
+    await call("index_settings", { link: link.value, base: base.value, sorted: into.value, deleted: bin.value, recode: again.value, root: root.value, hash: dup.checked, skip: skip.value.split(","), autopause: auto.checked });
     const saved = (await call("index")).settings;
     useFolder(saved.sorted);
+    LINK = saved.link;
     say("Settings saved");
     await sidebar();
     show();
   };
+  const manager = h("form", { class: "card settings", onsubmit: save }, h("h2", {}, "File manager link"), userHelp(),
+    h("label", {}, "Link template", link),
+    h("small", {}, "Optional. Opens a folder in your file manager from the right-click menu. {path} is replaced by the folder; {path2} is the same encoded twice."),
+    h("label", {}, "Folder as the file manager shows it", base),
+    h("div", {}, h("button", { class: "btn" }, "Save")));
   const main = h("form", { class: "card settings", onsubmit: save }, h("h2", {}, "Settings"),
     h("label", {}, "Folder", root), s_.fixed ? h("small", {}, "Fixed for this database.") : null,
     h("label", {}, "Sorted files go to", into), h("label", {}, "Deleted files go to", bin),
-    h("small", {}, "Both are inside the folder above."),
+    h("label", {}, "Files to re-encode go to", again),
+    h("small", {}, "All three are inside the folder above and must be separate."),
     h("label", { class: "check" }, dup, "Find duplicates"),
     h("label", { class: "check" }, auto, "Auto-pause when the server is overloaded"),
     h("small", {}, "Resumes by itself once things are calm. Work still slows down when the server is busy, even with this off."),
     h("label", {}, "Skip", skip), h("small", {}, "System, recycle-bin and snapshot folders are always skipped."),
     h("div", {}, h("button", { class: "btn" }, "Save")));
-  return [main];
+  return [manager, main];
 }
 
 function stepsCard(state) {
@@ -480,22 +764,144 @@ function stepsCard(state) {
     h("ol", { class: "steps" }, ...steps.map(([done, t]) => h("li", { class: done ? "done" : "" }, t))));
 }
 
+// Steps that throw away comparisons ask again: your password, or the word "reindex" on this machine alone.
+async function sure(text, state) {
+  const typed = await ask(state.secret ? `${text} Enter your password.` : `${text} Type reindex to confirm.`, { ok: "Run", password: !!state.secret });
+  if (typed == null) return null;
+  return state.secret ? { password: typed } : { confirm: typed };
+}
+const tryCall = async (route, args) => {
+  try { await call(route, args); return true; } catch (e) { say(e.message || "Could not do that", null, true); return false; }
+};
+
+// ---------- Connect Agent (MCP) ----------
+const copyBox = (label, text) => h("div", { class: "cmd" },
+  h("small", {}, label),
+  h("div", {}, h("code", {}, text),
+    h("button", { class: "btn", onclick: async ev => {
+      try { await navigator.clipboard.writeText(text); ev.target.textContent = "Copied"; setTimeout(() => ev.target.textContent = "Copy", 1500); }
+      catch { const r = document.createRange(); r.selectNodeContents(ev.target.previousSibling); getSelection().removeAllRanges(); getSelection().addRange(r); }
+    } }, "Copy")));
+
+async function agentPage() {
+  const agent = await call("agent_status");
+  const on = agent.enabled, address = location.origin;
+  const reload = () => show();
+  const step = (title, ...kids) => h("li", {}, h("b", {}, title), ...kids);
+  const guard = async (word, text, route) => {
+    const typed = await ask(agent.password ? `${text} Enter your password.` : `${text} Type ${word} to confirm.`, { ok: "Do it", password: agent.password });
+    if (typed == null) return;
+    if (await tryCall(route, agent.password ? { password: typed } : { confirm: typed })) reload();
+  };
+  // the key stays hidden until you point at it; Copy always gives the whole key
+  const keyBox = async () => {
+    const { key } = await call("agent_key");
+    const real = h("span", { class: "real" }, key), mask = h("span", { class: "mask" }, "•".repeat(24));
+    return h("div", { class: "cmd" }, h("small", {}, "Your key. Hover or tap it to see it."),
+      h("div", {}, h("code", { class: "key", tabindex: "0", title: "Hover to show" }, mask, real),
+        h("button", { class: "btn", onclick: async ev => {
+          try { await navigator.clipboard.writeText(key); ev.target.textContent = "Copied"; setTimeout(() => ev.target.textContent = "Copy", 1500); }
+          catch { const r = document.createRange(); r.selectNodeContents(real); getSelection().removeAllRanges(); getSelection().addRange(r); }
+        } }, "Copy")));
+  };
+  const first = on && !agent.flag ? await keyBox() : null;
+  const make = h("div", { class: "acts" }, btn("Create key", async () => { if (await tryCall("agent_enable", {})) reload(); }, "pri"));
+  const manage = on && !agent.flag ? h("div", { class: "acts" },
+    btn("New key", () => guard("regenerate", "Make a new key? The old one stops working, and you must give the new one to your agent.", "agent_regenerate")),
+    btn("Turn off", () => guard("disable", "Turn agent access off? The key is deleted.", "agent_disable"))) : null;
+  return [h("div", { class: "bar" }, h("h1", {}, "Connect Agent"), h("span", { class: "meta" }, "Optional. Lets an AI agent (Claude Code or any MCP client) help you review.")),
+    h("div", { class: "card hero claudehero" + (on ? " on" : "") },
+      h("div", { class: "eyebrow" }, icon("spark"), h("span", {}, on ? "Agent access is on" : "Agent access is off")),
+      h("p", {}, on ? "This server accepts an agent that has the key. Finish steps 2 and 3 on your Mac." : "No agent can see anything until you create a key."),
+      h("div", { class: "chips" },
+        h("span", { class: "chip", style: `--c:${COLORS.verified}` }, "Sees the whole index"),
+        h("span", { class: "chip", style: `--c:${COLORS.candidate}` }, "Changes wait on a branch for you"),
+        h("span", { class: "chip", style: `--c:${COLORS.conflict}` }, "Never touches files"))),
+    h("div", { class: "card wide" }, h("h2", {}, "Set up"),
+      h("ol", { class: "steps big" },
+        step("Create the key here", agent.flag ? h("p", { class: "meta" }, "The key was set by the server's start command, so it is not shown here.") : on ? first : make, manage),
+        step("Keep it in your Mac's Keychain", copyBox("On your Mac. It asks for the key: paste it", "security add-generic-password -s sortwhale-claude -a claude -w")),
+        step("Add SortWhale to your agent", h("p", { class: "meta" }, "Shown for Claude Code. Any MCP client can run the same program (sortwhale mcp ADDRESS --ca CERT) as a local server. Use the https address you open this page with, and the certificate in secrets/."),
+          copyBox("On your Mac", `claude mcp add sortwhale -- /path/to/sortwhale mcp ${address} --ca secrets/cert.pem`)),
+        step("Try it", h("p", { class: "meta" }, "In your agent, ask: “Which SortWhale folders hold the most duplicate files?”")))),
+    h("div", { class: "card wide" }, h("h2", {}, "What an agent can do"),
+      h("ul", { class: "plain" },
+        h("li", {}, "Read everything in the index: every file and folder name, size, date, hashes, plans, duplicates, projects, suggestions, branches and the indexing state, through the same cached requests this app uses. Private items are visible to it, and stay locked."),
+        h("li", {}, "Propose changes to any plan or branch. They wait on a branch of their own until you merge them in Manage plans. Your own decisions stay locked."),
+        h("li", {}, "It gets names only: it cannot read, download or preview file contents, and it has no request that moves, renames or deletes real files. It cannot see this page's password."),
+        h("li", {}, "Turn it off here, any time."))),
+    h("details", { class: "card wide" }, h("summary", {}, "Advanced: set the key from the start command instead"),
+      h("p", { class: "meta" }, "Make a key yourself and start the server with it. It is then not shown or changed in this page."),
+      copyBox("On the server", "openssl rand -hex 32 > secrets/claude.key"), copyBox("Add to the command, then restart", "--claude-key-file /secrets/claude.key"))];
+}
+
+// ---------- databases: one index per folder, one active at a time ----------
+async function databasesCard(running) {
+  const data = await call("db_list");
+  const locked = running || data.busy;
+  const refresh = async () => location.reload(); // everything on screen belongs to the active one
+  const act = (route, args) => async () => {
+    try { await call(route, args); } catch (e) { return say(e.message || "Could not do that", null, true); }
+    await refresh();
+  };
+  const remove = async d => {
+    // with a password, the web password; on this machine alone, the name typed back
+    const text = data.password ? `Delete “${d.name}”? Its index, plans and decisions are removed for good. Your files, and earlier backups of it, are not touched. Enter your password.`
+      : `Delete “${d.name}”? Its index, plans and decisions are removed for good. Your files, and earlier backups of it, are not touched. Type its name to confirm.`;
+    const typed = await ask(text, { ok: "Delete", password: data.password });
+    if (typed == null) return;
+    try { await call("db_delete", data.password ? { file: d.file, password: typed } : { file: d.file, confirm: typed }); }
+    catch (e) { return say(e.message || "Could not delete", null, true); }
+    say(`Deleted ${d.name}`);
+    show();
+  };
+  const folder = h("input", { type: "text", placeholder: "/path/to/folder to index", spellcheck: "false", "aria-label": "Folder for a new database" });
+  const create = h("form", { class: "dbnew", onsubmit: async ev => {
+    ev.preventDefault();
+    if (!folder.value.trim()) return;
+    try { const out = await call("db_new", { folder: folder.value.trim() }); if (out.note) say(out.note); }
+    catch (e) { return say(e.message || "Could not make it", null, true); }
+    await refresh();
+  } }, folder, h("button", { class: "btn pri", disabled: locked ? "" : null }, "New database"));
+  const row = d => h("div", { class: "dbrow" + (d.active ? " active" : "") },
+    icon(d.active ? "planned" : "folder"),
+    h("div", {}, h("b", {}, d.name, d.active ? h("span", { class: "chip", style: `--c:${COLORS.verified}` }, "active") : null),
+      h("small", {}, d.folder || "No folder yet"),
+      h("small", {}, [d.finished ? `Indexed ${new Date(d.finished * 1000).toLocaleDateString()}` : "Not indexed yet", size(d.size)].join(" · "))),
+    h("span", { class: "acts" },
+      d.active ? null : h("button", { class: "btn", disabled: locked ? "" : null, onclick: act("db_activate", { file: d.file }) }, "Activate"),
+      d.active ? null : h("button", { class: "btn danger", disabled: locked ? "" : null, onclick: () => remove(d) }, "Delete")));
+  return h("div", { class: "card dbs" }, h("h2", {}, "Databases"),
+    h("p", { class: "meta" }, locked ? "Pause or stop indexing to switch, add or delete." : "Each folder has its own index. Switch any time; nothing is lost."),
+    create, ...data.databases.map(row));
+}
+
 async function setupPage() {
   const state = await call("index");
-  if (state.running) return [h("h1", {}, "Setup"), h("p", { class: "meta" }, "Settings are locked while indexing."), h("div", { class: "bar" }, btn("Go to Index", () => go("index")))];
-  return [h("div", { class: "bar" }, h("h1", {}, "Setup")), stepsCard(state), ...settingsCard(state)];
+  const databases = await databasesCard(state.running);
+  if (state.running) return [h("h1", {}, "Setup"), databases, h("p", { class: "meta" }, "Settings are locked while indexing."), h("div", { class: "bar" }, btn("Go to Index", () => go("index")))];
+  const banner = h("div", { class: "card claudebanner" + (state.claude ? " on" : "") }, icon("spark"),
+    h("div", {}, h("b", {}, "Connect Agent"), h("small", {}, state.claude ? "Key set on this server. Finish the Mac steps." : "Let an AI agent help review your index. Takes five minutes.")),
+    btn(state.claude ? "Open" : "Set up", () => go("agent"), state.claude ? "" : "pri"));
+  return [h("div", { class: "bar" }, h("h1", {}, "Setup")), banner, databases, stepsCard(state), ...settingsCard(state), await profilesCard()];
 }
+
+const phased = state => !!(state.running ? state.job?.tasks : state.tasks);
 
 async function indexPage() {
   const state = await call("index", { map: pref("livemap") !== "0" });
-  if (state.running) {
-    watch();
-    return [h("h1", {}, "Index"), progressCard({ ...state, stats: state.stats || {} }), liveMap(state.map)].filter(Boolean);
+  if (state.running) watch();
+  if (phased(state) && (state.running || state.settings.root)) {
+    const issues = !state.running && state.stats.issue_count ? h("div", { class: "card wide" }, h("h2", {}, `${state.stats.issue_count.toLocaleString()} skipped or unreadable`),
+      windowed(state.stats.issues.map(x => kv(x.path || "(folder)", x.detail)))) : null;
+    return [h("div", { class: "bar" }, h("h1", {}, "Index"), h("span", { class: "meta" }, "Read only. Nothing on disk changes.")),
+      ...indexNodes(state), state.running ? liveMap(state.map) : null, issues].filter(Boolean);
   }
+  if (state.running) return [h("h1", {}, "Index"), progressCard({ ...state, stats: state.stats || {} }), liveMap(state.map)].filter(Boolean);
   return [h("div", { class: "bar" }, h("h1", {}, "Index"), h("span", { class: "meta" }, "Read only. Nothing on disk changes.")),
     state.settings.root ? progressCard(state) : h("div", { class: "card" }, h("p", { class: "meta" }, "Choose the folder to index first."), h("div", { class: "bar" }, btn("Go to Setup", () => go("setup"), "pri"))),
     state.stats.issue_count ? h("div", { class: "card" }, h("h2", {}, `${state.stats.issue_count.toLocaleString()} skipped or unreadable`),
-      ...state.stats.issues.map(x => kv(x.path || "(folder)", x.detail))) : null].filter(Boolean);
+      windowed(state.stats.issues.map(x => kv(x.path || "(folder)", x.detail)))) : null].filter(Boolean);
 }
 
 // Folder sizes as they are found, so there is something to look at during a long first scan.
@@ -507,7 +913,9 @@ function liveMap(rows) {
     const e = { name: path.slice(cut + 1) || "(loose files)", size: bytes, files, children: [] };
     if (cut < 0) { folders.set(path, e); top.push(e); } else folders.get(path.slice(0, cut))?.children.push(e);
   }
-  const width = Math.max(320, $("view").clientWidth - 72), height = 380;
+  const view = $("view").getBoundingClientRect(), above = ($("phasepanel") || $("progress"))?.getBoundingClientRect().bottom ?? view.top + 420;
+  // fill the page down to the bottom edge (the card's title, note and padding take about 110px)
+  const width = Math.max(320, $("view").clientWidth - 72), height = Math.max(380, Math.floor(view.bottom - above - 110));
   const svg = s("svg", { class: "livemap", viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": "Folder sizes found so far" });
   const tile = (e, [x, y, w, ht], deep) => {
     const rect = s("rect", { x: x + 1, y: y + 1, width: Math.max(0, w - 2), height: Math.max(0, ht - 2), rx: 6, class: deep ? "deep" : "" });
@@ -528,7 +936,7 @@ function liveMap(rows) {
     if (kids.length && g[2] > 60 && g[3] > 46)
       for (const inner of treemapLayout(kids, g[0] + 4, g[1] + 21, g[2] - 8, g[3] - 25, [])) tile(inner.e, inner.g, true);
   }
-  return h("div", { class: "card calm", id: "livemap" }, h("h2", {}, "Found so far"),
+  return h("div", { class: "card calm wide", id: "livemap" }, h("h2", {}, "Found so far"),
     h("div", { class: "meta" }, "Sizes grow as folders are read. Hover for details."), svg);
 }
 
@@ -553,16 +961,19 @@ async function watch() {
   pill.hidden = !busy;
   label.onclick = () => go("index");
   if (busy) label.textContent = state.load?.level === "paused" ? "Indexing auto-paused" : `Indexing still active · ${state.job.label}`;
-  if (state.settings) { useFolder(state.settings.sorted); }
+  if (state.settings) { useFolder(state.settings.sorted); LINK = state.settings.link; }
   indexed = !!state.stats?.finished || busy;
   if (busy) {
     if (view === "index") {
-      const next = progressCard({ ...state, stats: {} });
-      next.classList.add("calm"); // an update, not an arrival
-      $("progress")?.replaceWith(next);
+      if (phased(state)) paintIndex(state);
+      else {
+        const next = progressCard({ ...state, stats: {} });
+        next.classList.add("calm"); // an update, not an arrival
+        $("progress")?.replaceWith(next);
+      }
       if (!box.checked) $("livemap")?.remove(); // switched off: no stale picture left behind
       const map = liveMap(state.map);
-      if (map) $("livemap") ? $("livemap").replaceWith(map) : $("progress")?.after(map);
+      if (map) $("livemap") ? $("livemap").replaceWith(map) : ($("phasepanel") || $("progress"))?.after(map);
     }
     polling = setTimeout(watch, 700);
   } else if (was) {
@@ -588,20 +999,23 @@ async function apply() {
   } }, ...BRANCHES.branches.filter(b => !b.plan).map(b => h("option", { value: b.name, selected: b.name === BRANCHES.plan ? "" : null }, b.name)));
   const waiting = BRANCHES.branches.filter(b => b.plan === BRANCHES.plan && b.changes);
   const plan_ = await call("apply", { q: f.q, kind: f.kind, sort: f.sort });
-  const key = JSON.stringify([BRANCHES.plan, plan_.moves, plan_.binned, plan_.files, plan_.size]);
+  const key = JSON.stringify([BRANCHES.plan, plan_.moves, plan_.binned, plan_.recoded, plan_.files, plan_.size]);
   const ok = checked?.key === key;
   const problems = ok && checked.problems.length ? checked.problems : plan_.problems;
-  const nothing = !plan_.moves && !plan_.binned;
+  const nothing = !plan_.moves && !plan_.binned && !plan_.recoded;
   const stat_ = (value, label) => h("div", { class: "stat" }, h("strong", {}, value), label);
   const dry = async () => { const out = await call("apply_check"); checked = { key, problems: out.problems }; exported = null; show(); };
   return [h("div", { class: "bar" }, h("h1", {}, "Apply"), which, h("span", { class: "meta" }, "Only renames. Nothing is deleted or overwritten.")),
     waiting.length ? h("p", { class: "meta" }, `Not included until merged: ${waiting.map(b => `${b.name} (${b.changes})`).join(", ")}`) : null,
     runPanel(plan_),
     h("div", { class: "card" }, h("div", { class: "stats left" }, stat_(plan_.moves.toLocaleString(), "Moves"),
-      stat_(plan_.binned.toLocaleString(), "To Trash"), stat_(plan_.files.toLocaleString(), "Files"), stat_(size(plan_.size), "Size")),
+      stat_(plan_.binned.toLocaleString(), "To Trash"), plan_.recoded ? stat_(plan_.recoded.toLocaleString(), "To re-encode") : null, stat_(plan_.files.toLocaleString(), "Files"), stat_(size(plan_.size), "Size")),
     h("div", { class: "bar", style: "margin:14px 0 0" }, btn("Dry run", dry, "pri"),
       h("span", { class: "meta" }, nothing ? "Nothing to move" : problems.length ? `${problems.length} to fix` : ok ? "Disk matches the index" : "Run a dry run first"))),
     problems.length ? h("div", { class: "card" }, h("h2", {}, "Fix first"), ...problems.map(p => h("div", { class: "kv" }, h("span", {}, p)))) : null,
+    plan_.unproven ? h("div", { class: "card" }, h("h2", {}, `${plural(plan_.unproven, "file")} matched by samples only`),
+      h("p", { class: "meta note" }, "These are marked for deletion because another copy matches on its ends and samples. A false match is very unlikely, and you can go ahead. Verify reads them in full if you want to be sure."),
+      h("div", { class: "bar", style: "margin:12px 0 0" }, btn("Open Duplicates", () => go("duplicates")))) : null,
     plan_.broken ? h("div", { class: "card" }, h("h2", {}, `${plural(plan_.broken, "project link")} would break`),
       h("p", { class: "meta note" }, "The project will ask you to find these files. You can still go ahead."),
       ...plan_.links.slice(0, 20).map(x => kv(x.project, x.clip + (x.deleted ? " (deleted)" : " (moved apart)"))),

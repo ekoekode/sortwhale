@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS nodes (
   born REAL);
 CREATE INDEX IF NOT EXISTS nodes_parent ON nodes(parent_id);
 CREATE INDEX IF NOT EXISTS nodes_size ON nodes(size) WHERE kind='file';
+-- totals over live files read this small index instead of every row
+CREATE INDEX IF NOT EXISTS nodes_live_files ON nodes(size) WHERE kind='file' AND present=1;
 CREATE INDEX IF NOT EXISTS nodes_inode ON nodes(dev, inode);
 CREATE INDEX IF NOT EXISTS nodes_sample ON nodes(sample_hash) WHERE sample_hash IS NOT NULL;
 CREATE TABLE IF NOT EXISTS queue (node_id INTEGER PRIMARY KEY);
@@ -34,8 +36,14 @@ CREATE TABLE IF NOT EXISTS candidates (
 CREATE TABLE IF NOT EXISTS proposals (
   node_id INTEGER PRIMARY KEY, dest BLOB NOT NULL, reason TEXT, conflict INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS projects (node_id INTEGER PRIMARY KEY, status TEXT, detail TEXT);
+-- what a project file named, kept until the file changes so it is not opened again
+CREATE TABLE IF NOT EXISTS project_cache (node_id INTEGER PRIMARY KEY, mtime_ns INTEGER, size INTEGER, refs TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS refs (project_id INTEGER, node_id INTEGER, PRIMARY KEY (node_id, project_id));
 CREATE INDEX IF NOT EXISTS refs_project ON refs(project_id);
+CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'never', started REAL, finished REAL, seconds REAL,
+  count INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT '', ran INTEGER NOT NULL DEFAULT 0,
+  stale INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS groups (id INTEGER PRIMARY KEY, folder BLOB, name TEXT, status TEXT);
 CREATE TABLE IF NOT EXISTS members (group_id INTEGER, node_id INTEGER, role TEXT,
   PRIMARY KEY (node_id, group_id));
@@ -63,6 +71,13 @@ pub fn folders(con: &Connection) -> Result<(Vec<u8>, Vec<u8>)> {
     Ok((get("sorted", "sorted")?, get("deleted", "_deleted")?))
 }
 
+/// Where files wait to be re-encoded, relative to the scanned folder.
+pub fn recode_folder(con: &Connection) -> Result<Vec<u8>> {
+    let saved: Option<Vec<u8>> =
+        con.query_row("SELECT value FROM meta WHERE key='recode'", [], |r| r.get(0)).optional()?;
+    Ok(saved.unwrap_or_else(|| b"re-encode".to_vec()))
+}
+
 pub fn connect(path: &Path) -> Result<Connection> {
     // Created owner-only before SQLite sees it: the names in here can be sensitive.
     OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path)?;
@@ -71,5 +86,9 @@ pub fn connect(path: &Path) -> Result<Connection> {
     // TRUNCATE rather than WAL: safe on shared and network volumes.
     con.query_row("PRAGMA journal_mode=TRUNCATE", [], |_| Ok(()))?;
     con.execute_batch(SCHEMA)?;
+    // a tasks table made before `stale` existed
+    if !con.prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name='stale'")?.exists([])? {
+        con.execute("ALTER TABLE tasks ADD COLUMN stale INTEGER NOT NULL DEFAULT 0", [])?;
+    }
     Ok(con)
 }

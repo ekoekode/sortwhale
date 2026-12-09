@@ -3,25 +3,9 @@ use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, Connection};
 
-use crate::projects::{self, ext, is_package, is_project_file, parent};
+use crate::projects::{self, ext, is_package, parent};
+use crate::rules::Rules;
 use crate::{db, groups, Result};
-
-const INSTALLER_EXT: [&str; 5] = [".dmg", ".pkg", ".msi", ".exe", ".iso"];
-const CACHE_DIRS: [&str; 6] = ["media cache", "media cache files", "peak files",
-    "adobe premiere pro video previews", "adobe premiere pro audio previews", "render files"];
-const CACHE_EXT: [&str; 3] = [".pek", ".cfa", ".pkf"];
-const JUNK: [&str; 3] = [".ds_store", "thumbs.db", "desktop.ini"];
-
-fn library(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "music" | "sfx" => "Music",
-        "stock" => "Stock",
-        "graphics" | "logos" => "Graphics",
-        "templates" => "Templates",
-        "fonts" => "Fonts",
-        _ => return None,
-    })
-}
 
 struct Folder {
     id: i64,
@@ -59,32 +43,35 @@ fn is_backup(list: &[Folder], children: &[usize]) -> bool {
 }
 
 /// parts: lowercased path components; backup: those below a backup root.
-fn classify(parts: &[&str], backup: Option<&[&str]>) -> Option<(&'static str, &'static str)> {
+fn classify(parts: &[&str], backup: Option<&[&str]>, rules: &Rules) -> Option<(&'static str, &'static str)> {
     let (name, above) = parts.split_last()?;
-    if JUNK.contains(name) || name.starts_with("._") {
+    if rules.has("sys_names", name) || (rules.on("sys_appledouble") && name.starts_with("._")) {
         return Some(("junk", "operating system metadata file"));
     }
     if above.iter().any(|p| is_package(p)) {
         return None; // never pick apart a project package
     }
-    if CACHE_EXT.contains(&ext(name).as_str()) || above.iter().any(|p| CACHE_DIRS.contains(p)) {
+    if rules.has("cache_ext", &ext(name)) || rules.has_any("cache_dirs", above) {
         return Some(("cache", "editing cache or preview"));
     }
     let inside = backup?; // the rules below only make sense inside a computer backup
     let dirs = &inside[..inside.len() - 1];
     let under = |n: &str| dirs.contains(&n);
-    if ["documents", "desktop", "pictures", "movies", "music"].iter().any(|n| under(n)) {
+    if rules.on("backup_personal") && ["documents", "desktop", "pictures", "movies", "music"].iter().any(|n| under(n)) {
         return Some(("user_file", "personal folder in a backup: review carefully"));
     }
-    if under("downloads") {
-        return Some(if INSTALLER_EXT.contains(&ext(name).as_str()) {
+    if rules.on("backup_downloads") && under("downloads") {
+        return Some(if rules.has("installer_ext", &ext(name)) {
             ("installer", "installer in Downloads")
         } else {
             ("download", "in a Downloads folder")
         });
     }
-    if under("caches") {
+    if rules.on("backup_caches") && under("caches") {
         return Some(("cache", "cache folder in a backup"));
+    }
+    if !rules.on("backup_system") {
+        return None;
     }
     match inside[0] {
         "windows" | "system" => Some(("system", "operating system folder in a backup")),
@@ -96,10 +83,11 @@ fn classify(parts: &[&str], backup: Option<&[&str]>) -> Option<(&'static str, &'
 }
 
 pub fn find_candidates(con: &Connection) -> Result<()> {
+    let rules = Rules::load(con)?;
     let (list, kids) = folders(con)?;
     let mut backups: Vec<String> = list
         .iter()
-        .filter(|f| kids.get(&f.id).is_some_and(|k| is_backup(&list, k)))
+        .filter(|f| rules.on("backup_detect") && kids.get(&f.id).is_some_and(|k| is_backup(&list, k)))
         .map(|f| text(&f.path))
         .collect();
     backups.sort_by_key(String::len); // outermost first
@@ -119,22 +107,24 @@ pub fn find_candidates(con: &Connection) -> Result<()> {
             });
             // a backup root is that many components deep
             let inside = root.map(|b| &parts[if b.is_empty() { 0 } else { b.split('/').count() }..]);
-            if let Some((category, reason)) = classify(&parts, inside) {
+            if let Some((category, reason)) = classify(&parts, inside, &rules) {
                 put.execute(params![id, category, reason])?;
             }
         }
     }
     // Duplicates: every copy is listed; choosing which to keep is a review step.
-    t.execute(
+    if rules.on("dup_candidates") {
+        t.execute(
         "INSERT OR IGNORE INTO candidates
          SELECT id,'duplicate','identical content in more than one file' FROM nodes
          WHERE present=1 AND sample_hash IN (SELECT sample_hash FROM nodes
            WHERE present=1 AND sample_hash IS NOT NULL
            GROUP BY sample_hash HAVING COUNT(DISTINCT dev||':'||inode)>1)",
-        [],
-    )?;
+            [],
+        )?;
+    }
     let (used, unused) = projects::usage(&t)?;
-    for id in unused {
+    for id in unused.into_iter().filter(|_| rules.on("unused")) {
         t.prepare_cached(
             "INSERT OR IGNORE INTO candidates VALUES (?1,'unused','beside a project, but no project uses it')",
         )?
@@ -204,6 +194,7 @@ fn event_date(name: &[u8]) -> Option<(i64, String, Vec<u8>)> {
 /// Suggested moves, only where there is a reason. A folder carries its contents.
 /// Anything that cannot be identified gets no suggestion and stays where it is.
 pub fn propose(con: &Connection) -> Result<()> {
+    let rules = Rules::load(con)?;
     let (list, kids) = folders(con)?;
     let mut has_project: HashSet<i64> = list
         .iter()
@@ -216,7 +207,7 @@ pub fn propose(con: &Connection) -> Result<()> {
         while let Some(row) = rows.next()? {
             let (above, name, kind): (i64, Vec<u8>, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
             let name = text(&name).to_lowercase();
-            if (kind == "file" && is_project_file(&ext(&name))) || is_package(&name) {
+            if (kind == "file" && rules.is_project_ext(&ext(&name))) || is_package(&name) {
                 has_project.insert(above);
             }
         }
@@ -231,12 +222,13 @@ pub fn propose(con: &Connection) -> Result<()> {
         }
     }
     let (top_dir, bin_dir) = db::folders(con)?;
+    let recode_dir = db::recode_folder(con)?;
     let mut out: Vec<(i64, Vec<u8>, &str)> = Vec::new();
     let below = |id: i64| kids.get(&id).map_or(&[][..], Vec::as_slice);
     let mut stack: Vec<usize> = list.iter().find(|f| f.parent.is_none()).map_or(Vec::new(), |t| below(t.id).to_vec());
     while let Some(i) = stack.pop() {
         let node = &list[i];
-        if node.path == top_dir || node.path == bin_dir || pinned.contains(&node.path) {
+        if node.path == top_dir || node.path == bin_dir || node.path == recode_dir || pinned.contains(&node.path) {
             continue;
         }
         let children = below(node.id);
@@ -245,16 +237,16 @@ pub fn propose(con: &Connection) -> Result<()> {
             continue;
         }
         let name = text(&node.name).to_lowercase();
-        if is_backup(&list, children) {
+        if rules.on("move_backups") && is_backup(&list, children) {
             out.push((node.id, [b"Drive-Backups/", &node.name[..]].concat(), "computer or drive backup"));
-        } else if let Some((year, date, event)) = event_date(&node.name) {
+        } else if let Some((year, date, event)) = event_date(&node.name).filter(|_| rules.on("move_events")) {
             let mut dest = format!("{year}/{date}").into_bytes();
             if !event.is_empty() {
                 dest.push(b'_');
                 dest.extend(event);
             }
             out.push((node.id, dest, "date in folder name"));
-        } else if let Some(kind) = library(&name) {
+        } else if let Some(kind) = rules.mapped("move_library", &name) {
             out.push((node.id, format!("Library/{kind}").into_bytes(), "library folder name"));
         } else if !(is_package(&name) || has_project.contains(&node.id) || units.contains(&node.path)) {
             stack.extend(children); // a project folder is never taken apart

@@ -192,9 +192,17 @@ impl Runner {
         let number = t.last_insert_rowid();
         {
             let mut add = t.prepare("INSERT INTO steps VALUES (?1,?2,?3,?4,?5,?6,?7,?8,0,
-                 (SELECT mtime_ns FROM nodes WHERE path=?3 AND present=1 AND kind!='dir'))")?;
+                 (SELECT mtime_ns FROM nodes WHERE path=?3 AND present=1 AND kind='file'))")?;
             for (i, m) in moves.iter().enumerate() {
                 add.execute(params![number, i as i64, m.src, m.dst, m.dir, m.files, m.bytes, m.trash])?;
+            }
+            // files sent to be re-encoded wait in a queue of their own, with the profile chosen now
+            crate::reencode::prepare(&t)?;
+            for m in moves.iter().filter(|m| m.recode) {
+                t.execute(
+                    "INSERT OR REPLACE INTO reencodes(dst,src,profile,status) VALUES (?1,?2,?3,'waiting')",
+                    params![m.dst, m.src, m.profile],
+                )?;
             }
         }
         t.commit()?;
@@ -262,17 +270,32 @@ impl Runner {
         let (shared, db_path, pace) = (self.shared.clone(), self.db.clone(), self.pace);
         self.thread = Some(std::thread::spawn(move || {
             load::background();
-            let Ok(con) = db::connect(&db_path) else { return };
-            let outcome = executor::root(&con).and_then(|root| {
-                if doing == "verifying" {
-                    check(&con, &root, run, &shared, &before)
-                } else {
-                    work(&con, &root, run, &shared, pace)
+            // whatever happens here, the run must not stay "running" with nothing working on it
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+                let con = db::connect(&db_path)?;
+                let outcome = executor::root(&con).and_then(|root| {
+                    if doing == "verifying" {
+                        check(&con, &root, run, &shared, &before)
+                    } else {
+                        work(&con, &root, run, &shared, pace)
+                    }
+                });
+                if let Err(e) = outcome {
+                    let message: String = e.to_string().chars().take(300).collect();
+                    let _ = set(&con, run, "failed", &message);
                 }
-            });
-            if let Err(e) = outcome {
-                let message: String = e.to_string().chars().take(300).collect();
-                let _ = set(&con, run, "failed", &message);
+                Ok(())
+            }));
+            let why = match attempt {
+                Ok(Ok(())) => return,
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "The run stopped unexpectedly".to_string(),
+            };
+            if let Ok(con) = db::connect(&db_path) {
+                let still: Option<String> = con.query_row("SELECT state FROM runs WHERE id=?1", [run], |r| r.get(0)).ok();
+                if matches!(still.as_deref(), Some("running") | Some("verifying")) {
+                    let _ = set(&con, run, "failed", &why.chars().take(300).collect::<String>());
+                }
             }
         }));
         Ok(())
@@ -297,6 +320,8 @@ impl Runner {
                         files: r.get(3)?,
                         bytes: r.get(4)?,
                         trash: r.get(5)?,
+                        recode: false,
+                        profile: None,
                     };
                     Ok((m, r.get(6)?))
                 })?
@@ -368,7 +393,7 @@ fn work(con: &Connection, root: &Path, run: i64, shared: &Shared, pace: f64) -> 
         }
         if isdir && !back && fs::symlink_metadata(join(root, &src)).is_ok() {
             // anything new inside since the run began would travel unnoticed
-            let m = Move { src: src.clone(), dst: dst.clone(), dir: true, files: 0, bytes: 0, trash: false };
+            let m = Move { src: src.clone(), dst: dst.clone(), dir: true, files: 0, bytes: 0, trash: false, recode: false, profile: None };
             if let Some(problem) = executor::check(con, &[m])?.into_iter().next() {
                 return Err(problem.into());
             }
@@ -392,7 +417,7 @@ fn work(con: &Connection, root: &Path, run: i64, shared: &Shared, pace: f64) -> 
 }
 
 /// Rename without replacing anything, in one indivisible step where the system offers it.
-fn no_replace(from: &Path, to: &Path) -> io::Result<()> {
+pub fn no_replace(from: &Path, to: &Path) -> io::Result<()> {
     let a = CString::new(from.as_os_str().as_bytes())?;
     let b = CString::new(to.as_os_str().as_bytes())?;
     // SAFETY: both are NUL-terminated paths that outlive the call.
@@ -423,7 +448,8 @@ fn make_folders(folder: &Path) -> Result<()> {
     }
     let parent = folder.parent().ok_or("Unsafe path")?;
     make_folders(parent)?;
-    let mode = fs::metadata(parent)?.mode() & 0o7777;
+    // no setuid, setgid or sticky bits, and always writable by us so we can fill it
+    let mode = (fs::metadata(parent)?.mode() & 0o777) | 0o700;
     fs::DirBuilder::new().mode(mode).create(folder)?;
     fs::set_permissions(folder, std::os::unix::fs::PermissionsExt::from_mode(mode))?;
     Ok(())
@@ -446,14 +472,14 @@ pub fn rename(root: &Path, a: &[u8], b: &[u8], known: Option<(i64, i64)>) -> Res
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let Some(there) = there else { return Err(format!("Missing: {}", name(a)).into()) };
-            if there.is_file() && known.is_some_and(|k| k != stamp(&there)) {
+            if known.is_some_and(|k| !there.is_file() || k != stamp(&there)) {
                 return Err(format!("Target differs from index: {}", name(b)).into());
             }
             return Ok(()); // done before an interruption
         }
         Err(e) => return Err(e.into()),
     };
-    if meta.is_file() && known.is_some_and(|k| k != stamp(&meta)) {
+    if known.is_some_and(|k| !meta.is_file() || k != stamp(&meta)) {
         return Err(format!("Changed since indexing: {}", name(a)).into());
     }
     let taken = || format!("Something is already there: {}", name(b));

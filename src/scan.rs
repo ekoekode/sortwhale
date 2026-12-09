@@ -8,7 +8,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -24,6 +24,7 @@ pub enum Progress<'a> {
     Folder { done: u64, entries: u64, files: u64, bytes: u64, path: &'a [u8] },
     Hash { sampling: bool, done: u64, total: u64, path: &'a [u8] },
     Verify { done: u64, total: u64, path: &'a [u8] },
+    Media { done: u64, total: u64, path: &'a [u8] },
     /// A piece of a large file was read: a chance to rest or stop.
     Chunk,
 }
@@ -136,15 +137,26 @@ pub fn scan(con: &Connection, root: &Path, skip: &HashSet<Vec<u8>>, tick: &mut T
         }
     };
     let root_dev = fs::symlink_metadata(root)?.dev();
-    let mut done = 0;
+    // folders already read by an earlier, interrupted part of this scan
+    let mut done: u64 = con
+        .query_row(
+            "SELECT COUNT(*) FROM nodes WHERE kind='dir' AND seen_scan=?1 AND id NOT IN (SELECT node_id FROM queue)",
+            [scan_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0) as u64;
+    // Folders are committed in groups, 50 or two seconds, not one sync each. A folder left
+    // half done by a stop stays in the queue and is simply read again, so nothing is lost.
+    con.execute_batch("BEGIN")?;
+    let (mut pending, mut since) = (0, Instant::now());
+    let outcome: Result<()> = (|| {
     loop {
         let item: Option<(i64, Vec<u8>)> = con
             .prepare_cached("SELECT n.id,n.path FROM queue q JOIN nodes n ON n.id=q.node_id LIMIT 1")?
             .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         let Some((dir_id, rel)) = item else { break };
-        // One transaction per folder: it is recorded completely or not at all.
-        let t = con.unchecked_transaction()?;
+        let t = con;
         let mut entries = 0;
         let (mut files, mut bytes) = (0, 0); // directly in this folder
         let listing = fs::read_dir(full_path(root, &rel)).and_then(|d| d.collect::<std::io::Result<Vec<_>>>());
@@ -192,10 +204,18 @@ pub fn scan(con: &Connection, root: &Path, skip: &HashSet<Vec<u8>>, tick: &mut T
             }
         }
         t.execute("DELETE FROM queue WHERE node_id=?1", [dir_id])?;
-        t.commit()?;
+        pending += 1;
+        if pending >= 50 || since.elapsed() >= Duration::from_secs(2) {
+            con.execute_batch("COMMIT; BEGIN")?;
+            (pending, since) = (0, Instant::now());
+        }
         done += 1;
         tick(Progress::Folder { done, entries, files, bytes, path: &rel })?;
     }
+    Ok(())
+    })();
+    con.execute_batch("COMMIT")?;
+    outcome?;
     let t = con.unchecked_transaction()?;
     t.execute("UPDATE nodes SET present=0 WHERE seen_scan<>?1", [scan_id])?;
     t.execute("UPDATE scans SET finished=?1 WHERE id=?2", params![db::now(), scan_id])?;
@@ -318,9 +338,25 @@ fn record(con: &Connection, scan_id: i64, column: &str, item: &Todo, value: Resu
 /// Under 1 MB is read from even the largest file. Small files are read whole by the first
 /// pass, so they are proven at once; others are proven only by `verify`.
 pub fn hash_candidates(con: &Connection, root: &Path, tick: &mut Tick) -> Result<()> {
-    let scan_id: i64 =
+    hash_ends(con, root, tick)?;
+    hash_samples(con, root, tick)
+}
+
+/// First pass: both ends of files that share a size.
+pub fn hash_ends(con: &Connection, root: &Path, tick: &mut Tick) -> Result<()> {
+    pass(con, root, false, tick)
+}
+
+/// Second pass: five pieces inside files whose ends matched.
+pub fn hash_samples(con: &Connection, root: &Path, tick: &mut Tick) -> Result<()> {
+    pass(con, root, true, tick)
+}
+
+fn pass(con: &Connection, root: &Path, sampling: bool, tick: &mut Tick) -> Result<()> {
+    let scan_id: Option<i64> =
         con.query_row("SELECT MAX(id) FROM scans WHERE finished IS NOT NULL", [], |r| r.get(0))?;
-    for sampling in [false, true] {
+    let scan_id = scan_id.ok_or("Read the folders first")?;
+    {
         let (column, group, known, matching) = if sampling {
             ("sample_hash", "size, partial_hash", "AND partial_hash IS NOT NULL",
              "n.size=g.size AND n.partial_hash=g.partial_hash")
@@ -332,7 +368,7 @@ pub fn hash_candidates(con: &Connection, root: &Path, tick: &mut Tick) -> Result
              CREATE TEMP TABLE todo AS SELECT n.id FROM nodes n JOIN (
                SELECT {group} FROM nodes WHERE kind='file' AND present=1 AND size>0 {known}
                GROUP BY {group} HAVING COUNT(DISTINCT dev||':'||inode)>1) g ON {matching}
-             WHERE n.kind='file' AND n.present=1 AND n.{column} IS NULL;"
+             WHERE n.kind='file' AND n.present=1 AND n.{column} IS NULL ORDER BY n.dev, n.inode;"
         ))?;
         let total: u64 = con.query_row("SELECT COUNT(*) FROM temp.todo", [], |r| r.get::<_, i64>(0))? as u64;
         let (mut last, mut done) = (0, 0);
@@ -346,8 +382,12 @@ pub fn hash_candidates(con: &Connection, root: &Path, tick: &mut Tick) -> Result
                 .collect::<rusqlite::Result<_>>()?;
             let Some(end) = batch.last() else { break };
             last = end.row;
+            // One transaction for a hundred files or two seconds of work. Whatever ends the loop,
+            // including a stop, commits what is done, so nothing is held open.
+            con.execute_batch("BEGIN")?;
+            let (mut pending, mut since) = (0, Instant::now());
+            let outcome: Result<()> = (|| {
             for item in batch {
-                // Nothing is left uncommitted here, so a stop or pause holds no lock.
                 tick(Progress::Hash { sampling, done, total, path: &item.path })?;
                 done += 1;
                 let small = item.size as u64 <= 2 * EDGE;
@@ -373,7 +413,17 @@ pub fn hash_candidates(con: &Connection, root: &Path, tick: &mut Tick) -> Result
                     // that was the whole file
                     con.execute("UPDATE nodes SET full_hash=?1 WHERE id=?2", params![v, item.node])?;
                 }
+                pending += 1;
+                if pending >= 100 || since.elapsed() >= Duration::from_secs(2) {
+                    // committed in groups: one sync per hundred files, not one per file
+                    con.execute_batch("COMMIT; BEGIN")?;
+                    (pending, since) = (0, Instant::now());
+                }
             }
+            Ok(())
+            })();
+            con.execute_batch("COMMIT")?;
+            outcome?;
         }
         db::touch(con)?;
     }

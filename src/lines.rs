@@ -133,7 +133,7 @@ impl Model<'_> {
         if now != item.value && now != item.base {
             return Ok(true);
         }
-        Ok(item.author == CLAUDE && self.locked(item.key.0, &item.key.1)?)
+        Ok(item.author == CLAUDE && self.locked_on(plan, item.key.0, &item.key.1)?)
     }
 
     pub fn claude_branch(&self) -> Result<String> {
@@ -145,7 +145,11 @@ impl Model<'_> {
         match have {
             Some(name) => Ok(name),
             None if self.id_of(CLAUDE).is_err() => Ok(CLAUDE.into()),
-            None => Ok(format!("{CLAUDE} {}", self.name_of(plan)?).chars().take(40).collect()),
+            None => {
+                // the plan's number keeps two long plan names from sharing one branch
+                let label: String = self.name_of(plan)?.chars().take(26).collect();
+                Ok(format!("{CLAUDE} {label} #{plan}"))
+            }
         }
     }
 

@@ -22,7 +22,7 @@ use crate::api::Reader;
 use crate::jobs::Job;
 use crate::plan::Model;
 use crate::runner::Runner;
-use crate::{claude, db, executor, jobs, media, writes, Result};
+use crate::{claude, db, executor, jobs, media, reencode, writes, Result};
 
 macro_rules! page {
     ($name:literal, $kind:literal) => {
@@ -31,7 +31,7 @@ macro_rules! page {
 }
 
 const HTML: &str = include_str!("../web/index.html");
-const PAGES: [(&str, &str, &str); 9] = [
+const PAGES: [(&str, &str, &str); 10] = [
     page!("style.css", "text/css"),
     page!("core.js", "text/javascript"),
     page!("selection.js", "text/javascript"),
@@ -39,6 +39,7 @@ const PAGES: [(&str, &str, &str); 9] = [
     page!("filters.js", "text/javascript"),
     page!("review.js", "text/javascript"),
     page!("screens.js", "text/javascript"),
+    page!("reencode.js", "text/javascript"),
     page!("run.js", "text/javascript"),
     page!("app.js", "text/javascript"),
 ];
@@ -72,6 +73,7 @@ struct App {
     reader: Reader,
     job: Job,
     runner: Runner,
+    encoder: reencode::Encoder,
 }
 
 #[derive(Default)]
@@ -83,11 +85,15 @@ struct Logins {
 struct Server {
     app: Mutex<App>,
     logins: Mutex<Logins>,
+    claude_failures: Mutex<Vec<f64>>, // wrong agent keys, apart from the human login
     token: String,
     key: [u8; 32], // signs file links
     password: Option<String>,
-    claude_key: Option<String>,
-    db: PathBuf,
+    claude_key: Mutex<Option<String>>, // from the flag, or made in the app and kept in a file
+    key_from_flag: bool,
+    db: Mutex<PathBuf>, // the database in use; changed when you switch
+    allow_moves: bool,
+    pace: f64,
     allowed: Vec<String>, // Host headers accepted
     tls: Option<Arc<ServerConfig>>,
 }
@@ -135,6 +141,26 @@ fn tls_config(cert: &Path, key: &Path) -> Result<Arc<ServerConfig>> {
     Ok(Arc::new(config))
 }
 
+fn key_file(db: &Path) -> PathBuf {
+    db.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).join("agent.key")
+}
+
+/// Open a database and everything that works on it.
+fn open_app(db: &Path, claude: bool, allow_moves: bool, pace: f64) -> Result<App> {
+    if db.exists() {
+        jobs::backup(db)?;
+    }
+    let con = db::connect(db)?;
+    Model::new(&con)?.seed()?; // an index made from the command line
+    if claude {
+        claude::prepare(&con)?;
+    } else {
+        claude::remove(db);
+    }
+    let runner = Runner::new(db, allow_moves, pace)?;
+    Ok(App { con, reader: Reader::new(db), job: Job::new(db), runner, encoder: reencode::Encoder::new(db) })
+}
+
 /// Prepare everything and bind the port; `Running::serve` then answers.
 pub fn start(options: Options) -> Result<Running> {
     let remote = !options.host.is_loopback();
@@ -152,17 +178,18 @@ pub fn start(options: Options) -> Result<Running> {
     if options.claude_key.as_ref().is_some_and(|k| k.len() < 32 || Some(k) == options.password.as_ref()) {
         return Err("Claude's key needs 32+ characters and must not be your password".into());
     }
+    // a key made in the app is kept next to the databases, so it lasts across restarts and updates
+    let key_from_flag = options.claude_key.is_some();
+    let claude_key = options.claude_key.clone().or_else(|| {
+        let dir = crate::databases::remembered(&options.db);
+        std::fs::read_to_string(key_file(&dir)).ok().map(|k| k.trim().to_string())
+            .filter(|k| k.len() >= 32 && Some(k) != options.password.as_ref())
+    });
     let tls = options.tls.as_ref().map(|(c, k)| tls_config(c, k)).transpose()?;
-    if options.db.exists() {
-        jobs::backup(&options.db)?;
-    }
+    // an update starts on the database chosen last time
+    let db = crate::databases::remembered(&options.db);
     println!("Preparing the index (slow only after a new scan)…");
-    let con = db::connect(&options.db)?;
-    Model::new(&con)?.seed()?; // an index made from the command line
-    match options.claude_key {
-        Some(_) => claude::prepare(&con)?,
-        None => claude::remove(&options.db),
-    }
+    let app = open_app(&db, claude_key.is_some(), options.allow_moves, options.pace)?;
     let listener = TcpListener::bind((options.host, options.port))?;
     let address = listener.local_addr()?;
     let port = address.port();
@@ -170,22 +197,29 @@ pub fn start(options: Options) -> Result<Running> {
     for name in &options.names {
         allowed.push(name.to_lowercase());
         allowed.push(format!("{}:{port}", name.to_lowercase()));
+        if name.contains(':') {
+            // an IPv6 address is written in brackets in a Host header
+            allowed.push(format!("[{}]", name.to_lowercase()));
+            allowed.push(format!("[{}]:{port}", name.to_lowercase()));
+        }
     }
     let scheme = if tls.is_some() { "https" } else { "http" };
     let url = match (&options.password, options.names.first()) {
         (Some(_), name) => format!("{scheme}://{}:{port}/", name.map_or("127.0.0.1", String::as_str)),
         (None, _) => format!("{scheme}://127.0.0.1:{port}/#{token}"),
     };
-    let runner = Runner::new(&options.db, options.allow_moves, options.pace)?;
-    let app = App { con, reader: Reader::new(&options.db), job: Job::new(&options.db), runner };
     let server = Server {
         app: Mutex::new(app),
         logins: Mutex::default(),
+        claude_failures: Mutex::default(),
         token,
         key: random()?,
         password: options.password,
-        claude_key: options.claude_key,
-        db: options.db,
+        claude_key: Mutex::new(claude_key),
+        key_from_flag,
+        db: Mutex::new(db),
+        allow_moves: options.allow_moves,
+        pace: options.pace,
         allowed,
         tls,
     };
@@ -225,12 +259,12 @@ impl Drop for Slot {
 /// TLS handshake) cannot hold a place for ever.
 struct Timed {
     stream: TcpStream,
-    until: Instant,
+    until: Arc<Mutex<Instant>>,
 }
 
 impl Read for Timed {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let left = self.until.saturating_duration_since(Instant::now());
+        let left = locked(&self.until).saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(std::io::ErrorKind::TimedOut.into());
         }
@@ -332,18 +366,19 @@ fn body(stream: &mut impl Read, request: &mut Request, most: usize, since: Insta
 impl Server {
     fn connection(&self, stream: TcpStream) -> std::io::Result<()> {
         stream.set_write_timeout(Some(PATIENCE))?;
-        let stream = Timed { stream, until: Instant::now() + PATIENCE };
+        let until = Arc::new(Mutex::new(Instant::now() + PATIENCE));
+        let stream = Timed { stream, until: until.clone() };
         match &self.tls {
             Some(config) => {
                 let session = ServerConnection::new(config.clone()).map_err(std::io::Error::other)?;
                 let mut secure = StreamOwned::new(session, stream);
-                self.request(&mut secure)?;
+                self.request(&mut secure, &until)?;
                 secure.conn.send_close_notify();
                 secure.flush()
             }
             None => {
                 let mut stream = stream;
-                self.request(&mut stream)
+                self.request(&mut stream, &until)
             }
         }
     }
@@ -387,14 +422,18 @@ impl Server {
         self.reply(out, code, "application/json", value.to_string().as_bytes())
     }
 
-    fn request<S: Read + Write>(&self, stream: &mut S) -> std::io::Result<()> {
+    fn request<S: Read + Write>(&self, stream: &mut S, until: &Mutex<Instant>) -> std::io::Result<()> {
         let since = Instant::now();
         let Some(mut request) = head(stream, since) else { return Ok(()) };
         // Rejecting other host names blocks DNS rebinding.
         let known = self.allowed.contains(&request.header("host").to_lowercase());
         let (path, query) = request.target.split_once('?').unwrap_or((&request.target, ""));
         match request.method.as_str() {
-            "GET" if known && path.starts_with("/file/") => self.file(stream, &request, &path[6..], query),
+            "GET" if known && path.starts_with("/file/") => {
+                // the request is in; a long download must not be cut by the time allowed for headers
+                *locked(until) = Instant::now() + Duration::from_secs(24 * 3600);
+                self.file(stream, &request, &path[6..], query)
+            }
             "GET" => {
                 let page = if path == "/" && query.is_empty() {
                     Some(("text/html", HTML))
@@ -446,8 +485,18 @@ impl Server {
     /// Claude's requests carry its own key, which opens nothing else.
     fn claude<S: Read + Write>(&self, stream: &mut S, request: &mut Request, route: &str, since: Instant) -> std::io::Result<()> {
         let known = self.allowed.contains(&request.header("host").to_lowercase());
-        let right = self.claude_key.as_ref().is_some_and(|k| same(request.header("x-claude-key"), k));
+        let right = locked(&self.claude_key).as_ref().is_some_and(|k| same(request.header("x-claude-key"), k));
         if !known || !right {
+            let now = db::now();
+            let blocked = {
+                let mut failures = locked(&self.claude_failures);
+                failures.retain(|t| now - t < 300.0);
+                failures.push(now);
+                failures.len() > 20
+            };
+            if blocked {
+                return self.json(stream, 429, &json!({ "error": "Too many tries. Wait five minutes." }));
+            }
             std::thread::sleep(Duration::from_secs(1));
             return self.json(stream, 403, &json!({ "error": "Not authorized" }));
         }
@@ -459,19 +508,40 @@ impl Server {
                     if app.job.running() {
                         return Err("Indexing is running".into());
                     }
-                    claude::refresh(&Model::over(&app.con), &self.db)?;
+                    claude::refresh(&Model::over(&app.con), &locked(&self.db))?;
                 }
                 // runs without the lock, so a slow query does not hold up the page
-                return claude::query(&self.db, a["sql"].as_str().ok_or("query needs sql")?);
+                let path = locked(&self.db).clone();
+                return claude::query(&path, a["sql"].as_str().ok_or("query needs sql")?);
             }
-            let app = locked(&self.app);
+            if route == "app" {
+                // the app's own read requests, with its caching: names, hashes, duplicates, projects,
+                // suggestions, branches. Never previews or file contents.
+                let name = a["route"].as_str().unwrap_or("");
+                if !claude::READ.contains(&name) {
+                    return Err(format!("Unknown request. Use one of: {}", claude::READ.join(", ")).into());
+                }
+                let mut app = locked(&self.app);
+                let args = if a["args"].is_object() { a["args"].clone() } else { json!({}) };
+                if name == "index" {
+                    let App { con, job, .. } = &mut *app;
+                    return job.request(con, "index", &args);
+                }
+                if app.job.running() {
+                    return Err("Indexing is running".into());
+                }
+                let App { con, reader, .. } = &mut *app;
+                return reader.answer(&Model::over(con), name, &args);
+            }
+            let mut app = locked(&self.app);
             if app.job.running() {
                 return Err("Indexing is running".into());
             }
+            app.reader.forget(); // Claude's answers can change decisions
             if app.runner.busy() && route == "change" {
                 return Err("A run is in progress".into());
             }
-            claude::answer(&self.db, &Model::over(&app.con), route, &a)
+            claude::answer(&locked(&self.db).clone(), &Model::over(&app.con), route, &a)
         });
         match answer {
             Ok(out) => self.json(stream, 200, &out),
@@ -512,15 +582,254 @@ impl Server {
         self.json(stream, 200, &json!({ "token": token }))
     }
 
-    fn api(&self, route: &str, a: &Value) -> Result<Value> {
+    /// A step that cannot be undone asks again: your password, or on this machine alone (no
+    /// password) the word given typed back. Wrong tries count toward the same limit as sign-in.
+    fn confirm(&self, a: &Value, word: &str) -> Result<()> {
+        match &self.password {
+            Some(password) => {
+                let now = db::now();
+                {
+                    let mut logins = locked(&self.logins);
+                    logins.failures.retain(|t| now - t < 300.0);
+                    if logins.failures.len() >= 10 {
+                        return Err("Too many tries. Wait five minutes.".into());
+                    }
+                    logins.failures.push(now);
+                }
+                if !same(a["password"].as_str().unwrap_or(""), password) {
+                    std::thread::sleep(Duration::from_secs(1));
+                    return Err("Wrong password".into());
+                }
+                let mut logins = locked(&self.logins);
+                if let Some(at) = logins.failures.iter().position(|&t| t == now) {
+                    logins.failures.remove(at);
+                }
+                Ok(())
+            }
+            None if a["confirm"].as_str() == Some(word) => Ok(()),
+            None => Err(format!("Type {word} to confirm").into()),
+        }
+    }
+
+    /// The key an agent uses: made here, shown to you, kept in a file next to the databases.
+    fn agent(&self, route: &str, a: &Value) -> Result<Value> {
+        let db = locked(&self.db).clone();
+        let file = key_file(&db);
+        let busy = {
+            let app = locked(&self.app);
+            app.job.running() || app.runner.busy() || app.encoder.busy()
+        };
+        match route {
+            "agent_status" => {}
+            "agent_enable" | "agent_regenerate" => {
+                if self.key_from_flag {
+                    return Err("The key is set by the server's start command".into());
+                }
+                if busy {
+                    return Err("Pause or stop indexing and runs first".into());
+                }
+                let have = locked(&self.claude_key).is_some();
+                if route == "agent_regenerate" {
+                    self.confirm(a, "regenerate")?;
+                } else if have {
+                    return Err("Already on".into());
+                }
+                let key = secret()?.chars().chain(secret()?.chars()).collect::<String>(); // 96 hex characters
+                let key = match &self.password {
+                    Some(p) if *p == key => return Err("Try again".into()),
+                    _ => key,
+                };
+                {
+                    // owner-only before the key goes in
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&file)?;
+                    f.write_all(key.as_bytes())?;
+                }
+                claude::prepare(&locked(&self.app).con)?;
+                *locked(&self.claude_key) = Some(key);
+            }
+            "agent_disable" => {
+                if self.key_from_flag {
+                    return Err("The key is set by the server's start command".into());
+                }
+                if busy {
+                    return Err("Pause or stop indexing and runs first".into());
+                }
+                self.confirm(a, "disable")?;
+                let _ = std::fs::remove_file(&file);
+                claude::remove(&db);
+                *locked(&self.claude_key) = None;
+            }
+            "agent_key" => {} // handled below: only an authorised page can ask
+            _ => return Err("Unknown request".into()),
+        }
+        let key = locked(&self.claude_key).clone();
+        let mut out = json!({ "enabled": key.is_some(), "flag": self.key_from_flag, "password": self.password.is_some() });
+        if route == "agent_key" || route == "agent_enable" || route == "agent_regenerate" {
+            // shown only where you asked for it; a key set by the start command is never shown
+            if !self.key_from_flag {
+                out["key"] = key.into();
+            }
+        }
+        Ok(out)
+    }
+
+    /// The list of databases, switching between them, new ones and deleting.
+    /// Profiles, sample tests and the queue of files to re-encode.
+    fn reencode(&self, route: &str, a: &Value) -> Result<Value> {
+        let db = locked(&self.db).clone();
         let mut app = locked(&self.app);
-        let App { con, reader, job, runner } = &mut *app;
+        let App { con, job, runner, encoder, .. } = &mut *app;
+        let tools = json!({ "ffmpeg": crate::probe::find("ffmpeg").is_some() && crate::probe::find("ffprobe").is_some(), "moves": self.allow_moves });
+        let with = |mut v: Value, tools: &Value| { v["tools"] = tools.clone(); v };
+        match route {
+            "recode_profiles" => Ok(with(json!({ "encoder": reencode::encoder_info(), "defaults": reencode::defaults(), "saved": reencode::saved(con)?, "profiles": reencode::profiles(con)? }), &tools)),
+            "recode_profiles_save" => {
+                if encoder.busy() {
+                    return Err("Wait for the encoding to finish".into());
+                }
+                reencode::save(con, &a["profiles"])?;
+                Ok(with(json!({ "saved": reencode::saved(con)?, "profiles": reencode::profiles(con)? }), &tools))
+            }
+            "recode_test" => {
+                if job.running() {
+                    return Err("Indexing is running".into());
+                }
+                let ids: Vec<i64> = a["ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
+                encoder.start_test(executor::root(con)?, ids, a["profiles"].clone())?;
+                Ok(json!({ "started": true }))
+            }
+            "recode_test_status" => {
+                reencode::expire_tests(con, &db)?;
+                Ok(with(json!({ "state": encoder.status(), "tests": reencode::tests(con, &self.key)? }), &tools))
+            }
+            "recode_test_clear" => {
+                if encoder.busy() {
+                    return Err("Wait for the encoding to finish".into());
+                }
+                reencode::clear_tests(con, &db)?;
+                Ok(json!({ "cleared": true }))
+            }
+            "recode_space" => Ok(reencode::space(con)?),
+            "recode_queue" => Ok(with(json!({ "state": encoder.status(), "queue": reencode::queue(con, a["status"].as_str().unwrap_or(""), a["offset"].as_i64().unwrap_or(0))? }), &tools)),
+            "recode_run" => {
+                match a["action"].as_str().unwrap_or("") {
+                    "start" | "retry" => {
+                        if !self.allow_moves {
+                            return Err("Encoding writes new files next to the originals. Start the server with --allow-moves to allow it.".into());
+                        }
+                        if job.running() || runner.busy() || encoder.busy() {
+                            return Err("Wait for indexing and Apply to finish".into());
+                        }
+                        encoder.start_queue(executor::root(con)?, a["action"] == "retry")?;
+                    }
+                    "pause" => encoder.pause(true),
+                    "resume" => encoder.pause(false),
+                    "stop" => encoder.stop(),
+                    _ => return Err("Unknown action".into()),
+                }
+                Ok(json!({ "state": encoder.status() }))
+            }
+            _ => Err("Unknown request".into()),
+        }
+    }
+
+    fn databases(&self, route: &str, a: &Value) -> Result<Value> {
+        let current = locked(&self.db).clone();
+        let file = a["file"].as_str().unwrap_or("");
+        let switch = |path: PathBuf| -> Result<()> {
+            let mut app = locked(&self.app);
+            if app.job.running() || app.runner.busy() || app.encoder.busy() {
+                return Err("Pause or stop indexing and runs before switching".into());
+            }
+            let fresh = open_app(&path, locked(&self.claude_key).is_some(), self.allow_moves, self.pace)?;
+            *app = fresh;
+            crate::databases::remember(&path)?;
+            *locked(&self.db) = path;
+            Ok(())
+        };
+        let mut note = Value::Null;
+        match route {
+            "db_list" => {}
+            "db_activate" => {
+                let path = current.with_file_name(file);
+                if !crate::databases::list(&current)?.iter().any(|e| e["file"] == file) {
+                    return Err("No such database".into());
+                }
+                switch(path)?;
+            }
+            "db_new" => {
+                let (path, existed) = crate::databases::create(&current, a["folder"].as_str().unwrap_or(""))?;
+                if existed {
+                    note = "There was already a database for that folder. It is active now.".into();
+                }
+                switch(path)?;
+            }
+            "db_delete" => {
+                let name = file.trim_end_matches(".db");
+                self.confirm(a, name)?;
+                let app = locked(&self.app);
+                if app.job.running() || app.runner.busy() || app.encoder.busy() {
+                    return Err("Pause or stop indexing and runs first".into());
+                }
+                crate::databases::delete(&current, file)?;
+            }
+            _ => return Err("Unknown request".into()),
+        }
+        let current = locked(&self.db).clone();
+        let busy = {
+            let app = locked(&self.app);
+            app.job.running() || app.runner.busy() || app.encoder.busy()
+        };
+        Ok(json!({ "databases": crate::databases::list(&current)?, "busy": busy, "note": note,
+            "password": self.password.is_some() }))
+    }
+
+    /// The dry run walks the disk, which can take a while. Only the database work holds the lock, so
+    /// the page, previews and progress stay responsive meanwhile.
+    fn dry_run(&self, a: &Value) -> Result<Value> {
+        let _ = a;
+        let (moves, mut problems) = {
+            let app = locked(&self.app);
+            if app.job.running() {
+                return Err("Indexing is running".into());
+            }
+            executor::operations(&Model::over(&app.con))?
+        };
+        if problems.is_empty() {
+            let path = locked(&self.db).clone();
+            let con = db::connect(&path)?;
+            problems = executor::check(&con, &moves)?;
+        }
+        let app = locked(&self.app);
+        executor::summary(&Model::over(&app.con), &moves, &problems)
+    }
+
+    fn api(&self, route: &str, a: &Value) -> Result<Value> {
+        if route.starts_with("db_") {
+            return self.databases(route, a);
+        }
+        if route.starts_with("agent_") {
+            return self.agent(route, a);
+        }
+        if route.starts_with("recode_") && route != "recode_list" {
+            return self.reencode(route, a);
+        }
+        if route == "apply_check" {
+            return self.dry_run(a);
+        }
+        let mut app = locked(&self.app);
+        let App { con, reader, job, runner, encoder, .. } = &mut *app;
         let model = Model::over(con);
         // nothing may change under a run's feet
         let changes = writes::changes(route, a)
-            || ["index_start", "index_settings", "verify_hashes"].contains(&route);
+            || ["index_start", "index_settings", "index_rule", "index_run", "index_enable", "verify_hashes"].contains(&route);
         if runner.busy() && changes {
             return Err("A run is in progress".into());
+        }
+        // answers kept for repeat page loads are wrong after any write, run or re-index
+        if changes || route == "run" || route.starts_with("index") {
+            reader.forget();
         }
         if route == "verify_hashes" {
             if job.running() {
@@ -536,7 +845,22 @@ impl Server {
             return Ok(json!({ "sets": count }));
         }
         if route.starts_with("index") {
-            return job.request(con, route, a);
+            // reading every file again throws away the comparisons made so far, which can be days
+            // of work: ask for the password first
+            let wipes = (route == "index_start" && a["mode"] == "run") || (route == "index_run" && a["force"] == true);
+            if wipes && !job.running() {
+                let any: bool = con.query_row("SELECT EXISTS(SELECT 1 FROM nodes WHERE partial_hash IS NOT NULL)", [], |r| r.get(0))?;
+                if any {
+                    self.confirm(a, "reindex")?;
+                }
+            }
+            if encoder.busy() && matches!(route, "index_start" | "index_run") {
+                return Err("Wait for the re-encoding to finish".into());
+            }
+            let mut out = job.request(con, route, a)?;
+            out["secret"] = self.password.is_some().into();
+            out["claude"] = locked(&self.claude_key).is_some().into();
+            return Ok(out);
         }
         if job.running() {
             return Err("Indexing is running".into());
@@ -544,6 +868,9 @@ impl Server {
         match route {
             "preview" => media::describe(con, &self.key, a["id"].as_i64().ok_or("Unknown id")?),
             "run" => {
+                if encoder.busy() && matches!(a["action"].as_str(), Some("start" | "resume" | "undo" | "verify")) {
+                    return Err("Wait for the re-encoding to finish".into());
+                }
                 let depth = a["depth"].as_u64().unwrap_or(4).clamp(1, 6) as usize;
                 match a["action"].as_str().unwrap_or("") {
                     "" => {}
@@ -560,17 +887,12 @@ impl Server {
                 }
                 runner.status(&model, depth)
             }
-            "apply" | "apply_check" => {
-                let (moves, mut problems) = executor::operations(&model)?;
-                if route == "apply_check" && problems.is_empty() {
-                    problems = executor::check(con, &moves)?;
-                }
+            "apply" => {
+                let (moves, problems) = executor::operations(&model)?;
                 let mut out = executor::summary(&model, &moves, &problems)?;
-                if route == "apply" {
-                    // search and sort only change the moves listed, never what is applied
-                    let text = |k: &str| a[k].as_str().unwrap_or("").to_string();
-                    executor::listed(&mut out, &moves, &text("q"), &text("kind"), &text("sort"));
-                }
+                // search and sort only change the moves listed, never what is applied
+                let text = |k: &str| a[k].as_str().unwrap_or("").to_string();
+                executor::listed(&mut out, &moves, &text("q"), &text("kind"), &text("sort"));
                 Ok(out)
             }
             _ if writes::changes(route, a) => writes::answer(&model, route, a),
@@ -581,7 +903,8 @@ impl Server {
     /// Stream a file, or the requested part of it, to whoever holds a link we signed.
     fn file(&self, out: &mut impl Write, request: &Request, id: &str, query: &str) -> std::io::Result<()> {
         let args: HashMap<&str, &str> = query.split('&').filter_map(|p| p.split_once('=')).collect();
-        let node: Option<i64> = id.parse().ok();
+        let sample = id.strip_prefix('t');
+        let node: Option<i64> = sample.unwrap_or(id).parse::<i64>().ok().map(|n| n + if sample.is_some() { media::TEST_BASE } else { 0 });
         let expires: Option<u64> = args.get("e").and_then(|e| e.parse().ok());
         let (Some(node), Some(expires), Some(k)) = (node, expires, args.get("k")) else {
             return self.reply(out, 404, "text/plain", b"");
@@ -589,7 +912,12 @@ impl Server {
         if !media::signed(&self.key, node, expires, k) {
             return self.reply(out, 403, "text/plain", b"");
         }
-        let found = media::locate(&locked(&self.app).con, node);
+        let found = if sample.is_some() {
+            let db = locked(&self.db).clone();
+            reencode::sample_path(&locked(&self.app).con, &db, node - media::TEST_BASE, args.get("v") == Some(&"1")).ok_or_else(|| "No such sample".into())
+        } else {
+            media::locate(&locked(&self.app).con, node)
+        };
         let Ok((full, name)) = found else { return self.reply(out, 404, "text/plain", b"") };
         let Ok((mut file, size)) = media::open(&full) else { return self.reply(out, 404, "text/plain", b"") };
         let (group, mime) = media::kind(&name);

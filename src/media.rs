@@ -54,7 +54,7 @@ pub fn locate(con: &Connection, node: i64) -> Result<(PathBuf, String)> {
         })
         .optional()?;
     let root: Option<Vec<u8>> =
-        con.query_row("SELECT value FROM meta WHERE key='root'", [], |r| r.get(0)).optional()?;
+        con.query_row("SELECT CAST(value AS BLOB) FROM meta WHERE key='root'", [], |r| r.get(0)).optional()?;
     let (Some((path, file)), Some(root)) = (row, root) else { return Err("Not an indexed file".into()) };
     let gone = "Cannot reach the file. Is the share mounted?";
     let full = fs::canonicalize(OsStr::from_bytes(&root)).map_err(|_| gone)?.join(OsStr::from_bytes(&path));
@@ -73,6 +73,15 @@ pub fn open(full: &PathBuf) -> Result<(File, u64)> {
     }
     Ok((f, st.len()))
 }
+
+/// A signed, expiring link to something the server may stream: `prefix` is "" for an indexed file, or
+/// "t" for a test sample; `id` is its number.
+pub fn link(key: &[u8; 32], prefix: &str, id: i64) -> String {
+    let expires = db::now() as u64 + LIFETIME;
+    format!("/file/{prefix}{id}?e={expires}&k={}", sign(key, id + if prefix == "t" { TEST_BASE } else { 0 }, expires).to_hex())
+}
+/// Test samples are signed as if they were nodes this far up, so a link to one never opens a real file.
+pub const TEST_BASE: i64 = 1 << 40;
 
 pub fn describe(con: &Connection, key: &[u8; 32], node: i64) -> Result<Value> {
     let (full, name) = locate(con, node)?;

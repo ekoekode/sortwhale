@@ -254,3 +254,37 @@ fn branches_and_unreviewed_suggestions_cannot_be_applied() {
     let mut r = s.runner(0.0);
     assert!(r.start(&m, s.links(), true).is_err());
 }
+
+#[test]
+fn a_file_swapped_for_a_link_or_folder_is_not_moved_as_the_file_that_was_indexed() {
+    let s = site("swap");
+    let known = fs::metadata(s.root.join("Old/keep.wav")).map(|m| (m.len() as i64, 0)).unwrap();
+    // the index remembers a regular file; on disk a link now stands in its place
+    let moved = s.root.join("Old/keep.wav");
+    fs::remove_file(&moved).unwrap();
+    symlink("/etc/hosts", &moved).unwrap();
+    assert!(rename(&s.root, b"Old/keep.wav", b"kept.wav", Some(known)).is_err(), "a link must not pass for the file");
+    assert!(!s.root.join("kept.wav").exists());
+    // the same when the source is gone and a folder sits at the target
+    fs::remove_file(&moved).unwrap();
+    fs::create_dir_all(s.root.join("elsewhere")).unwrap();
+    assert!(rename(&s.root, b"Old/keep.wav", b"elsewhere", Some(known)).is_err(), "a folder at the target is not 'already moved'");
+}
+
+#[test]
+fn a_file_where_a_destination_folder_must_go_blocks_apply() {
+    let s = site("inway");
+    // a plain file named like the folder the plan needs
+    let way = s.root.join("sorted");
+    fs::create_dir_all(&way).ok();
+    fs::remove_dir_all(&way).unwrap();
+    fs::write(&way, "x").unwrap();
+    // a re-index sees the file, so the plan is checked against it
+    drop(s.con);
+    let con = index(&s.root, &s.db);
+    let m = Model::new(&con).unwrap();
+    m.apply_suggestions().unwrap();
+    m.apply("user", "test", &[edit(node(&con, "2019-04-21 Launch"), "dest", Some(&enc(b"sorted/2019/Launch")))]).unwrap();
+    let (_, problems) = executor::operations(&m).unwrap();
+    assert!(problems.iter().any(|p| p.contains("A file is where a folder has to go")), "{problems:?}");
+}

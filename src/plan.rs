@@ -28,8 +28,10 @@ CREATE TABLE IF NOT EXISTS changes (
 CREATE INDEX IF NOT EXISTS changes_set ON changes(set_id);
 ";
 /// these reach into a folder
-pub const INHERITED: [&str; 4] = ["dest", "delete", "verified", "private"];
-const CLAUDE_FIELDS: [&str; 6] = ["dest", "delete", "score", "reason", "note", "nomove"];
+pub const INHERITED: [&str; 5] = ["dest", "delete", "verified", "private", "recode"];
+/// What a file marked for re-encoding is made with.
+pub const PROFILES: [&str; 3] = ["high", "medium", "low"];
+const CLAUDE_FIELDS: [&str; 7] = ["dest", "delete", "score", "reason", "note", "nomove", "recode"];
 const USER_ONLY: [&str; 3] = ["verified", "private", "reviewed"];
 
 /// (value, author)
@@ -79,8 +81,13 @@ fn join(folder: &[u8], name: &[u8]) -> Vec<u8> {
 }
 
 pub fn check_dest(path: &[u8], bin: &[u8]) -> Result<()> {
+    check_dest_in(path, &[bin])
+}
+
+/// A destination may not be inside Trash or the re-encode folder, which the app manages.
+pub fn check_dest_in(path: &[u8], managed: &[&[u8]]) -> Result<()> {
     let bad_part = |p: &[u8]| p.is_empty() || p == b"." || p == b".." || p[0] == b'@' || p[0] == b'#';
-    if path.contains(&0) || under(path, bin) || path.split(|&c| c == b'/').any(bad_part) {
+    if path.contains(&0) || managed.iter().any(|m| under(path, m)) || path.split(|&c| c == b'/').any(bad_part) {
         return Err("Not a usable destination (Trash and system folders are set by the app)".into());
     }
     Ok(())
@@ -96,6 +103,11 @@ impl<'a> Model<'a> {
     pub fn new(con: &'a Connection) -> Result<Self> {
         con.execute_batch(SCHEMA)?;
         con.execute_batch(crate::tree::SCHEMA)?;
+        // an index made before re-encoding existed: its derived rows get the new column, empty
+        let has: bool = con.prepare("SELECT 1 FROM pragma_table_info('eff') WHERE name='rec'")?.exists([])?;
+        if !has {
+            con.execute("ALTER TABLE eff ADD COLUMN rec TEXT", [])?;
+        }
         con.execute(
             "INSERT INTO lines(name,created) SELECT ?1,?2 WHERE NOT EXISTS (SELECT 1 FROM lines)",
             params![ROOT, db::now()],
@@ -108,6 +120,13 @@ impl<'a> Model<'a> {
     /// A model on a database that `new` has already prepared.
     pub fn over(con: &'a Connection) -> Self {
         Model { con, view: None }
+    }
+
+    /// Is this an audio or video file (by its name)?
+    pub fn is_media(&self, node: i64) -> Result<bool> {
+        let path: Vec<u8> = self.con.query_row("SELECT path FROM nodes WHERE id=?1", [node], |r| r.get(0)).optional()?.ok_or("Unknown id")?;
+        let kind: String = self.con.query_row("SELECT kind FROM nodes WHERE id=?1", [node], |r| r.get(0))?;
+        Ok(kind == "dir" || crate::probe::is_media(&path))
     }
 
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
@@ -282,19 +301,41 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
+    /// Did you mark this file, or a folder above it, Keep ("0") or Delete ("1")? Neither is re-encoded.
+    pub fn marked_keep(&self, node: i64, value: &str) -> Result<bool> {
+        let line = self.open_line()?;
+        let mut at = node;
+        loop {
+            if self.said(line, at, "delete")?.is_some_and(|s| s.1 == "user" && s.0 == value) {
+                return Ok(true);
+            }
+            match self.parent(at)? {
+                Some(up) => at = up,
+                None => return Ok(false),
+            }
+        }
+    }
+
     /// May Claude change this? Not if it is private, verified or something you decided.
     pub fn locked(&self, node: i64, field: &str) -> Result<bool> {
+        self.locked_on(self.open_line()?, node, field)
+    }
+
+    /// The same, as seen from a given plan or branch rather than the one that is open.
+    pub fn locked_on(&self, line: i64, node: i64, field: &str) -> Result<bool> {
         let row: Option<(bool, bool)> = self
             .con
             .query_row("SELECT priv,ver FROM eff WHERE id=?1", [node], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
-        let Some((false, verified)) = row else { return Err("Unknown id".into()) };
-        let line = self.open_line()?;
+        let Some((private, verified)) = row else { return Err("Unknown id".into()) };
+        if private {
+            return Ok(true);
+        }
         if verified || self.of_node(line, node)?.values().any(|s| s.1 == "user") {
             return Ok(true);
         }
         // a folder-level move or delete decision of yours covers what is inside it
-        if field == "dest" || field == "delete" {
+        if field == "dest" || field == "delete" || field == "recode" {
             let mut at = node;
             while let Some(up) = self.parent(at)? {
                 if self.said(line, up, field)?.is_some_and(|s| s.1 == "user") {
@@ -363,6 +404,9 @@ impl<'a> Model<'a> {
             let field = e.field.as_str();
             if !(CLAUDE_FIELDS.contains(&field) || (author == "user" && USER_ONLY.contains(&field))) {
                 return Err(format!("{author} may not set {field}").into());
+            }
+            if field == "recode" && e.value.as_deref().is_some_and(|v| !PROFILES.contains(&v)) {
+                return Err("Re-encode as high, medium or low".into());
             }
             if author == CLAUDE {
                 if self.locked(e.node, field)? {
@@ -471,6 +515,7 @@ impl<'a> Model<'a> {
         }
         items.extend(folders.iter().map(|f| (f.clone(), None)));
         let bin = db::folders(self.con)?.1;
+        let recode = db::recode_folder(self.con)?;
         let mut out: HashMap<i64, Vec<u8>> = HashMap::new();
         for (source, own) in &items {
             let at = source.iter().rposition(|&c| c == b'/');
@@ -483,7 +528,7 @@ impl<'a> Model<'a> {
                 }
                 None => join(into, at.map_or(&source[..], |i| &source[i + 1..])),
             };
-            check_dest(&target, &bin)?;
+            check_dest_in(&target, &[&bin, &recode])?;
             if &target == source {
                 continue;
             }
@@ -508,7 +553,7 @@ impl<'a> Model<'a> {
         }
         out.into_iter()
             .map(|(node, path)| {
-                check_dest(&path, &bin)?;
+                check_dest_in(&path, &[&bin, &recode])?;
                 Ok(edit(node, "dest", Some(&enc(&path))))
             })
             .collect()

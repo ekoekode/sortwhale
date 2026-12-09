@@ -94,7 +94,7 @@ impl<W: World> Governor<W> {
     }
 
     /// What is wrong now: (0 fine, 1 busy, 2 overloaded), the reason, and whether calm.
-    fn look(&mut self) -> (u8, &'static str, bool) {
+    pub fn look(&mut self) -> (u8, &'static str, bool) {
         let (load, free) = self.world.read();
         let (load, free) = (load.unwrap_or(0.0), free.unwrap_or(1.0));
         let calm = load < CALM_LOAD && free > CALM_FREE;

@@ -6,7 +6,7 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -16,7 +16,8 @@ use serde_json::{json, Value};
 use crate::browse::name;
 use crate::load::{self, Governor, Machine};
 use crate::plan::{dec, enc, Model};
-use crate::{analyze, db, projects, scan, Result};
+use crate::rules::Rules;
+use crate::{analyze, db, probe, projects, scan, tasks, Result};
 
 #[derive(Debug)]
 struct Stopped;
@@ -52,6 +53,29 @@ pub fn settings(con: &Connection) -> Result<Value> {
         out["fixed"] = true.into();
     }
     Ok(out)
+}
+
+/// A web link that opens a folder in your file manager: `{path}` is replaced by the folder
+/// (URL-encoded), `{path2}` by the same encoded twice, as some file managers need.
+fn link(con: &Connection) -> Result<Value> {
+    Ok(saved(con, "link")?.unwrap_or_else(|| json!({ "template": "", "base": "" })))
+}
+
+fn save_link(con: &Connection, template: &str, base: &str) -> Result<()> {
+    let template = template.trim();
+    let mut base = base.trim().trim_end_matches('/').to_string();
+    if !template.is_empty() {
+        let web = template.starts_with("https://") || template.starts_with("http://");
+        if !web || template.len() > 500 || !(template.contains("{path}") || template.contains("{path2}")) {
+            return Err("The link starts with https:// and contains {path}".into());
+        }
+    }
+    if !base.is_empty() && !base.starts_with('/') {
+        base = format!("/{base}");
+    }
+    let value = json!({ "template": template, "base": base });
+    con.execute("INSERT OR REPLACE INTO meta VALUES ('link',?1)", [value.to_string()])?;
+    Ok(())
 }
 
 fn save(con: &Connection, db_path: &Path, a: &Value) -> Result<()> {
@@ -97,16 +121,23 @@ fn relative(root: &str, value: &str, what: &str) -> Result<String> {
 }
 
 /// Change where things go. Moves already planned follow the new sorted folder.
-fn save_folders(con: &Connection, sorted: &str, deleted: &str) -> Result<()> {
+fn save_folders(con: &Connection, sorted: &str, deleted: &str, recode: &str) -> Result<()> {
     let old = db::folders(con)?;
+    let old_recode = db::recode_folder(con)?;
     let root = settings(con)?["root"].as_str().unwrap_or("").to_string();
     let (sorted, deleted) = (relative(&root, sorted, "sorted")?, relative(&root, deleted, "delete")?);
-    let (a, b) = (format!("{}/", sorted.to_lowercase()), format!("{}/", deleted.to_lowercase()));
-    if a.starts_with(&b) || b.starts_with(&a) {
-        return Err("The two folders must be separate".into());
+    let recode = relative(&root, recode, "re-encode")?;
+    let named = [format!("{}/", sorted.to_lowercase()), format!("{}/", deleted.to_lowercase()), format!("{}/", recode.to_lowercase())];
+    for (i, x) in named.iter().enumerate() {
+        for y in &named[i + 1..] {
+            if x.starts_with(y) || y.starts_with(x) {
+                return Err("The three folders must be separate".into());
+            }
+        }
     }
     let new = (sorted.into_bytes(), deleted.into_bytes());
-    if new == old {
+    let recode = recode.into_bytes();
+    if new == old && recode == old_recode {
         return Ok(());
     }
     Model::new(con)?; // so the plan's tables exist
@@ -129,7 +160,7 @@ fn save_folders(con: &Connection, sorted: &str, deleted: &str) -> Result<()> {
             }
         }
     }
-    for (key, value) in [("sorted", &new.0), ("deleted", &new.1)] {
+    for (key, value) in [("sorted", &new.0), ("deleted", &new.1), ("recode", &recode)] {
         t.execute("INSERT OR REPLACE INTO meta VALUES (?1,?2)", params![key, value])?;
     }
     db::touch(&t)?;
@@ -177,7 +208,10 @@ fn stats(con: &Connection) -> Result<Value> {
 
 /// Copy the database, keeping the last five copies.
 pub fn backup(path: &Path) -> Result<()> {
-    let con = db::connect(path)?;
+    // opened as it is, without the new version's changes to the tables, so the copy is exactly
+    // what the last version left
+    let con = Connection::open(path)?;
+    con.busy_timeout(std::time::Duration::from_secs(30))?;
     let stamp: String = con.query_row("SELECT strftime('%Y%m%d-%H%M%S','now','localtime')", [], |r| r.get(0))?;
     let prefix = format!("{}.", path.file_name().and_then(OsStr::to_str).ok_or("Database name")?);
     let target = path.with_file_name(format!("{prefix}{stamp}.bak"));
@@ -204,6 +238,8 @@ struct Shared {
     /// bytes and files found so far under the top two folder levels, for the live map
     map: Mutex<BTreeMap<Vec<u8>, (u64, u64)>>,
     halt: AtomicBool,
+    /// bytes found so far by the folder scan, counted once per folder read
+    bytes: AtomicU64,
 }
 
 impl Shared {
@@ -216,6 +252,7 @@ impl Shared {
         if files == 0 {
             return;
         }
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
         let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
         let mut end = 0;
         for part in folder.split(|&c| c == b'/').take(2) {
@@ -284,11 +321,22 @@ pub struct Job {
     db_path: PathBuf,
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
+    /// totals for the Index page: counting every file is slow on a large index, so they are kept
+    /// until the data changes (a new generation) or another job starts
+    totals: Option<(String, Value)>,
+    started: u64,
+    counted: Option<(String, Value)>, // rule counts, until the rules or the index change
 }
 
 impl Job {
     pub fn new(db_path: &Path) -> Self {
-        Job { db_path: db_path.to_path_buf(), shared: Arc::default(), thread: None }
+        // a task still "running" belonged to a process that is gone
+        if let Ok(con) = db::connect(db_path) {
+            let _ = tasks::interrupted(&con);
+            let _ = tasks::adopt(&con); // an index made before tasks were recorded
+            let _ = tasks::mark_changed(&con); // what an update improved shows as outdated
+        }
+        Job { db_path: db_path.to_path_buf(), shared: Arc::default(), thread: None, totals: None, started: 0, counted: None }
     }
 
     pub fn running(&self) -> bool {
@@ -297,9 +345,16 @@ impl Job {
 
     /// mode: "run" reads every file again, "update" only what changed, "verify" the sets given.
     pub fn start(&mut self, mode: &str, sets: Vec<String>) -> Result<()> {
+        let all = tasks::ORDER.iter().map(|(id, _)| id.to_string()).collect();
+        self.begin(mode, sets, all, false)
+    }
+
+    /// Run these tasks, in their fixed order. `force` reads again what a task would otherwise keep.
+    pub fn begin(&mut self, mode: &str, sets: Vec<String>, run: Vec<String>, force: bool) -> Result<()> {
         if self.running() {
             return Err("Already running".into());
         }
+        self.started += 1;
         if !["run", "update", "verify"].contains(&mode) {
             return Err("Unknown mode".into());
         }
@@ -314,17 +369,22 @@ impl Job {
             return Err("Choose a folder in Settings first (is the drive mounted?)".into());
         }
         self.shared = Arc::default();
+        // time already spent on an interrupted run counts, so the clock carries on from there
+        let spent: f64 = con
+            .query_row("SELECT COALESCE(SUM(seconds),0) FROM tasks WHERE status='partial'", [], |r| r.get(0))
+            .unwrap_or(0.0);
         *self.shared.state() = json!({ "stage": 0, "label": "Starting", "done": 0, "total": 0, "files": 0,
-            "path": "", "started": db::now(), "since": db::now(), "expected": before });
+            "folders": 0, "path": "", "started": db::now() - spent, "since": db::now(), "expected": before,
+            "plan": run, "tasks": tasks::list(&con)? });
         let (shared, db_path, mode) = (self.shared.clone(), self.db_path.clone(), mode.to_string());
         self.thread = Some(std::thread::spawn(move || {
             load::background();
-            let outcome = work(&shared, &db_path, &root, &mode, &chosen, &sets);
+            let outcome = work(&shared, &db_path, &root, &mode, &chosen, &sets, &run, force);
             let mut s = shared.state();
             s["load"] = Value::Null;
             match outcome {
                 Ok(label) => {
-                    s["stage"] = 5.into();
+                    s["stage"] = 6.into();
                     s["label"] = label.into();
                 }
                 Err(e) if e.is::<Stopped>() => s["label"] = "Stopped. Update picks up where it left off.".into(),
@@ -346,13 +406,45 @@ impl Job {
         let text = |k: &str, other: &'static str| a[k].as_str().unwrap_or(other).to_string();
         match route {
             "index" => {}
-            "index_start" => self.start(&text("mode", ""), Vec::new())?,
+            "index_start" => {
+                let mode = text("mode", "");
+                // the legacy buttons run every task that is switched on
+                let mut run = tasks::choose(con, &json!({}))?;
+                if settings(con)?["hash"] == false {
+                    run.retain(|id| id != "ends" && id != "samples");
+                }
+                if mode == "verify" {
+                    run.clear();
+                }
+                self.begin(&mode, Vec::new(), run, false)?
+            }
             "index_stop" => self.stop(),
+            "index_rules" => {}
+            "index_enable" => {
+                if self.running() {
+                    return Err("Stop indexing first".into());
+                }
+                let on = a["enabled"].as_bool().ok_or("On or off?")?;
+                tasks::enable(con, a["id"].as_str(), a["phase"].as_str(), on)?;
+            }
+            "index_run" => {
+                let run = tasks::choose(con, a)?;
+                self.begin("update", Vec::new(), run, a["force"] == true)?;
+            }
+            "index_rule" => {
+                if self.running() {
+                    return Err("Stop indexing first".into());
+                }
+                let id = a["id"].as_str().ok_or("Which rule?")?;
+                let task = Rules::set(con, id, a)?;
+                tasks::stale(con, task)?;
+            }
             "index_settings" => {
                 if self.running() {
                     return Err("Stop indexing first".into());
                 }
-                save_folders(con, &text("sorted", "sorted"), &text("deleted", "_deleted"))?;
+                save_link(con, &text("link", ""), &text("base", ""))?;
+                save_folders(con, &text("sorted", "sorted"), &text("deleted", "_deleted"), &text("recode", "re-encode"))?;
                 save(con, &self.db_path, a)?;
             }
             _ => return Err("Unknown request".into()),
@@ -367,6 +459,7 @@ impl Job {
             job["elapsed"] = (db::now() - job["started"].as_f64().unwrap_or(0.0)).into();
             job["step"] = (db::now() - job["since"].as_f64().unwrap_or(0.0)).into();
         }
+        job["bytes"] = self.shared.bytes.load(Ordering::Relaxed).into();
         let mut out = json!({ "running": running, "job": job, "load": load });
         if running && a["map"] != false {
             out["map"] = self.shared.largest();
@@ -377,16 +470,71 @@ impl Job {
             let (sorted, deleted) = db::folders(con)?;
             chosen["sorted"] = name(&sorted).into();
             chosen["deleted"] = name(&deleted).into();
+            chosen["recode"] = name(&db::recode_folder(con)?).into();
+            chosen["link"] = link(con)?;
             out["settings"] = chosen;
-            out["stats"] = stats(con)?;
+            let key = format!("{:?} {}", meta(con, "generation")?, self.started);
+            match &self.totals {
+                Some((k, v)) if *k == key => out["stats"] = v.clone(),
+                _ => {
+                    let fresh = stats(con)?;
+                    self.totals = Some((key, fresh.clone()));
+                    out["stats"] = fresh;
+                }
+            }
+            out["tasks"] = tasks::list(con)?.into();
+            if route.starts_with("index_rule") {
+                let rules = Rules::load(con)?;
+                out["rules"] = rules.json();
+                // counting walks every file, so it is kept until the rules or the index change
+                let key = format!("{:?} {}", meta(con, "generation")?, out["rules"]);
+                match &self.counted {
+                    Some((k, v)) if *k == key => out["counts"] = v.clone(),
+                    _ => {
+                        let fresh = rules.counts(con)?;
+                        self.counted = Some((key, fresh.clone()));
+                        out["counts"] = fresh;
+                    }
+                }
+            }
         }
         Ok(out)
     }
 }
 
-fn work(shared: &Shared, db_path: &Path, root: &Path, mode: &str, chosen: &Value, sets: &[String]) -> Result<String> {
-    shared.set(0, "Backing up the database", 0, 0, b"")?;
-    backup(db_path)?;
+/// Run one task and record how it went: done with a count, partial after a stop, or failed.
+fn step<T>(shared: &Shared, con: &Connection, id: &str, count: impl FnOnce(&Connection) -> Result<i64>, run: impl FnOnce() -> Result<T>) -> Result<T> {
+    // the page shows every task while the job runs, so keep its copy current
+    let show = || {
+        if let Ok(list) = tasks::list(con) {
+            shared.state()["tasks"] = list.into();
+        }
+    };
+    tasks::begin(con, id)?;
+    show();
+    let out = match run() {
+        Ok(out) => {
+            tasks::finish(con, id, count(con)?)?;
+            Ok(out)
+        }
+        Err(e) => {
+            let (status, detail) = if e.is::<Stopped>() { ("partial", String::new()) } else { ("failed", e.to_string()) };
+            tasks::stop(con, id, status, &detail)?;
+            Err(e)
+        }
+    };
+    show();
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn work(shared: &Shared, db_path: &Path, root: &Path, mode: &str, chosen: &Value, sets: &[String], run: &[String], force: bool) -> Result<String> {
+    let wants = |id: &str| run.iter().any(|r| r == id);
+    // what suggestions and the view are made from is rebuilt, never lost: a backup is for the rest
+    if mode == "verify" || ["scan", "ends", "samples", "projects"].iter().any(|id| wants(id)) {
+        shared.set(0, "Backing up the database", 0, 0, b"")?;
+        backup(db_path)?;
+    }
     let (con, root) = scan::open(root, db_path)?;
     let open: bool = con.prepare("SELECT 1 FROM scans WHERE finished IS NULL")?.exists([])?;
     if mode == "run" && !open {
@@ -400,7 +548,10 @@ fn work(shared: &Shared, db_path: &Path, root: &Path, mode: &str, chosen: &Value
             shared.state()["load"] = json!({ "level": level, "why": why });
         })
     };
-    let mut found = 0;
+    // a resumed scan carries on counting from what it already read
+    let mut found: u64 = con
+        .query_row("SELECT COUNT(*) FROM nodes WHERE seen_scan=(SELECT id FROM scans WHERE finished IS NULL) AND path<>X''", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0) as u64;
     let skip: HashSet<Vec<u8>> = chosen["skip"]
         .as_array()
         .into_iter()
@@ -412,12 +563,19 @@ fn work(shared: &Shared, db_path: &Path, root: &Path, mode: &str, chosen: &Value
             scan::Progress::Folder { done, entries, files, bytes, path } => {
                 shared.found(path, bytes, files);
                 found += entries;
-                shared.state()["files"] = found.into();
+                {
+                    let mut s = shared.state();
+                    s["files"] = found.into();
+                    s["folders"] = done.into();
+                }
                 shared.set(1, "Reading folders", done, 0, path)?;
             }
             scan::Progress::Hash { sampling, done, total, path } => {
                 let label = if sampling { "Sampling likely duplicates" } else { "Comparing files" };
                 shared.set(2, label, done, total, path)?;
+            }
+            scan::Progress::Media { done, total, path } => {
+                shared.set(3, "Reading media details", done, total, path)?;
             }
             scan::Progress::Verify { done, total, path } => {
                 shared.set(2, "Verifying duplicates", done, total, path)?;
@@ -437,19 +595,73 @@ fn work(shared: &Shared, db_path: &Path, root: &Path, mode: &str, chosen: &Value
         }
         return Ok(label);
     }
-    shared.found_before(&con)?;
-    scan::scan(&con, &root, &skip, &mut reading)?;
-    if chosen["hash"].as_bool().unwrap_or(true) {
-        scan::hash_candidates(&con, &root, &mut reading)?;
+    if !wants("scan") && !con.prepare("SELECT 1 FROM scans WHERE finished IS NOT NULL")?.exists([])? {
+        return Err("Read the folders first".into());
     }
-    projects::read(&con, &root, &mut |done, total, path| {
-        shared.set(3, "Reading projects", done as u64, total as u64, path)
-    })?;
-    shared.set(3, "Finding candidates", 0, 0, b"")?;
-    analyze::find_candidates(&con)?;
-    shared.set(3, "Suggesting folders", 0, 0, b"")?;
-    analyze::propose(&con)?;
-    shared.set(4, "Building the view", 0, 0, b"")?;
-    Model::new(&con)?.seed()?;
+    let count = |sql: &'static str| move |con: &Connection| -> Result<i64> { Ok(con.query_row(sql, [], |r| r.get(0))?) };
+    for (id, _) in tasks::ORDER {
+        if !wants(id) {
+            continue;
+        }
+        match id {
+            "scan" => {
+                shared.found_before(&con)?;
+                step(shared, &con, id, count("SELECT COUNT(*) FROM nodes WHERE kind='file' AND present=1"), || {
+                    scan::scan(&con, &root, &skip, &mut reading)
+                })?;
+            }
+            "ends" => {
+                if force {
+                    // the ends decide which files are sampled, so everything built on them goes too
+                    con.execute("UPDATE nodes SET partial_hash=NULL, sample_hash=NULL, full_hash=NULL", [])?;
+                }
+                step(shared, &con, id, count("SELECT COUNT(*) FROM nodes WHERE partial_hash IS NOT NULL AND present=1"), || {
+                    scan::hash_ends(&con, &root, &mut reading)
+                })?;
+            }
+            "samples" => {
+                if force {
+                    con.execute("UPDATE nodes SET sample_hash=NULL", [])?;
+                }
+                step(shared, &con, id, count("SELECT COUNT(*) FROM nodes WHERE sample_hash IS NOT NULL AND present=1"), || {
+                    scan::hash_samples(&con, &root, &mut reading)
+                })?;
+            }
+            "media" => {
+                // part of a bigger run, it waits quietly until ffprobe is there; asked for alone, it says so
+                if run.len() > 1 && probe::find("ffprobe").is_none() {
+                    continue;
+                }
+                shared.set(3, "Reading media details", 0, 0, b"")?;
+                step(shared, &con, id, count("SELECT COUNT(*) FROM media WHERE error IS NULL"), || {
+                    probe::read(&con, &root, force, &mut reading)
+                })?;
+            }
+            "projects" => {
+                shared.set(4, "Reading projects", 0, 0, b"")?;
+                if force {
+                    con.execute("DELETE FROM project_cache", [])?;
+                }
+                step(shared, &con, id, count("SELECT COUNT(*) FROM projects"), || {
+                    projects::read(&con, &root, &mut |done, total, path| {
+                        shared.set(4, "Reading projects", done as u64, total as u64, path)
+                    })
+                })?;
+            }
+            "candidates" => {
+                shared.set(4, "Finding candidates", 0, 0, b"")?;
+                step(shared, &con, id, count("SELECT COUNT(*) FROM candidates"), || analyze::find_candidates(&con))?;
+            }
+            "moves" => {
+                shared.set(4, "Suggesting folders", 0, 0, b"")?;
+                step(shared, &con, id, count("SELECT COUNT(*) FROM proposals"), || analyze::propose(&con))?;
+            }
+            "build" => {
+                shared.set(5, "Building the view", 0, 0, b"")?;
+                step(shared, &con, id, |_: &Connection| Ok(1), || Model::new(&con)?.seed())?;
+            }
+            _ => {}
+        }
+    }
     Ok("Finished".into())
 }

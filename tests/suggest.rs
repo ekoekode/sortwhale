@@ -90,3 +90,35 @@ fn dated_folders_are_suggested_and_projects_stay_whole() {
         .collect();
     assert_eq!(moves, ["sorted/2018/2018-08-05_Wedding"]);
 }
+
+#[test]
+fn an_unchanged_project_is_not_opened_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = std::env::temp_dir().join(format!("sortwhale-s-{}-again", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let root = base.join("share");
+    fs::create_dir_all(root.join("P")).unwrap();
+    fs::write(root.join("P/p.prproj"), premiere(&["/x/P/a.mp4"])).unwrap();
+    fs::write(root.join("P/a.mp4"), b"aa").unwrap();
+    fs::write(root.join("P/b.mp4"), b"bb").unwrap();
+    let (con, root) = scan::open(&root, &base.join("c.db")).unwrap();
+    let read = |con: &Connection, root: &std::path::Path| {
+        scan::scan(con, root, &HashSet::new(), &mut |_| Ok(())).unwrap();
+        projects::read(con, root, &mut |_, _, _| Ok(())).unwrap();
+        let used: i64 = con.query_row("SELECT COUNT(*) FROM refs", [], |r| r.get(0)).unwrap();
+        (status(con), used)
+    };
+    assert_eq!(read(&con, &root), ("read".into(), 1));
+    // if the file were opened now it could not be read; the saved read is used instead
+    fs::set_permissions(root.join("P/p.prproj"), fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable_to_us = fs::File::open(root.join("P/p.prproj")).is_err();
+    let again = read(&con, &root);
+    if unreadable_to_us {
+        assert_eq!(again, ("read".into(), 1));
+    }
+    // a changed file is read again
+    fs::set_permissions(root.join("P/p.prproj"), fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(root.join("P/p.prproj"), premiere(&["/x/P/a.mp4", "/x/P/b.mp4"])).unwrap();
+    assert_eq!(read(&con, &root), ("read".into(), 2));
+    fs::remove_dir_all(&base).unwrap();
+}

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::Value as Sql;
-use rusqlite::{params_from_iter, OptionalExtension};
+use rusqlite::{params, params_from_iter, OptionalExtension};
 use serde_json::{json, Map, Value};
 
 use crate::browse::{file_flags, head, last, name, raw};
@@ -26,6 +26,28 @@ pub struct Filter {
     pub kind: String,
     pub year: Option<i64>,
     pub min: i64,
+    /// audio or video codec name
+    pub codec: String,
+    /// bit depth range
+    pub depth: (Option<i64>, Option<i64>),
+    /// modified date range, "YYYY-MM-DD", both ends included
+    pub dates: (String, String),
+    /// video height at least
+    pub height: i64,
+    /// overall bit rate range in kbps (audio and video)
+    pub rate: (Option<i64>, Option<i64>),
+    /// created date range, same form as `dates`
+    pub born: (String, String),
+}
+
+impl Filter {
+    fn media(&self) -> bool {
+        !self.codec.is_empty() || self.rate.0.is_some() || self.rate.1.is_some() || self.depth.0.is_some() || self.depth.1.is_some() || self.height > 0
+    }
+}
+
+fn date_ok(d: &str) -> bool {
+    d.is_empty() || (d.len() == 10 && d.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() }))
 }
 
 fn lossy(bytes: &[u8]) -> String {
@@ -64,7 +86,7 @@ impl Model<'_> {
     /// word must be in the current or planned path, or the file must belong to a project whose
     /// name has all the words.
     pub fn hits(&self, f: &Filter) -> Result<bool> {
-        if f.q.is_empty() && f.kind.is_empty() && f.year.is_none() && f.min == 0 {
+        if f.q.is_empty() && f.kind.is_empty() && f.year.is_none() && f.min == 0 && !f.media() && f.dates.0.is_empty() && f.dates.1.is_empty() && f.born.0.is_empty() && f.born.1.is_empty() {
             return Ok(false);
         }
         let con = self.con;
@@ -79,6 +101,56 @@ impl Model<'_> {
             clause += " AND e.mtime>=CAST(strftime('%s',?,'utc') AS REAL) AND e.mtime<CAST(strftime('%s',?,'utc') AS REAL)";
             args.push(Sql::Text(format!("{year:04}-01-01")));
             args.push(Sql::Text(format!("{:04}-01-01", year + 1)));
+        }
+        if ![&f.dates.0, &f.dates.1, &f.born.0, &f.born.1].into_iter().all(|d| date_ok(d)) {
+            return Err("Dates look like 2024-03-31".into());
+        }
+        if !f.dates.0.is_empty() {
+            clause += " AND e.mtime>=CAST(strftime('%s',?,'utc') AS REAL)";
+            args.push(Sql::Text(f.dates.0.clone()));
+        }
+        if !f.dates.1.is_empty() {
+            clause += " AND e.mtime<CAST(strftime('%s',?,'+1 day','utc') AS REAL)";
+            args.push(Sql::Text(f.dates.1.clone()));
+        }
+        if !f.born.0.is_empty() {
+            clause += " AND n.born>=CAST(strftime('%s',?,'utc') AS REAL)";
+            args.push(Sql::Text(f.born.0.clone()));
+        }
+        if !f.born.1.is_empty() {
+            clause += " AND n.born<CAST(strftime('%s',?,'+1 day','utc') AS REAL)";
+            args.push(Sql::Text(f.born.1.clone()));
+        }
+        if f.media() {
+            // only files whose details have been read can match
+            let mut sub = "e.id IN (SELECT node_id FROM media WHERE error IS NULL".to_string();
+            if !f.codec.is_empty() {
+                sub += " AND (v_codec=? OR a_codec=?)";
+                args.push(Sql::Text(f.codec.clone()));
+                args.push(Sql::Text(f.codec.clone()));
+            }
+            if let Some(lo) = f.depth.0 {
+                sub += " AND bit_depth>=?";
+                args.push(Sql::Integer(lo));
+            }
+            if let Some(hi) = f.depth.1 {
+                sub += " AND bit_depth<=?";
+                args.push(Sql::Integer(hi));
+            }
+            let kbps = "COALESCE(bit_rate, COALESCE(v_bit_rate,0)+COALESCE(a_bit_rate,0))/1000";
+            if let Some(lo) = f.rate.0 {
+                sub += &format!(" AND {kbps}>=?");
+                args.push(Sql::Integer(lo));
+            }
+            if let Some(hi) = f.rate.1 {
+                sub += &format!(" AND {kbps}<=?");
+                args.push(Sql::Integer(hi));
+            }
+            if f.height > 0 {
+                sub += " AND height>=?";
+                args.push(Sql::Integer(f.height));
+            }
+            clause += &format!(" AND {sub})");
         }
         if !f.kind.is_empty() {
             let kind = f.kind.clone();
@@ -127,6 +199,70 @@ impl Model<'_> {
             params_from_iter(args),
         )?;
         Ok(true)
+    }
+
+    /// What the media details hold, to offer as filters: codecs with counts, bit depths, how many.
+    pub fn media_summary(&self) -> Result<Value> {
+        crate::probe::prepare(self.con)?;
+        let list = |sql: &str| -> Result<Vec<Value>> {
+            Ok(self
+                .con
+                .prepare(sql)?
+                .query_map([], |r| Ok(json!([r.get::<_, String>(0)?, r.get::<_, i64>(1)?])))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        let total: i64 = self.con.query_row("SELECT COUNT(*) FROM media WHERE error IS NULL", [], |r| r.get(0))?;
+        // the ends of the sliders: bit rate in kbps, and the dates files were last changed
+        let (lo, hi): (Option<i64>, Option<i64>) = self.con.query_row(
+            "SELECT MIN(COALESCE(bit_rate, COALESCE(v_bit_rate,0)+COALESCE(a_bit_rate,0))/1000),
+                    MAX(COALESCE(bit_rate, COALESCE(v_bit_rate,0)+COALESCE(a_bit_rate,0))/1000) FROM media WHERE error IS NULL",
+            [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (first, last): (Option<String>, Option<String>) = self.con.query_row(
+            "SELECT strftime('%Y-%m-%d',MIN(e.mtime),'unixepoch','localtime'), strftime('%Y-%m-%d',MAX(e.mtime),'unixepoch','localtime')
+             FROM eff e WHERE e.isdir=0 AND e.mtime>0 AND e.id IN (SELECT node_id FROM media WHERE error IS NULL)",
+            [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (born_first, born_last): (Option<String>, Option<String>) = self.con.query_row(
+            "SELECT strftime('%Y-%m-%d',MIN(born),'unixepoch','localtime'), strftime('%Y-%m-%d',MAX(born),'unixepoch','localtime')
+             FROM nodes WHERE kind='file' AND present=1 AND born>0",
+            [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(json!({ "total": total, "bitrate": [lo.unwrap_or(0), hi.unwrap_or(0)], "dates": [first, last], "created": [born_first, born_last],
+            "video": list("SELECT v_codec,COUNT(*) FROM media WHERE v_codec IS NOT NULL GROUP BY v_codec ORDER BY 2 DESC")?,
+            "audio": list("SELECT a_codec,COUNT(*) FROM media WHERE a_codec IS NOT NULL GROUP BY a_codec ORDER BY 2 DESC")?,
+            "depths": list("SELECT CAST(bit_depth AS TEXT),COUNT(*) FROM media WHERE bit_depth IS NOT NULL GROUP BY bit_depth ORDER BY bit_depth")?,
+            "failed": self.con.query_row("SELECT COUNT(*) FROM media WHERE error IS NOT NULL", [], |r| r.get::<_, i64>(0))? }))
+    }
+
+    /// Files waiting to be re-encoded, with the profile and what the media details say. Paged.
+    pub fn recode_list(&self, profile: &str, offset: i64, limit: i64) -> Result<Value> {
+        crate::probe::prepare(self.con)?;
+        let recode = db::recode_folder(self.con)?;
+        let mut by = serde_json::Map::new();
+        for p in crate::plan::PROFILES {
+            let (n, bytes): (i64, i64) = self.con.query_row(
+                "SELECT COUNT(*),COALESCE(SUM(e.size),0) FROM eff e JOIN nodes n ON n.id=e.id WHERE e.rec=?1 AND e.isdir=0 AND n.present=1",
+                [p], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            by.insert(p.into(), json!([n, bytes]));
+        }
+        let mut q = self.con.prepare(
+            "SELECT e.id,n.path,e.vpath,e.size,e.rec,m.v_codec,m.a_codec,m.width,m.height,m.bit_depth,m.bit_rate,m.duration
+             FROM eff e JOIN nodes n ON n.id=e.id LEFT JOIN media m ON m.node_id=n.id
+             WHERE e.rec IS NOT NULL AND e.isdir=0 AND n.present=1 AND (?1='' OR e.rec=?1)
+             ORDER BY e.size DESC, e.id LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows: Vec<Value> = q
+            .query_map(params![profile, limit.clamp(1, 500), offset.max(0)], |r| {
+                let (path, vpath): (Vec<u8>, Vec<u8>) = (r.get(1)?, r.get(2)?);
+                let waiting = path.starts_with(&[&recode[..], b"/"].concat());
+                Ok(json!({ "id": r.get::<_, i64>(0)?, "path": name(&path),
+                    "planned": name(&if waiting { path.clone() } else { [&recode[..], b"/", &vpath[..]].concat() }),
+                    "size": r.get::<_, i64>(3)?, "profile": r.get::<_, String>(4)?, "v_codec": r.get::<_, Option<String>>(5)?,
+                    "a_codec": r.get::<_, Option<String>>(6)?, "width": r.get::<_, Option<i64>>(7)?, "height": r.get::<_, Option<i64>>(8)?,
+                    "bit_depth": r.get::<_, Option<i64>>(9)?, "bit_rate": r.get::<_, Option<i64>>(10)?, "duration": r.get::<_, Option<f64>>(11)? }))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let total: i64 = by.values().map(|v| v[0].as_i64().unwrap_or(0)).sum();
+        let total = if profile.is_empty() { total } else { by[profile][0].as_i64().unwrap_or(0) };
+        Ok(json!({ "total": total, "by": by, "rows": rows }))
     }
 
     pub fn years(&self) -> Result<Value> {
@@ -284,13 +420,17 @@ impl Model<'_> {
     /// Folders to drill into on the Deletes and Duplicates lists. `active`: temp.hit limits it.
     pub fn folder_counts(&self, tab: &str, under: &[u8], active: bool) -> Result<Value> {
         let source = if tab == "deletes" {
-            let marked: Vec<String> = self
-                .rows(self.open_line()?)?
-                .into_iter()
-                .filter(|(k, v)| k.1 == "delete" && v.0 == "1")
-                .map(|(k, _)| k.0.to_string())
-                .collect();
-            format!("id IN (SELECT node_id FROM candidates) OR id IN ({})", marked.join(","))
+            // through a temp table: thousands of ids inline would pass SQLite's length limit
+            self.con.execute_batch("CREATE TEMP TABLE IF NOT EXISTS marked (id INTEGER PRIMARY KEY); DELETE FROM temp.marked;")?;
+            {
+                let mut put = self.con.prepare("INSERT OR IGNORE INTO temp.marked VALUES (?1)")?;
+                for (k, v) in self.rows(self.open_line()?)? {
+                    if k.1 == "delete" && v.0 == "1" {
+                        put.execute([k.0])?;
+                    }
+                }
+            }
+            "id IN (SELECT node_id FROM candidates) OR id IN (SELECT id FROM temp.marked)".to_string()
         } else {
             "sample_hash IN (SELECT sample_hash FROM nodes WHERE present=1 AND sample_hash IS NOT NULL
              GROUP BY sample_hash HAVING COUNT(DISTINCT dev||':'||inode)>1)"
@@ -324,6 +464,48 @@ impl Model<'_> {
         Ok(Some([&dest[..], &path[base.len()..]].concat()))
     }
 
+    /// What a file row shows about re-encoding: its media, the profile marked, and any finished or waiting encode.
+    pub fn recoding(&self, ids: &[i64]) -> Result<HashMap<i64, Value>> {
+        let have: bool = self.con.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='reencodes')", [], |r| r.get(0))?;
+        let mut out = HashMap::new();
+        let mut q = self.con.prepare(
+            "SELECT m.v_codec,m.a_codec,m.width,m.height,m.bit_depth,m.bit_rate,m.duration,e.rec,n.path
+             FROM nodes n LEFT JOIN media m ON m.node_id=n.id AND m.error IS NULL LEFT JOIN eff e ON e.id=n.id WHERE n.id=?1",
+        )?;
+        let mut made = if have {
+            Some(self.con.prepare("SELECT status,profile,in_size,out_size,out,error FROM reencodes WHERE src=?1 OR dst=?1 ORDER BY rowid DESC LIMIT 1")?)
+        } else {
+            None
+        };
+        for &id in ids {
+            let (media, rec, path): (Value, Option<String>, Vec<u8>) = q.query_row([id], |r| {
+                let codec: Option<String> = r.get(0)?;
+                let audio: Option<String> = r.get(1)?;
+                let media = if codec.is_some() || audio.is_some() {
+                    json!({ "v_codec": codec, "a_codec": audio, "width": r.get::<_, Option<i64>>(2)?, "height": r.get::<_, Option<i64>>(3)?,
+                        "bit_depth": r.get::<_, Option<i64>>(4)?, "bit_rate": r.get::<_, Option<i64>>(5)?, "duration": r.get::<_, Option<f64>>(6)? })
+                } else {
+                    Value::Null
+                };
+                Ok((media, r.get(7)?, r.get(8)?))
+            })?;
+            let encode = match made.as_mut() {
+                Some(m) => m
+                    .query_row([&path], |r| {
+                        Ok(json!({ "status": r.get::<_, String>(0)?, "profile": r.get::<_, Option<String>>(1)?, "in_size": r.get::<_, Option<i64>>(2)?,
+                            "out_size": r.get::<_, Option<i64>>(3)?, "out": r.get::<_, Option<Vec<u8>>>(4)?.map(|o| name(&o)), "error": r.get::<_, Option<String>>(5)? }))
+                    })
+                    .optional()?
+                    .unwrap_or(Value::Null),
+                None => Value::Null,
+            };
+            if !media.is_null() || rec.is_some() || !encode.is_null() {
+                out.insert(id, json!({ "media": media, "profile": rec, "encode": encode }));
+            }
+        }
+        Ok(out)
+    }
+
     /// {node id: [project names]}
     pub fn tags(&self, ids: &[i64]) -> Result<HashMap<i64, Vec<String>>> {
         let mut q = self.con.prepare(
@@ -342,8 +524,9 @@ impl Model<'_> {
     /// Project links the plan would break: the clip no longer sits where its project looks.
     pub fn broken(&self) -> Result<Vec<Value>> {
         let bin = db::folders(self.con)?.1;
+        let recode = db::recode_folder(self.con)?;
         let mut q = self.con.prepare(
-            "SELECT p.id,c.id,p.path,c.path,ep.vpath,ec.vpath,ec.dele FROM refs r
+            "SELECT p.id,c.id,p.path,c.path,ep.vpath,ec.vpath,ec.dele,ec.rec IS NOT NULL FROM refs r
              JOIN nodes p ON p.id=r.project_id JOIN nodes c ON c.id=r.node_id
              JOIN eff ep ON ep.id=p.id JOIN eff ec ON ec.id=c.id
              WHERE p.present=1 AND c.present=1 AND ep.dele=0",
@@ -352,9 +535,9 @@ impl Model<'_> {
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
             let (project, clip): (Vec<u8>, Vec<u8>) = (r.get(2)?, r.get(3)?);
-            let (moved_to, clip_to, gone): (Vec<u8>, Vec<u8>, bool) = (r.get(4)?, r.get(5)?, r.get(6)?);
+            let (moved_to, clip_to, gone, waiting): (Vec<u8>, Vec<u8>, bool, bool) = (r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?);
             let now = relative(&clip, head(&project));
-            let planned = final_place(&bin, &clip, &clip_to, gone);
+            let planned = final_place(&bin, &recode, &clip, &clip_to, gone, waiting);
             let then = relative(&planned, head(&moved_to));
             if now != then && !lossy(&project).contains("auto-save") {
                 let mut home: Vec<&[u8]> = parts(head(&moved_to));
@@ -587,6 +770,7 @@ impl Model<'_> {
         }
 
         let bin = db::folders(self.con)?.1;
+        let recode = db::recode_folder(self.con)?;
         let order = ["project", "unused", "unknown", "outside", "used", "file"];
         let total = out.len();
         let mut page = Vec::new();
@@ -594,7 +778,7 @@ impl Model<'_> {
             // files are only read for the cards on screen
             let mut files: Vec<(bool, usize, i64, i64, Value)> = Vec::new();
             let mut q = self.con.prepare_cached(
-                "SELECT n.id,m.role,n.path,e.vpath,e.size,e.dele,n.born FROM members m
+                "SELECT n.id,m.role,n.path,e.vpath,e.size,e.dele,n.born,e.rec IS NOT NULL FROM members m
                  JOIN nodes n ON n.id=m.node_id JOIN eff e ON e.id=n.id WHERE m.group_id=?1 AND n.present=1",
             )?;
             let mut rows = q.query([card.id])?;
@@ -611,7 +795,7 @@ impl Model<'_> {
                 let broke = split.contains(&id);
                 let rank = order.iter().position(|o| *o == role).unwrap_or(order.len());
                 let row = json!({ "id": id, "role": role, "path": name(&path),
-                    "planned": name(&final_place(&bin, &path, &vpath, gone)), "size": bytes, "delete": gone,
+                    "planned": name(&final_place(&bin, &recode, &path, &vpath, gone, r.get(7)?)), "size": bytes, "delete": gone,
                     "born": r.get::<_, Option<f64>>(6)?, "split": broke,
                     "suggested": self.suggested(id)?.map(|s| name(&s)) });
                 files.push((!broke, rank, -bytes, id, row));
@@ -669,6 +853,12 @@ fn relative<'a>(path: &'a [u8], from: &[u8]) -> Vec<&'a [u8]> {
 }
 
 /// Where the plan puts a file.
-fn final_place(bin: &[u8], path: &[u8], vpath: &[u8], gone: bool) -> Vec<u8> {
-    if gone && !path.starts_with(&below(bin).0) { [bin, b"/", path].concat() } else { vpath.to_vec() }
+fn final_place(bin: &[u8], recode: &[u8], path: &[u8], vpath: &[u8], gone: bool, waiting: bool) -> Vec<u8> {
+    if gone && !path.starts_with(&below(bin).0) {
+        [bin, b"/", path].concat()
+    } else if waiting && !path.starts_with(&below(recode).0) {
+        [recode, b"/", vpath].concat()
+    } else {
+        vpath.to_vec()
+    }
 }

@@ -25,6 +25,23 @@ impl Model<'_> {
     /// folder. temp.home: the folder a set is listed under, when it shares one with others.
     fn rank_sets(&self, sort: &str, within: bool) -> Result<()> {
         functions(self.con)?;
+        // The ranking only depends on the files, the sort and the filter. If it was just built for
+        // the same ones, the next page of the same list reuses it (it is dropped on any write).
+        let hits: (i64, i64) = if within {
+            self.con.query_row("SELECT COUNT(*), COALESCE(SUM(id),0) FROM temp.hit", [], |r| Ok((r.get(0)?, r.get(1)?)))?
+        } else {
+            (0, 0)
+        };
+        let key = format!("{sort}|{within}|{hits:?}|{:?}|{}", self.meta("generation")?, self.open_line()?);
+        let kept: Option<String> = self
+            .con
+            .query_row("SELECT k FROM temp.rankkey", [], |r| r.get(0))
+            .optional()
+            .unwrap_or(None);
+        if kept.as_deref() == Some(key.as_str()) {
+            return Ok(());
+        }
+        self.con.execute_batch("CREATE TEMP TABLE IF NOT EXISTS rankkey (k TEXT); DELETE FROM temp.rankkey;")?;
         let only = if within {
             " AND sample_hash IN (SELECT sample_hash FROM nodes WHERE id IN (SELECT id FROM temp.hit))"
         } else {
@@ -56,6 +73,7 @@ impl Model<'_> {
              DELETE FROM temp.home WHERE f IN (SELECT f FROM temp.home GROUP BY f HAVING COUNT(*)<2);
              CREATE INDEX temp.home_f ON home(f);"
         ))?;
+        self.con.execute("INSERT INTO temp.rankkey VALUES (?1)", [key])?;
         Ok(())
     }
 

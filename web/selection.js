@@ -117,6 +117,27 @@ async function preview(id) {
 }
 
 
+// ---------- your file manager, in its own tab ----------
+const managerUrl = folder => {
+  const path = `${LINK.base}/${folder}${folder ? "/" : ""}`;
+  return LINK.template.replaceAll("{path}", encodeURIComponent(path)).replaceAll("{path2}", encodeURIComponent(encodeURIComponent(path)));
+};
+
+// Files are where they were indexed, so always open the current location.
+async function fileManager(item) {
+  if (!LINK.template) return say("Add a file manager link under Setup", null, true);
+  const tab = window.open("", "_blank"); // opened now, so it is not blocked as a popup
+  if (!tab) return say("Allow pop-ups for this page", null, true);
+  tab.opener = null;
+  let path = item.pile;
+  if (path === undefined && item.ids?.length) {
+    const [info] = await call("info", { ids: item.ids.slice(0, 1) });
+    path = info.kind === "dir" ? info.path : info.path.split("/").slice(0, -1).join("/");
+  }
+  if (path === undefined) path = item.e?.path || "";
+  tab.location = managerUrl(path);
+}
+
 // ---------- popovers, menu and action bar ----------
 function closeMenu() { $("menu").className = ""; }
 function popup(x, y, nodes) {
@@ -151,6 +172,16 @@ let places = []; // folders offered by "Move to"
 const renameSel = at => field(at, "Rename", items()[0].e.name, v => edit("rename", { rename: v }));
 const moveSel = at => field(at, "Move to", "", v => edit("move", { into: v.replace(/^\/+|\/+$/g, "") }), places);
 const scoreSel = at => field(at, "Delete confidence 1–10", "", v => edit("score", { text: v }));
+// Send audio and video to be re-encoded at High, Medium or Low. Apply first only moves them to the re-encode folder.
+const MEDIA_NAME = /\.(mp4|m4v|mov|mkv|webm|avi|mpg|mpeg|mts|m2ts|ts|mxf|wmv|flv|3gp|ogv|mp3|wav|m4a|aac|flac|ogg|opus|aif|aiff|wma|ac3|caf|mka)$/i;
+const hasMedia = () => items().some(i => i.e && (i.e.kind === "dir" || MEDIA_NAME.test(i.e.name || "")));
+function recodeSel(at) {
+  const pick = profile => { closeMenu(); edit("recode", { profile }); };
+  popup(at.x, at.y, [h("div", { class: "recodepick" }, h("label", {}, "Re-encode at"),
+    ...[["high", "High", "Best quality, larger files"], ["medium", "Medium", "Balanced"], ["low", "Low", "Smallest files"]].map(([k, name, note]) =>
+      h("button", { class: "mi", onclick: ev => { ev.stopPropagation(); pick(k); } }, h("span", {}, name), h("kbd", {}, note))),
+    h("small", { class: "meta" }, "Folders mark the audio and video inside them. Apply moves them to the re-encode folder first."))]);
+}
 const groupHere = () => panes[focus].path; // new folders appear where you are looking
 
 async function moveGroups(groups) {
@@ -181,6 +212,7 @@ function actions(at) {
     if (view === "duplicates" && selected.size === 1) list.push(["Keep only this", async () => finish(await call("keep_only", { id: items()[0].ids[0] }))]);
     return list;
   }
+  if (hasMedia() && !onPile()) list.push(["Re-encode…", () => recodeSel(at)]);
   if (planned()) list.push(["New folder", () => newFolder(at), "⌘G"]);
   list.push(["Move to…", () => moveSel(at)]);
   if (one) list.push(["Rename", () => renameSel(at), "↩"]);
@@ -195,7 +227,7 @@ function extras(at) {
   if (!onPile() && items().some(i => i.ids?.length)) list.push(["Accept suggested move", () => edit("accept_move")],
     ["Reject suggested move", () => edit("reject_move")], null);
   if (!onPile()) list.push(["Verify", () => edit("verify")], ["Unverify", () => edit("unverify")],
-    ["Make private", () => edit("private")], ["Not private", () => edit("unprivate")], ["Set score…", () => scoreSel(at)]);
+    ["Take out of re-encode", () => edit("recode", { profile: "" })], ["Make private", () => edit("private")], ["Not private", () => edit("unprivate")], ["Set score…", () => scoreSel(at)]);
   return list;
 }
 const menuItem = ([label, run, key, cls]) => h("button", { class: "mi " + (cls || ""), disabled: cls === "off" ? "" : null, onclick: ev => { ev.stopPropagation(); closeMenu(); run(); } },
@@ -204,6 +236,7 @@ function contextMenu(x, y) {
   const at = { x, y }, one = selected.size === 1 && items()[0];
   const open_ = one && one.e?.kind === "dir" ? [["Open", () => open(one.side, one.e.path), "⌘↓"], null] : [];
   const more = extras(at);
+  if (one && (one.ids?.length || one.pile !== undefined || one.side && kindOf(one.side) === "current")) more.push(["Open in file manager", () => fileManager(one), LINK.template ? "" : "Needs Setup", LINK.template ? "" : "off"]);
   popup(x, y, [...open_, ...actions(at), ...(more.length ? [null, ...more] : [])].map(a => a ? menuItem(a) : h("hr")));
 }
 function actionBar() {
@@ -281,6 +314,7 @@ function state(e) {
   const f = e.flags;
   if (f.conflict) return "conflict";
   if (f.deleted) return "deleted";
+  if (e.recode?.profile || e.recode?.encode?.status === "done") return "recode";
   return ["private", "verified", "duplicate", "candidate", "moved"].find(k => f[k] && f[k] >= e.count) || "unreviewed";
 }
 const chips = flags => Object.keys(COLORS).filter(k => flags[k]).map(k =>

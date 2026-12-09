@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 
 use crate::api::{flag, number, text, within};
 use crate::browse::raw;
-use crate::plan::{check_dest, edit, enc, Applied, Edit, Model};
+use crate::plan::{check_dest_in, edit, enc, Applied, Edit, Model};
 use crate::{db, Result};
 
 pub fn changes(route: &str, a: &Value) -> bool {
@@ -80,11 +80,31 @@ fn change(model: &Model, a: &Value) -> Result<Value> {
             model.accept_edits(&tops.into_iter().collect::<Vec<_>>())?
         }
         "reject_move" => model.reject_edits(&ids)?,
+        // send files to be re-encoded at high, medium or low, or take them back with an empty profile
+        "recode" => {
+            let profile = text(a, "profile");
+            if !profile.is_empty() && !crate::plan::PROFILES.contains(&profile) {
+                return Err("Re-encode as high, medium or low".into());
+            }
+            let value = (!profile.is_empty()).then_some(profile);
+            for &id in &ids {
+                if !model.is_media(id)? {
+                    return Err("Only audio and video files can be re-encoded".into());
+                }
+                if value.is_some() && model.marked_keep(id, "0")? {
+                    return Err("Marked Keep, so it is left as it is. Clear Keep first.".into());
+                }
+                if value.is_some() && model.marked_keep(id, "1")? {
+                    return Err("Marked Delete, so it will not be re-encoded. Clear Delete first.".into());
+                }
+            }
+            ids.iter().map(|&i| edit(i, "recode", value)).collect()
+        }
         "rejoin" => model.rejoin_edits(&ids)?,
         // type where one folder should end up
         "set_path" => {
             let path = text(a, "path").trim_matches('/');
-            check_dest(&raw(path), &db::folders(model.con)?.1)?;
+            check_dest_in(&raw(path), &[&db::folders(model.con)?.1, &db::recode_folder(model.con)?])?;
             let [node] = ids[..] else { return Err("Choose one item".into()) };
             let found = model.node(node)?;
             let now = found["planned"].as_str().unwrap_or("");
@@ -128,7 +148,12 @@ fn change(model: &Model, a: &Value) -> Result<Value> {
                 }
                 _ => return Err("Unknown request".into()),
             };
-            ids.iter().map(|&i| edit(i, field, value.as_deref())).collect()
+            let mut edits: Vec<_> = ids.iter().map(|&i| edit(i, field, value.as_deref())).collect();
+            // Keep and Delete both take the file out of re-encoding
+            if action == "keep" || action == "delete" {
+                edits.extend(ids.iter().map(|&i| edit(i, "recode", None)));
+            }
+            edits
         }
     };
     user(model, &format!("{action} ({})", edits.len()), &edits)

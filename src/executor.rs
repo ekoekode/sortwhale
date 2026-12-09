@@ -25,6 +25,10 @@ pub struct Move {
     pub files: i64,
     pub bytes: i64,
     pub trash: bool,
+    /// goes to the re-encode folder to be re-encoded there
+    pub recode: bool,
+    /// high, medium or low, for a file going to be re-encoded
+    pub profile: Option<String>,
 }
 
 struct Node {
@@ -33,6 +37,7 @@ struct Node {
     path: Vec<u8>,
     size: i64,
     target: Vec<u8>,
+    rec: Option<String>,
 }
 
 struct Dir {
@@ -58,23 +63,28 @@ pub fn join(root: &Path, path: &[u8]) -> PathBuf {
 }
 
 /// Everything present, folders or files, with where the plan puts it.
-fn each(con: &Connection, bin: &[u8], dirs: bool, f: &mut dyn FnMut(Node)) -> Result<()> {
+fn each(con: &Connection, bin: &[u8], recode: &[u8], dirs: bool, f: &mut dyn FnMut(Node)) -> Result<()> {
     let pile = below(bin).0;
+    let waiting = below(recode).0;
     let mut q = con.prepare(
-        "SELECT n.id,n.parent_id,n.path,n.size,e.vpath,e.dele FROM nodes n JOIN eff e ON e.id=n.id
+        "SELECT n.id,n.parent_id,n.path,n.size,e.vpath,e.dele,e.rec FROM nodes n JOIN eff e ON e.id=n.id
          WHERE n.present=1 AND (n.kind='dir')=?1",
     )?;
     let mut rows = q.query([dirs])?;
     let read = |r: &Row| -> rusqlite::Result<Node> {
         let path: Vec<u8> = r.get(2)?;
-        let target = if path.is_empty() || path.starts_with(&pile) {
+        let target = if path.is_empty() || path.starts_with(&pile) || path.starts_with(&waiting) {
             path.clone()
         } else if r.get::<_, bool>(5)? {
             [&pile, &path[..]].concat()
+        } else if r.get::<_, Option<String>>(6)?.is_some() && !dirs {
+            // waits in the re-encode folder, in the folder it would have been sorted into
+            [&waiting[..], &r.get::<_, Vec<u8>>(4)?[..]].concat()
         } else {
             r.get(4)?
         };
-        Ok(Node { id: r.get(0)?, parent: r.get(1)?, size: r.get(3)?, path, target })
+        let rec = if dirs { None } else { r.get::<_, Option<String>>(6)? };
+        Ok(Node { id: r.get(0)?, parent: r.get(1)?, size: r.get(3)?, path, target, rec })
     };
     while let Some(r) = rows.next()? {
         f(read(r)?);
@@ -100,8 +110,9 @@ pub fn operations(model: &Model) -> Result<(Vec<Move>, Vec<String>)> {
         return Err("Merge or leave the branch first: only a plan can be applied".into());
     }
     let bin = db::folders(con)?.1;
+    let recode = db::recode_folder(con)?;
     let mut dirs: Vec<Dir> = Vec::new();
-    each(con, &bin, true, &mut |node| {
+    each(con, &bin, &recode, true, &mut |node| {
         let whole = node.path != node.target;
         let bytes = node.size;
         dirs.push(Dir { node, whole, files: 0, bytes });
@@ -140,13 +151,13 @@ pub fn operations(model: &Model) -> Result<(Vec<Move>, Vec<String>)> {
         }
     };
     dirs.iter().for_each(|d| outsider(&d.node));
-    each(con, &bin, false, &mut |n| outsider(&n))?;
+    each(con, &bin, &recode, false, &mut |n| outsider(&n))?;
     for i in split {
         dirs[i].whole = false;
     }
 
     let follows = |n: &Node, up: &Node| n.target == [&up.target[..], &n.path[up.path.len()..]].concat();
-    each(con, &bin, false, &mut |n| {
+    each(con, &bin, &recode, false, &mut |n| {
         let Some(&p) = n.parent.and_then(|p| at.get(&p)) else { return };
         if !follows(&n, &dirs[p].node) {
             dirs[p].whole = false;
@@ -182,6 +193,7 @@ pub fn operations(model: &Model) -> Result<(Vec<Move>, Vec<String>)> {
     }
 
     let pile = below(&bin).0;
+    let waiting = below(&recode).0;
     let mut moves = Vec::new();
     let mut covered: HashSet<i64> = HashSet::new();
     let step = |n: &Node, dir, files, bytes| Move {
@@ -191,6 +203,8 @@ pub fn operations(model: &Model) -> Result<(Vec<Move>, Vec<String>)> {
         files,
         bytes,
         trash: n.target.starts_with(&pile),
+        recode: n.target.starts_with(&waiting) && n.path != n.target,
+        profile: n.rec.clone().filter(|_| n.target.starts_with(&waiting) && n.path != n.target),
     };
     for d in &dirs {
         if d.node.parent.is_some_and(|p| covered.contains(&p)) {
@@ -200,7 +214,7 @@ pub fn operations(model: &Model) -> Result<(Vec<Move>, Vec<String>)> {
             moves.push(step(&d.node, true, d.files, d.bytes));
         }
     }
-    each(con, &bin, false, &mut |n| {
+    each(con, &bin, &recode, false, &mut |n| {
         if n.path != n.target && !n.parent.is_some_and(|p| covered.contains(&p)) {
             moves.push(step(&n, false, 1, n.size));
         }
@@ -234,15 +248,24 @@ fn blockers(model: &Model, line: i64, moves: &[Move]) -> Result<Vec<String>> {
     }
     let targets: HashSet<Vec<u8>> = moves.iter().map(|m| lower(&m.dst)).collect();
     let mut taken: HashSet<Vec<u8>> = HashSet::new();
-    let mut q = con.prepare("SELECT path FROM nodes WHERE present=1")?;
+    let mut blocked: Vec<Vec<u8>> = Vec::new();
+    let needed: HashSet<Vec<u8>> = targets.iter().flat_map(|t| above(t).map(<[u8]>::to_vec)).collect();
+    let mut q = con.prepare("SELECT path,kind FROM nodes WHERE present=1")?;
     let mut rows = q.query([])?;
     while let Some(r) = rows.next()? {
         let path = lower(&r.get::<_, Vec<u8>>(0)?);
+        // a file already sitting where a destination folder has to go blocks it too
         if targets.contains(&path) {
-            taken.insert(path);
+            taken.insert(path.clone());
+        }
+        if needed.contains(&path) && r.get::<_, String>(1)? != "dir" {
+            blocked.push(path);
         }
     }
-    let needed: HashSet<Vec<u8>> = targets.iter().flat_map(|t| above(t).map(<[u8]>::to_vec)).collect();
+    blocked.sort();
+    for file in blocked.iter().take(MOST_PROBLEMS) {
+        out.push(format!("A file is where a folder has to go: {}", name(file)));
+    }
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     for m in moves {
         if out.len() >= MOST_PROBLEMS {
@@ -266,7 +289,7 @@ fn blockers(model: &Model, line: i64, moves: &[Move]) -> Result<Vec<String>> {
 
 /// (size, mtime in nanoseconds), as the index stores them.
 pub fn stamp(meta: &Metadata) -> (i64, i64) {
-    (meta.len() as i64, meta.mtime() * 1_000_000_000 + meta.mtime_nsec())
+    (meta.len() as i64, meta.mtime().saturating_mul(1_000_000_000).saturating_add(meta.mtime_nsec()))
 }
 
 /// Is this what was indexed there?
@@ -335,7 +358,13 @@ pub fn check(con: &Connection, moves: &[Move]) -> Result<Vec<String>> {
         };
         // a rename cannot cross volumes, so look at where it would land
         let landing = above(&m.dst).map(|f| join(&root, f)).filter(|f| present(f)).last();
-        let there = fs::metadata(landing.as_deref().unwrap_or(&root)).map_or(device, |x| x.dev());
+        let there = match fs::metadata(landing.as_deref().unwrap_or(&root)) {
+            Ok(x) => x.dev(),
+            Err(e) => {
+                out.push(format!("Cannot read where {} would go: {e}", name(&m.dst)));
+                continue;
+            }
+        };
         if meta.dev() != device || there != device {
             out.push(format!("On another volume, so not a plain rename: {}", name(&m.src)));
         } else if !same(con, &m.src, &meta)? {
@@ -362,11 +391,25 @@ fn shown<'a>(moves: impl Iterator<Item = &'a Move>) -> Vec<Value> {
         .collect()
 }
 
+/// Files marked for deletion that match another file only by ends and samples, not the whole file.
+/// A warning, not a block: such a match by chance is very unlikely.
+pub fn unproven(con: &Connection) -> Result<i64> {
+    Ok(con.query_row(
+        "SELECT COUNT(*) FROM eff e JOIN nodes n ON n.id=e.id
+         WHERE e.dele=1 AND n.present=1 AND n.kind='file' AND n.sample_hash IS NOT NULL AND n.full_hash IS NULL
+         AND EXISTS (SELECT 1 FROM nodes o WHERE o.sample_hash=n.sample_hash AND o.present=1 AND o.kind='file'
+                     AND o.dev||':'||o.inode<>n.dev||':'||n.inode)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
 /// What the Apply screen shows about the plan as a whole.
 pub fn summary(model: &Model, moves: &[Move], problems: &[String]) -> Result<Value> {
     let broken = model.broken()?;
-    Ok(json!({ "broken": broken.len(), "links": broken.iter().take(100).collect::<Vec<_>>(),
-        "moves": moves.iter().filter(|m| !m.trash).count(),
+    Ok(json!({ "unproven": unproven(model.con)?, "broken": broken.len(), "links": broken.iter().take(100).collect::<Vec<_>>(),
+        "moves": moves.iter().filter(|m| !m.trash && !m.recode).count(),
+        "recoded": moves.iter().filter(|m| m.recode).count(),
         "binned": moves.iter().filter(|m| m.trash).count(),
         "folders": moves.iter().filter(|m| m.dir).count(),
         "files": moves.iter().map(|m| m.files).sum::<i64>(),
@@ -380,7 +423,12 @@ pub fn listed(out: &mut Value, moves: &[Move], needle: &str, kind: &str, sort: &
     let needle = needle.to_lowercase();
     let mut found: Vec<&Move> = moves
         .iter()
-        .filter(|m| kind.is_empty() || m.trash == (kind == "trash"))
+        .filter(|m| match kind {
+            "" => true,
+            "trash" => m.trash,
+            "recode" => m.recode,
+            _ => !m.trash && !m.recode,
+        })
         .filter(|m| {
             if needle.trim().is_empty() {
                 return true;

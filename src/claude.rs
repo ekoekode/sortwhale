@@ -1,6 +1,7 @@
-//! What Claude may do, and nothing more: read a redacted copy of the index with SQL, and
-//! queue changes to the plan on its own branch. Private items are not in the copy. Claude's
-//! login reaches only these requests, and never real files.
+//! What an agent may do: read the whole index (names, sizes, hashes, plans, duplicates, projects,
+//! suggestions, branches) with SQL and the app's own read requests, and queue changes to any plan
+//! on a branch of its own for you to merge. It never reads or downloads file contents, and
+//! never moves, renames or deletes real files. Your own decisions stay locked.
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
@@ -17,6 +18,10 @@ use crate::browse::{name, raw};
 use crate::plan::{edit, Edit, Model, CLAUDE};
 use crate::Result;
 
+/// The app's own read requests an agent may make (never previews or file contents).
+pub const READ: [&str; 22] = ["years", "media_summary", "recode_list", "list", "search", "info", "tags", "moves", "projects", "folders", "deletions",
+    "duplicates", "diff", "tiers", "pile", "conflicts", "history", "changes", "branches", "branch_changes", "compare", "index"];
+
 const MOST_ROWS: usize = 200;
 const MOST_BYTES: usize = 2_000_000; // in one reply: the server has little memory
 const MOST_MATCHES: usize = 200_000;
@@ -30,6 +35,7 @@ pub fn copy_path(database: &Path) -> PathBuf {
 
 /// Count every change to decisions, so the copy is rebuilt only when something moved on.
 pub fn prepare(con: &Connection) -> Result<()> {
+    crate::probe::prepare(con)?; // the copy reads media details even before any are read
     for event in ["INSERT", "UPDATE", "DELETE"] {
         con.execute_batch(&format!(
             "CREATE TRIGGER IF NOT EXISTS edits_{event} AFTER {event} ON decisions BEGIN
@@ -41,10 +47,10 @@ pub fn prepare(con: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Bring the redacted copy up to date. It is built beside the old one and swapped in.
+/// Bring the read-only copy up to date. It is built beside the old one and swapped in.
 pub fn refresh(model: &Model, database: &Path) -> Result<()> {
     model.refresh()?;
-    let stamp = format!("{:?} {} {:?}", model.meta("generation")?, model.open_line()?, model.meta("edits")?);
+    let stamp = format!("v3 {:?} {} {:?}", model.meta("generation")?, model.open_line()?, model.meta("edits")?);
     let target = copy_path(database);
     if target.exists() && model.meta("copied")?.as_deref() == Some(&stamp) {
         return Ok(());
@@ -71,15 +77,19 @@ fn fill(model: &Model) -> Result<()> {
     t.execute_batch(
         "CREATE TABLE red.files (id INTEGER PRIMARY KEY, path TEXT, planned TEXT, kind TEXT,
          size INTEGER, modified TEXT, categories TEXT, delete_marked INTEGER, score INTEGER,
-         reason TEXT, note TEXT, verified INTEGER, locked INTEGER, hash TEXT)",
+         reason TEXT, note TEXT, verified INTEGER, locked INTEGER, hash TEXT,
+         private INTEGER, partial_hash TEXT, full_hash TEXT, duplicate INTEGER, modified_ns INTEGER,
+         container TEXT, duration REAL, v_codec TEXT, width INTEGER, height INTEGER, fps REAL, bit_rate INTEGER,
+         bit_depth INTEGER, a_codec TEXT, a_bit_rate INTEGER, channels INTEGER, sample_rate INTEGER)",
     )?;
     {
         let mut q = t.prepare(
             "SELECT n.id,n.path,e.vpath,e.isdir,e.size,
-             strftime('%Y-%m-%d',e.mtime,'unixepoch','localtime'),e.cats,e.dele,e.score,e.ver,n.sample_hash
-             FROM eff e JOIN nodes n ON n.id=e.id WHERE e.priv=0 AND n.parent_id IS NOT NULL",
+             strftime('%Y-%m-%d',e.mtime,'unixepoch','localtime'),e.cats,e.dele,e.score,e.ver,n.sample_hash,e.priv,n.partial_hash,n.full_hash,n.mtime_ns,
+             m.container,m.duration,m.v_codec,m.width,m.height,m.fps,m.bit_rate,m.bit_depth,m.a_codec,m.a_bit_rate,m.channels,m.sample_rate
+             FROM eff e JOIN nodes n ON n.id=e.id LEFT JOIN media m ON m.node_id=n.id WHERE n.parent_id IS NOT NULL",
         )?;
-        let mut put = t.prepare("INSERT INTO red.files VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)")?;
+        let mut put = t.prepare("INSERT INTO red.files VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31)")?;
         let mut rows = q.query([])?;
         while let Some(r) = rows.next()? {
             let id: i64 = r.get(0)?;
@@ -99,6 +109,23 @@ fn fill(model: &Model) -> Result<()> {
                 r.get::<_, bool>(9)?,
                 yours.contains(&id),
                 r.get::<_, Option<String>>(10)?,
+                r.get::<_, bool>(11)?,
+                r.get::<_, Option<String>>(12)?,
+                r.get::<_, Option<String>>(13)?,
+                r.get::<_, String>(6)?.split(',').any(|c| c == "duplicate"),
+                r.get::<_, Option<i64>>(14)?,
+                r.get::<_, Option<String>>(15)?,
+                r.get::<_, Option<f64>>(16)?,
+                r.get::<_, Option<String>>(17)?,
+                r.get::<_, Option<i64>>(18)?,
+                r.get::<_, Option<i64>>(19)?,
+                r.get::<_, Option<f64>>(20)?,
+                r.get::<_, Option<i64>>(21)?,
+                r.get::<_, Option<i64>>(22)?,
+                r.get::<_, Option<String>>(23)?,
+                r.get::<_, Option<i64>>(24)?,
+                r.get::<_, Option<i64>>(25)?,
+                r.get::<_, Option<i64>>(26)?,
             ])?;
         }
     }
@@ -106,7 +133,7 @@ fn fill(model: &Model) -> Result<()> {
     Ok(())
 }
 
-/// A connection that can only read the redacted copy.
+/// A connection that can only read the read-only copy.
 fn reader(database: &Path) -> Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let con = Connection::open_with_flags(copy_path(database), flags)?;
@@ -226,11 +253,11 @@ pub fn change(model: &Model, rows: &[(i64, String)], a: &Value) -> Result<Value>
     Ok(out)
 }
 
-/// Suggested moves and editing projects, leaving out private items.
+/// Suggested moves and editing projects.
 pub fn suggestions(model: &Model, project: &str) -> Result<Value> {
     model.refresh()?;
     let con = model.con;
-    let mut visible = con.prepare("SELECT n.path FROM eff e JOIN nodes n ON n.id=e.id WHERE e.id=?1 AND e.priv=0")?;
+    let mut visible = con.prepare("SELECT n.path FROM eff e JOIN nodes n ON n.id=e.id WHERE e.id=?1")?;
     let mut path_of = |id: i64| -> Result<Option<String>> {
         let mut rows = visible.query([id])?;
         Ok(match rows.next()? {
@@ -255,7 +282,7 @@ pub fn suggestions(model: &Model, project: &str) -> Result<Value> {
         let (mut files, mut projects, mut parted, mut hidden) = (Vec::new(), String::new(), 0, false);
         for (node, role) in all {
             match path_of(node)? {
-                None => hidden |= role == "project", // a private project: say nothing about it
+                None => hidden |= false,
                 Some(path) => {
                     if role == "project" {
                         projects += &path.to_lowercase();
@@ -306,10 +333,20 @@ pub fn answer(database: &Path, model: &Model, route: &str, a: &Value) -> Result<
     match route {
         "suggestions" => suggestions(model, a["project"].as_str().unwrap_or("")),
         "change" => {
-            refresh(model, database)?;
-            let rows = matching(database, a["where"].as_str().ok_or("change needs a where clause")?)?;
-            change(model, &rows, a)
+            // any plan or branch: its edits wait on a branch of that plan, and your open plan is put back
+            let before = model.open_line()?;
+            if let Some(name) = a["plan"].as_str().filter(|n| !n.is_empty()) {
+                model.open_id(model.id_of(name)?)?;
+            }
+            let out = (|| {
+                refresh(model, database)?;
+                let rows = matching(database, a["where"].as_str().ok_or("change needs a where clause")?)?;
+                change(model, &rows, a)
+            })();
+            model.open_id(before)?;
+            out
         }
+        _ if READ.contains(&route) => Err("Handled by the server".into()),
         _ => Err("Unknown request".into()),
     }
 }

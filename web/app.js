@@ -10,7 +10,7 @@ async function branch(action, extra = {}) {
   toolbar();
   return out.result;
 }
-const OTHER = { moves, projects, deletions, changes, conflicts, pile, duplicates, diff, apply, index: indexPage, setup: setupPage };
+const OTHER = { moves, projects, deletions, changes, conflicts, pile, duplicates, recode: recodeQueue, diff, apply, index: indexPage, setup: setupPage, agent: agentPage };
 
 let beforeDiff = "both"; // where Sunburst or Treemap returns to from Diff
 function toolbar() {
@@ -55,13 +55,7 @@ fitSide();
 const shownSides = () => view === "both" ? bothSides : view in OTHER ? [] : [view];
 
 async function sidebar() {
-  if (busy) return;
-  BRANCHES = await call("branches");
-  toolbar();
-  const root = await call("list", { side: "planned", path: "" });
-  const sorted = await call("list", { side: "planned", path: TOP });
   const item = (art, label, on, onclick, note, tint) => h("button", { class: "nav" + (on ? " on" : ""), title: label, onclick }, h("b", {}, icon(art, tint)), h("span", {}, label), h("small", {}, note || ""));
-  const pending = (await call("moves", { state: "undecided" })).total;
   // Sections, each a drop-down. In the icon rail every item stays visible.
   const phase = (n, key, title, note, ...kids) => {
     const shut = pref("shut-" + key) === "1";
@@ -74,6 +68,22 @@ async function sidebar() {
     box.append(head, h("div", { class: "drop-body" }, h("div", {}, ...kids)));
     return box;
   };
+  if (busy) {
+    // the data is locked while indexing, so only what needs none of it is shown
+    $("nav").replaceChildren(
+      phase(1, "index", "Index", "Running",
+        item("current", "Setup", view === "setup", () => go("setup")),
+        item("index", "Index", view === "index", () => go("index"))),
+      phase(2, "agents", "Agents", "",
+        item("spark", "Connect Agent", view === "agent", () => go("agent"), "", COLORS.verified)));
+    return;
+  }
+  BRANCHES = await call("branches");
+  toolbar();
+  const root = await call("list", { side: "planned", path: "" });
+  const sorted = await call("list", { side: "planned", path: TOP });
+  const pending = (await call("moves", { state: "undecided" })).total;
+  const recodeCount = (await call("recode_list", { limit: 1 })).total;
   const nav = (id, label, count, onclick) => item(id, label, view === id, onclick || (() => go(id)), count ? count.toLocaleString() : "");
   $("nav").replaceChildren(
     phase(1, "index", "Index", indexed ? "Done" : "Not run",
@@ -89,7 +99,10 @@ async function sidebar() {
       nav("moves", "Moves", pending),
       item("candidates", "Deletes", view === "deletions", () => go("deletions"), String(root.flags.candidate || "")),
       nav("duplicates", "Duplicates", root.flags.duplicate),
-      item("project", "Projects", view === "projects", () => go("projects"))),
+      item("project", "Projects", view === "projects", () => go("projects")),
+      item("video", "Re-encode", view === "recode", () => go("recode"), String(recodeCount || "")),
+      h("span", { class: "tag" }, "Agents"),
+      item("spark", "Connect Agent", view === "agent", () => go("agent"), "", COLORS.verified)),
     phase(3, "apply", "Apply", "",
       item("apply", "Apply plan", view === "apply", () => go("apply"))));
   places = [...root.children || [], ...sorted?.children || []].filter(c => c.kind === "dir").map(c => c.path);
@@ -105,7 +118,7 @@ async function show() {
   const mine = ++turn, box = $("view");
   $("tip").style.opacity = 0;
   toolbar();
-  if (!YEARS.length && !busy && view !== "index" && view !== "setup") YEARS = await call("years");
+  if (!YEARS.length && !busy && view !== "index" && view !== "setup" && view !== "agent") { YEARS = await call("years"); MEDIA = await call("media_summary"); forgetBars(); }
   const typingIn = document.activeElement?.closest(".filters") && document.activeElement;
   if (view in OTHER) {
     const nodes = await OTHER[view]();
@@ -127,7 +140,7 @@ async function show() {
 }
 
 async function go(next) {
-  if (busy && next !== "index" && next !== "setup") return say("Indexing is running");
+  if (busy && next !== "index" && next !== "setup" && next !== "agent") return say("Indexing is running");
   // Arriving from elsewhere, the panes you edit in and the original start as themselves.
   // Files opens on the current files; the other panes start on the plan you have open.
   if (next !== "diff" && view !== "diff") {
@@ -196,6 +209,6 @@ addEventListener("keydown", e => {
 addEventListener("pointerdown", e => { if (!$("menu").contains(e.target)) closeMenu(); }, true);
 inspect();
 watch().then(async state => {
-  if (state.running || !state.stats.finished) { view = state.running || state.settings?.root ? "index" : "setup"; await show(); if (!state.running) sidebar(); }
+  if (state.running || !state.stats.finished) { view = state.running || state.settings?.root ? "index" : "setup"; await show(); sidebar(); }
   else { await show(); sidebar(); }
 });

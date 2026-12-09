@@ -175,3 +175,334 @@ fn index_plan_and_preview_through_the_api() {
     std::os::unix::fs::symlink(site.base.join("c.db"), &path).unwrap();
     assert_eq!(site.get(&link, "").0, 404);
 }
+
+#[test]
+fn index_records_each_task_and_counts_bytes() {
+    let site = site("tasks", None);
+    site.index();
+    let state = site.api("index", json!({}));
+    assert_eq!(state["job"]["bytes"], 11 + 500 + 500);
+    let tasks = state["tasks"].as_array().unwrap();
+    let ids: Vec<&str> = tasks.iter().map(|t| t["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["scan", "ends", "samples", "media", "projects", "candidates", "moves", "build"]);
+    // media details wait for ffprobe, which a test machine may not have
+    assert!(tasks.iter().all(|t| t["status"] == "done" || t["id"] == "media"), "{tasks:?}");
+    assert_eq!(tasks[0]["count"], 3);
+    assert_eq!(tasks[1]["phase"], "duplicates");
+}
+
+#[test]
+fn rules_through_the_api_mark_tasks_outdated() {
+    let site = site("rules", None);
+    site.index();
+    let got = site.api("index_rules", json!({}));
+    assert!(got["rules"].as_array().unwrap().iter().any(|r| r["id"] == "sys_names" && r["enabled"] == true));
+    let counts = &got["counts"];
+    assert!(counts["sys_names"][".ds_store"][0].is_number() && counts["type_premiere"]["found"].is_number(), "{counts}");
+    let set = site.api("index_rule", json!({ "id": "move_events", "enabled": false }));
+    let status = |id: &str| set["tasks"].as_array().unwrap().iter().find(|t| t["id"] == id).unwrap()["status"].clone();
+    assert_eq!((status("moves"), status("build"), status("scan")), ("outdated".into(), "outdated".into(), "done".into()));
+    assert_eq!(site.post("index_rule", TOKEN, &json!({ "id": "nope" }).to_string()).0, 400);
+}
+
+fn wait(site: &Site) -> Value {
+    for _ in 0..200 {
+        let state = site.api("index", json!({}));
+        if state["running"] == false {
+            return state;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("did not finish");
+}
+
+#[test]
+fn tasks_run_one_at_a_time_and_can_be_switched_off() {
+    let site = site("run", None);
+    let root = site.base.join("share");
+    site.api("index_settings", json!({ "root": root, "hash": true, "skip": [] }));
+    let status = |s: &Value, id: &str| s["tasks"].as_array().unwrap().iter().find(|t| t["id"] == id).unwrap()["status"].clone();
+
+    // nothing can run before the folders are read
+    let refused = site.api("index_run", json!({ "tasks": ["candidates"] }));
+    assert_eq!(refused["running"], true);
+    let state = wait(&site);
+    assert_eq!(state["job"]["label"], "Failed");
+    assert_eq!(state["job"]["error"], "Read the folders first");
+
+    // one task alone
+    site.api("index_run", json!({ "tasks": ["scan"] }));
+    let state = wait(&site);
+    assert_eq!(state["job"]["label"], "Finished", "{state}");
+    assert_eq!((status(&state, "scan"), status(&state, "ends")), ("done".into(), "never".into()));
+
+    // a phase runs only its tasks, in order
+    site.api("index_run", json!({ "phase": "duplicates" }));
+    let state = wait(&site);
+    assert_eq!((status(&state, "ends"), status(&state, "samples"), status(&state, "projects")), ("done".into(), "done".into(), "never".into()));
+
+    // switched off: skipped by a phase or by "everything", still runnable by name
+    site.api("index_enable", json!({ "phase": "suggestions", "enabled": false }));
+    site.api("index_run", json!({}));
+    let state = wait(&site);
+    assert_eq!((status(&state, "scan"), status(&state, "projects"), status(&state, "build")), ("done".into(), "never".into(), "done".into()));
+    let enabled: Vec<bool> = state["tasks"].as_array().unwrap().iter().map(|t| t["enabled"].as_bool().unwrap()).collect();
+    assert_eq!(enabled, [true, true, true, true, false, false, false, true]);
+    assert_eq!(site.post("index_run", TOKEN, &json!({ "phase": "suggestions" }).to_string()).0, 400);
+    site.api("index_run", json!({ "tasks": ["moves"] }));
+    assert_eq!(status(&wait(&site), "moves"), "done");
+
+    // forcing the ends read again clears what was built on them, then rebuilds it
+    assert_eq!(site.post("index_run", TOKEN, &json!({ "tasks": ["ends", "samples"], "force": true }).to_string()).0, 400);
+    site.api("index_run", json!({ "tasks": ["ends", "samples"], "force": true, "confirm": "reindex" }));
+    let state = wait(&site);
+    assert_eq!((status(&state, "ends"), status(&state, "samples")), ("done".into(), "done".into()));
+    assert_eq!(site.api("duplicates", json!({}))["total"], 1);
+    assert_eq!(site.post("index_run", TOKEN, &json!({ "tasks": ["nope"] }).to_string()).0, 400);
+}
+
+
+#[test]
+fn saved_answers_never_outlive_a_change() {
+    let site = site("saved", None);
+    site.index();
+    let before = site.api("duplicates", json!({}));
+    assert_eq!(site.api("duplicates", json!({})), before); // the repeat comes from the saved answer
+    let marked = |v: &Value| -> Vec<String> {
+        v["groups"][0]["files"].as_array().unwrap().iter().filter(|f| f["delete"] == true).map(|f| f["name"].as_str().unwrap().to_string()).collect()
+    };
+    // by default the newer copy is marked; keeping that one instead must show at once
+    let first = marked(&before);
+    assert_eq!(first.len(), 1, "{before}");
+    let keep = before["groups"][0]["files"].as_array().unwrap().iter().find(|f| f["delete"] == true).unwrap()["id"].clone();
+    site.api("keep_only", json!({ "id": keep }));
+    let after = site.api("duplicates", json!({}));
+    assert_eq!(marked(&after).len(), 1, "{after}");
+    assert_ne!(marked(&after), first, "{after}");
+    // and undoing it brings the first answer back
+    let sets = site.api("history", json!({}));
+    let id = sets[0]["id"].clone();
+    site.api("flip", json!({ "id": id }));
+    assert_eq!(site.api("duplicates", json!({})), before);
+}
+
+#[test]
+fn the_file_manager_link_is_checked_and_saved() {
+    let site = site("link", None);
+    let root = site.base.join("share");
+    let bad = site.post("index_settings", TOKEN, &json!({ "root": root, "link": "ftp://x/{path}" }).to_string());
+    assert_eq!(bad.0, 400);
+    let no_path = site.post("index_settings", TOKEN, &json!({ "root": root, "link": "https://files.example.com/open" }).to_string());
+    assert_eq!(no_path.0, 400);
+    let ok = site.api("index_settings", json!({ "root": root, "link": "https://files.example.com/?p={path}", "base": "archive" }));
+    assert_eq!(ok["settings"]["link"], json!({ "template": "https://files.example.com/?p={path}", "base": "/archive" }));
+}
+
+#[test]
+fn databases_are_listed_switched_made_and_deleted() {
+    let site = site("dbs", None);
+    let other = site.base.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("x.txt"), b"x").unwrap();
+
+    let first = site.api("db_list", json!({}));
+    assert_eq!(first["databases"].as_array().unwrap().len(), 1);
+    assert_eq!(first["databases"][0]["file"], "c.db");
+    assert_eq!(first["databases"][0]["active"], true);
+
+    // a new folder makes a new database and switches to it
+    let made = site.api("db_new", json!({ "folder": other }));
+    let files: Vec<&str> = made["databases"].as_array().unwrap().iter().map(|d| d["file"].as_str().unwrap()).collect();
+    assert_eq!(files, ["c.db", "other.db"]);
+    assert_eq!(made["databases"][1]["active"], true);
+    assert_eq!(site.api("index", json!({}))["settings"]["root"], other.canonicalize().unwrap().to_str().unwrap());
+    // the same folder again does not make a second one
+    let again = site.api("db_new", json!({ "folder": other }));
+    assert_eq!(again["databases"].as_array().unwrap().len(), 2);
+    assert_eq!(site.post("db_new", TOKEN, &json!({ "folder": "relative/path" }).to_string()).0, 400);
+
+    // the active one cannot be deleted, and a name is needed to confirm
+    assert_eq!(site.post("db_delete", TOKEN, &json!({ "file": "other.db", "confirm": "other" }).to_string()).0, 400);
+    site.api("db_activate", json!({ "file": "c.db" }));
+    assert_eq!(site.post("db_delete", TOKEN, &json!({ "file": "other.db" }).to_string()).0, 400);
+    assert_eq!(site.post("db_delete", TOKEN, &json!({ "file": "../x.db", "confirm": "x" }).to_string()).0, 400);
+    assert_eq!(site.post("db_activate", TOKEN, &json!({ "file": "../c.db" }).to_string()).0, 400);
+    let left = site.api("db_delete", json!({ "file": "other.db", "confirm": "other" }));
+    assert_eq!(left["databases"].as_array().unwrap().len(), 1);
+    assert!(!site.base.join("other.db").exists());
+    // the choice is remembered for the next start
+    assert_eq!(std::fs::read_to_string(site.base.join("active-database")).unwrap(), "c.db");
+}
+
+#[test]
+fn deleting_a_database_asks_for_the_password() {
+    let password = "a long enough password";
+    let site = site("dbpw", Some(password));
+    let other = site.base.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let (code, out) = site.post("login", "", &json!({ "password": password }).to_string());
+    assert_eq!(code, 200);
+    let token = out["token"].as_str().unwrap().to_string();
+    let made = site.post("db_new", &token, &json!({ "folder": other }).to_string());
+    assert_eq!(made.0, 200, "{}", made.1);
+    site.post("db_activate", &token, &json!({ "file": "c.db" }).to_string());
+    assert_eq!(site.post("db_delete", &token, &json!({ "file": "other.db", "password": "wrong" }).to_string()).0, 400);
+    assert!(site.base.join("other.db").exists());
+    let gone = site.post("db_delete", &token, &json!({ "file": "other.db", "password": password }).to_string());
+    assert_eq!(gone.0, 200, "{}", gone.1);
+    assert!(!site.base.join("other.db").exists());
+}
+
+#[test]
+fn reading_every_file_again_asks_first() {
+    let site = site("again", None);
+    site.index();
+    let hashed = |site: &Site| site.api("duplicates", json!({}))["total"].clone();
+    assert_eq!(hashed(&site), 1);
+    // the comparisons are thrown away by these, so they ask: a typed word on this machine alone
+    for (route, args) in [("index_start", json!({ "mode": "run" })), ("index_run", json!({ "tasks": ["ends", "samples"], "force": true }))] {
+        let (code, out) = site.post(route, TOKEN, &args.to_string());
+        assert_eq!(code, 400, "{route}: {out}");
+        assert_eq!(out["error"], "Type reindex to confirm");
+    }
+    assert_eq!(hashed(&site), 1);
+    // resuming and updating never ask: they keep what was compared
+    site.api("index_run", json!({ "tasks": ["ends"] }));
+    wait(&site);
+    assert_eq!(hashed(&site), 1);
+    // with the word typed, it goes ahead
+    site.api("index_start", json!({ "mode": "run", "confirm": "reindex" }));
+    wait(&site);
+    assert_eq!(hashed(&site), 1);
+}
+
+#[test]
+fn reading_every_file_again_needs_the_password_when_there_is_one() {
+    let password = "a long enough password";
+    let site = site("againpw", Some(password));
+    let (_, out) = site.post("login", "", &json!({ "password": password }).to_string());
+    let token = out["token"].as_str().unwrap().to_string();
+    let root = site.base.join("share");
+    site.post("index_settings", &token, &json!({ "root": root, "hash": true, "skip": [] }).to_string());
+    assert_eq!(site.post("index_start", &token, &json!({ "mode": "run" }).to_string()).0, 200);
+    for _ in 0..200 {
+        let (_, s) = site.post("index", &token, "{}");
+        if s["running"] == false { break; }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let body = |extra: Value| { let mut b = json!({ "mode": "run" }); b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone()); b.to_string() };
+    let (code, out) = site.post("index_start", &token, &body(json!({})));
+    assert_eq!((code, out["error"].as_str()), (400, Some("Wrong password")));
+    assert_eq!(site.post("index_start", &token, &body(json!({ "password": "nope" }))).0, 400);
+    assert_eq!(site.post("index_start", &token, &body(json!({ "password": password }))).0, 200);
+}
+
+#[test]
+fn an_agent_key_is_made_kept_and_changed_in_the_app() {
+    let site = site("agentkey", None);
+    let off = site.api("agent_status", json!({}));
+    assert_eq!((off["enabled"].clone(), off["key"].is_null()), (json!(false), true));
+    let on = site.api("agent_enable", json!({}));
+    let key = on["key"].as_str().unwrap().to_string();
+    assert!(key.len() >= 90);
+    assert_eq!(site.api("agent_key", json!({}))["key"], key.as_str());
+    assert_eq!(site.api("index", json!({}))["claude"], true);
+    // a new key or turning off asks first
+    assert_eq!(site.post("agent_regenerate", TOKEN, "{}").0, 400);
+    let fresh = site.api("agent_regenerate", json!({ "confirm": "regenerate" }));
+    assert_ne!(fresh["key"].as_str().unwrap(), key);
+    assert_eq!(site.post("agent_disable", TOKEN, "{}").0, 400);
+    site.api("agent_disable", json!({ "confirm": "disable" }));
+    assert_eq!(site.api("agent_status", json!({}))["enabled"], false);
+}
+
+#[test]
+fn files_marked_for_reencoding_wait_in_their_own_folder() {
+    let site = site("recode", None);
+    site.index();
+    let settings = site.api("index", json!({}))["settings"].clone();
+    assert_eq!(settings["recode"], "re-encode");
+    // three folders, and they must be separate
+    let mut same = settings.clone();
+    same["recode"] = "sorted/clips".into();
+    assert_eq!(site.post("index_settings", TOKEN, &same.to_string()).0, 400);
+    // only audio and video can go, at a named profile
+    let id = |path: &str, name: &str| {
+        let listing = site.api("list", json!({ "side": "current", "path": path, "depth": 1 }));
+        listing["children"].as_array().unwrap().iter().find(|c| c["name"] == name).unwrap()["ids"][0].clone()
+    };
+    let (video, text) = (id("old", "a.mp4"), id("", "notes.txt"));
+    let go = |ids: Value, profile: &str| site.post("edit", TOKEN, &json!({ "action": "recode", "ids": ids, "profile": profile }).to_string());
+    assert_eq!(go(json!([text]), "high").0, 400, "not media");
+    assert_eq!(go(json!([video]), "ultra").0, 400, "not a profile");
+    let ok = go(json!([video]), "medium");
+    assert_eq!(ok.0, 200, "{}", ok.1);
+    // Apply first only moves it, into the folder it would have been sorted into
+    let plan = site.api("apply", json!({}));
+    // (b.mp4 is a duplicate the index suggests deleting: that is a separate count)
+    assert_eq!((plan["recoded"].as_i64(), plan["binned"].as_i64()), (Some(1), Some(1)), "{plan}");
+    let sample = plan["sample"].as_array().unwrap();
+    assert!(sample.iter().any(|m| m["from"] == "old/a.mp4" && m["to"] == "re-encode/old/a.mp4"), "{plan}");
+    // taking it back
+    assert_eq!(go(json!([video]), "").0, 200);
+    assert_eq!(site.api("apply", json!({}))["recoded"], 0);
+    // nothing may be sorted into the re-encode folder by hand
+    assert_eq!(site.post("edit", TOKEN, &json!({ "action": "set_path", "ids": [text], "path": "re-encode/x" }).to_string()).0, 400);
+}
+
+#[test]
+fn files_are_filtered_by_codec_bit_depth_and_date_and_the_queue_lists_marked_ones() {
+    let site = site("mediafilter", None);
+    site.index();
+    let con = sortwhale::db::connect(&site.base.join("c.db")).unwrap();
+    sortwhale::probe::prepare(&con).unwrap();
+    let node = |name: &str| -> i64 { con.query_row("SELECT id FROM nodes WHERE name=?1", [name.as_bytes()], |r| r.get(0)).unwrap() };
+    for (name, codec, depth, height, rate) in [("a.mp4", "h264", 8, 1080, 2_000_000), ("b.mp4", "hevc", 10, 2160, 9_000_000)] {
+        con.execute("INSERT OR REPLACE INTO media(node_id,mtime_ns,size,v_codec,width,height,bit_depth,bit_rate) VALUES (?1,0,0,?2,100,?3,?4,?5)",
+            rusqlite::params![node(name), codec, height, depth, rate]).unwrap();
+    }
+    drop(con);
+    let found = |filter: Value| -> Vec<String> {
+        let out = site.api("search", json!({ "side": "current", "path": "", "filter": filter }));
+        let mut names = Vec::new();
+        fn walk(v: &Value, names: &mut Vec<String>) {
+            if let Some(a) = v.as_array() { a.iter().for_each(|x| walk(x, names)); }
+            if let Some(o) = v.as_object() {
+                if o.get("kind").is_some_and(|k| k == "file") { names.push(o["name"].as_str().unwrap_or("").into()); }
+                o.values().for_each(|x| walk(x, names));
+            }
+        }
+        walk(&out, &mut names);
+        names.sort();
+        names
+    };
+    assert_eq!(found(json!({ "codec": "hevc" })), ["b.mp4"]);
+    assert_eq!(found(json!({ "dmin": 10 })), ["b.mp4"]);
+    assert_eq!(found(json!({ "dmax": 8 })), ["a.mp4"]);
+    assert_eq!(found(json!({ "height": 2160 })), ["b.mp4"]);
+    assert_eq!(found(json!({ "bmin": 5000 })), ["b.mp4"]);
+    assert_eq!(found(json!({ "bmax": 5000 })), ["a.mp4"]);
+    assert_eq!(found(json!({ "bmin": 1000, "bmax": 10000 })), ["a.mp4", "b.mp4"]);
+    assert_eq!(found(json!({ "bmin": 3000, "bmax": 4000 })), Vec::<String>::new());
+    assert_eq!(found(json!({ "dmin": 10, "dmax": 8 })), Vec::<String>::new());
+    assert_eq!(found(json!({ "from": "2000-01-01", "to": "2999-12-31", "codec": "h264" })), ["a.mp4"]);
+    assert_eq!(found(json!({ "to": "2001-01-01", "codec": "h264" })), Vec::<String>::new());
+    assert_eq!(site.post("search", TOKEN, &json!({ "side": "current", "path": "", "filter": { "from": "yesterday" } }).to_string()).0, 400);
+    assert_eq!(found(json!({ "cto": "2001-01-01", "codec": "h264" })), Vec::<String>::new());
+    assert_eq!(site.post("search", TOKEN, &json!({ "side": "current", "path": "", "filter": { "cfrom": "nope" } }).to_string()).0, 400);
+    let summary = site.api("media_summary", json!({}));
+    assert_eq!(summary["total"], 2);
+    assert_eq!(summary["bitrate"], json!([2000, 9000]));
+    assert!(summary["video"].to_string().contains("hevc") && summary["depths"].to_string().contains("10"));
+    // marked files show in the queue with what is known about them
+    let id = |path: &str, name: &str| {
+        let listing = site.api("list", json!({ "side": "current", "path": path, "depth": 1 }));
+        listing["children"].as_array().unwrap().iter().find(|c| c["name"] == name).unwrap()["ids"][0].clone()
+    };
+    let b = id("old", "b.mp4");
+    site.api("edit", json!({ "action": "recode", "ids": [b], "profile": "low" }));
+    let queue = site.api("recode_list", json!({}));
+    assert_eq!(queue["total"], 1);
+    assert_eq!(queue["by"]["low"][0], 1);
+    assert_eq!((queue["rows"][0]["v_codec"].as_str(), queue["rows"][0]["planned"].as_str()), (Some("hevc"), Some("re-encode/old/b.mp4")));
+}

@@ -2,9 +2,10 @@
 // ---------- search, filter and sort, shared by every view ----------
 const filters = {}, bars = {}; // by view; a bar is kept so typing is never interrupted
 let YEARS = [];
+let MEDIA = { total: 0, video: [], audio: [], depths: [] }; // what the media details found, to offer as filters
 const TYPE_FILTER = [["", "Any type"], ["video", "Video"], ["audio", "Audio"], ["image", "Images"], ["project", "Projects"], ["archive", "Archives"], ["other", "Other"]];
 const SIZE_FILTER = [["", "Any size"], ["1000000", "Over 1 MB"], ["100000000", "Over 100 MB"], ["1000000000", "Over 1 GB"], ["10000000000", "Over 10 GB"]];
-const criteria = name => { const f = filters[name] || {}; return { q: f.q || "", type: f.type || "", year: f.year || "", min: f.min || "" }; };
+const criteria = name => { const f = filters[name] || {}; return { q: f.q || "", type: f.type || "", year: f.year || "", min: f.min || "", codec: f.codec || "", dmin: f.dmin || "", dmax: f.dmax || "", bmin: f.bmin || "", bmax: f.bmax || "", from: f.from || "", to: f.to || "", cfrom: f.cfrom || "", cto: f.cto || "", height: f.height || "" }; };
 const filtering = name => Object.values(criteria(name)).some(Boolean);
 function filterBar(name, redraw, { sorts = [], more = [], files = true, placeholder = "Search name, folder or project" } = {}) {
   if (bars[name]) return bars[name];
@@ -19,11 +20,67 @@ function filterBar(name, redraw, { sorts = [], more = [], files = true, placehol
   const [main, ...rest] = more;
   const hidden = [...rest.map(([k, options]) => [k, options]),
     ...(files ? [["type", TYPE_FILTER], ["year", [["", "Any year"], ...YEARS.map(y => [y, y])]], ["min", SIZE_FILTER]] : [])];
-  const drawer = h("div", { class: "drawer" }, ...hidden.map(([k, options]) => select(k, options)));
-  const toggle = hidden.length ? btn("", () => { f.open = !f.open; label(); }, "toggle") : null;
+  // media details: only offered once some have been read
+  const mediaOn = files && MEDIA.total > 0;
+  const depths = [8, 10, 12, 16, 24, 32];
+  const media = mediaOn ? [["codec", [["", "Any codec"], ...MEDIA.video.map(([c, n]) => [c, `${c} (video, ${n.toLocaleString()})`]), ...MEDIA.audio.map(([c, n]) => [c, `${c} (audio, ${n.toLocaleString()})`])]],
+    ["depth", [["", "Any bit depth"], ...depths.map(d => [String(d), `${d}-bit`])]],
+    ["height", [["", "Any resolution"], ["720", "720p and up"], ["1080", "1080p and up"], ["1440", "1440p and up"], ["2160", "4K and up"]]]] : [];
+  const setDepth = v => { f.dmin = f.dmax = v; clearSelection(); redraw(); };
+  const bitrate = n => n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)} Mbps` : `${n} kbps`;
+    // Bit rate is a two-handled slider that appears only while its button is pressed; closing it removes the filter.
+  const slider = (label, min, max, step, text, kLo, kHi) => {
+    const lo = h("input", { type: "range", min, max, step, "aria-label": `${label} from` }), hi = h("input", { type: "range", min, max, step, "aria-label": `${label} to` });
+    lo.value = f[kLo] || min; hi.value = f[kHi] || max;
+    const out = h("output", {});
+    const pair = () => [Math.min(+lo.value, +hi.value), Math.max(+lo.value, +hi.value)];
+    const draw = () => { const [a, b] = pair(); out.textContent = `${text(a)} to ${text(b)}`; };
+    const commit = () => { const [a, b] = pair(); f[kLo] = a > min ? String(a) : ""; f[kHi] = b < max ? String(b) : ""; clearSelection(); redraw(); };
+    for (const el of [lo, hi]) { el.oninput = draw; el.onchange = commit; }
+    draw();
+    return h("div", { class: "rangebox" }, h("span", { class: "meta" }, label), h("div", { class: "dual" }, lo, hi), out);
+  };
+  const rangeArea = h("div", { class: "rangearea" });
+  const rateOn = () => !!(f.bmin || f.bmax || f["open-rate"]);
+  const hasRate = mediaOn && MEDIA.bitrate[1] > MEDIA.bitrate[0];
+  const rateBtn = hasRate ? h("button", { class: "iconbtn", title: "Bit rate range", "aria-label": "Bit rate range", "aria-pressed": String(rateOn()), onclick: () => {
+    if (rateOn()) { f.bmin = f.bmax = ""; f["open-rate"] = false; clearSelection(); redraw(); } else { f["open-rate"] = true; }
+    paint();
+  } }, icon("sliders")) : null;
+  // Dates open a small popup with a calendar and typing fields. Modified and created each have their own.
+  const datePop = (kind, label, art, kFrom, kTo, [lowest, highest]) => {
+    const on = () => !!(f[kFrom] || f[kTo]);
+    const b = h("button", { class: "iconbtn", title: `${label} date range`, "aria-label": `${label} date range`, "aria-haspopup": "dialog", "aria-pressed": String(on()) }, icon(art));
+    const input = k => h("input", { type: "date", value: f[k] || "", min: lowest || null, max: highest || null, "aria-label": `${label} ${k === kFrom ? "from" : "to"}`,
+      onchange: ev => { f[k] = ev.target.value; b.setAttribute("aria-pressed", String(on())); clearSelection(); redraw(); } });
+    const pop = h("div", { class: "datepop", role: "dialog", "aria-label": `${label} date range`, hidden: "" },
+      h("strong", {}, `${label} between`), h("div", { class: "row" }, input(kFrom), h("span", {}, "and"), input(kTo)),
+      h("div", { class: "row" }, h("button", { class: "btn", onclick: () => { f[kFrom] = f[kTo] = ""; pop.querySelectorAll("input").forEach(i => { i.value = ""; }); b.setAttribute("aria-pressed", "false"); pop.hidden = true; clearSelection(); redraw(); } }, "Clear"),
+        h("button", { class: "btn", onclick: () => { pop.hidden = true; } }, "Done")));
+    b.onclick = ev => { ev.stopPropagation(); const open = pop.hidden; document.querySelectorAll(".datepop").forEach(p => { p.hidden = true; }); pop.hidden = !open; };
+    pop.onclick = ev => ev.stopPropagation();
+    return h("span", { class: "datewrap" }, b, pop);
+  };
+  document.addEventListener("click", () => document.querySelectorAll(".datepop").forEach(p => { p.hidden = true; }));
+  const dateBtns = files ? [
+    MEDIA.dates?.[0] ? datePop("m", "Modified", "calendar", "from", "to", MEDIA.dates) : datePop("m", "Modified", "calendar", "from", "to", [null, null]),
+    datePop("c", "Created", "born", "cfrom", "cto", MEDIA.created || [null, null])] : [];
+  const paint = () => {
+    rangeArea.replaceChildren(...(rateOn() && hasRate ? [slider("Bit rate", MEDIA.bitrate[0], MEDIA.bitrate[1], Math.max(1, Math.round((MEDIA.bitrate[1] - MEDIA.bitrate[0]) / 400)), bitrate, "bmin", "bmax")] : []));
+    rateBtn?.setAttribute("aria-pressed", String(rateOn()));
+  };
+  paint();
+  const shown = [...hidden, ...media.map(([k]) => [k])];
+  const drawer = h("div", { class: "drawer" }, ...hidden.map(([k, options]) => select(k, options)),
+    ...media.map(([k, options]) => k === "depth"
+      ? h("select", { "aria-label": options[0][1], onchange: ev => setDepth(ev.target.value) }, ...options.map(([v, t]) => h("option", { value: v, selected: (f.dmin || "") === v && (f.dmax || "") === v ? "" : null }, t)))
+      : select(k, options)),
+    h("span", { class: "icons" }, ...[rateBtn, ...dateBtns].filter(Boolean)), rangeArea,
+    mediaOn ? null : files ? h("small", { class: "meta" }, "Codec, bit depth and bit rate filters appear after Index reads media details.") : null);
+  const toggle = (hidden.length || files) ? btn("", () => { f.open = !f.open; label(); }, "toggle") : null;
   const label = () => {
     if (!toggle) return;
-    const n = hidden.filter(([k]) => f[k]).length;
+    const n = [...shown, ["dmin"], ["bmin"], ["bmax"], ["from"], ["to"], ["cfrom"], ["cto"]].filter(([k]) => f[k]).length;
     toggle.textContent = n ? `Filter · ${n}` : "Filter";
     toggle.setAttribute("aria-expanded", String(!!f.open));
     drawer.hidden = !f.open;

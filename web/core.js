@@ -5,10 +5,11 @@ sessionStorage.setItem("t", token);
 history.replaceState(null, "", "/");
 
 const COLORS = { conflict: "#ff4d8d", deleted: "#ff7a6b", duplicate: "#a78bfa", candidate: "#f6c453",
-  moved: "#8fb8a8", verified: "#4ade80", private: "#71717a", unreviewed: "#d6d6db" };
+  moved: "#8fb8a8", verified: "#4ade80", private: "#71717a", recode: "#38bdf8", unreviewed: "#d6d6db" };
 const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const $ = id => document.getElementById(id);
 let TOP = "sorted"; // the sorted folder, from Settings
+let LINK = { template: "", base: "" }; // opens a folder in your file manager, if you set one
 const panes = { planned: { path: "", branch: "" }, current: { path: "" }, other: { path: "" } };
 const selected = new Map(); // key -> {ids, folder, e, side}
 let view = "planned", chart = "sunburst", dragging = null;
@@ -19,6 +20,30 @@ const pref = (key, value) => {
   return null;
 };
 let levels = Math.min(6, Math.max(1, Number(pref("levels")) || 3));
+
+// A list with a maximum height that scrolls. It shows `page` rows at first and adds the next page
+// when you scroll to the end; `more()` can supply rows the server holds (an empty answer ends it).
+function windowed(rows, { page = 100, more = null, ...attrs } = {}) {
+  const box = h("div", { ...attrs, class: `${attrs.class || ""} windowed`.trim() });
+  const end = h("div", { class: "sentinel", "aria-hidden": "true" });
+  let shown = 0, busy = false, finished = false;
+  const watcher = new IntersectionObserver(entries => { if (entries.some(e => e.isIntersecting)) next(); }, { root: box, rootMargin: "200px" });
+  async function next() {
+    if (busy || finished) return;
+    busy = true;
+    let batch = rows.slice(shown, shown + page);
+    shown += batch.length;
+    if (!batch.length && more) batch = (await more()) || [];
+    if (!batch.length) { finished = true; watcher.disconnect(); end.remove(); busy = false; return; }
+    end.before(...batch);
+    busy = false;
+    watcher.unobserve(end); watcher.observe(end); // still in view: ask again
+  }
+  box.append(...rows.slice(0, page), end);
+  shown = Math.min(page, rows.length);
+  if (rows.length <= page && !more) { end.remove(); finished = true; } else watcher.observe(end);
+  return box;
+}
 
 function h(tag, attrs = {}, ...kids) {
   const el = document.createElement(tag);
@@ -38,6 +63,9 @@ const ICONS = {
   folder: "M3 7a2 2 0 0 1 2-2h4.5l2 2.5H19a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z",
   open: "M3 17V7a2 2 0 0 1 2-2h4.5l2 2.5H18a2 2 0 0 1 2 2V11M3 18l2.6-6a1.6 1.6 0 0 1 1.5-1H21a1 1 0 0 1 .9 1.4L19.6 18a1.6 1.6 0 0 1-1.5 1H4a1 1 0 0 1-1-1Z",
   file: "M6 3h8l5 5v11a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM14 3v5h5",
+  calendar: "M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM3 10h18M8 3v4M16 3v4",
+  born: "M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM3 10h18M8 3v4M16 3v4M12 13v5M9.5 15.5h5",
+  sliders: "M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4",
   video: "M4 6h11a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1ZM16 10.5 21 7v10l-5-3.5",
   audio: "M9 18V6l11-2v12M9 18a3 2.5 0 1 1-6 0 3 2.5 0 1 1 6 0ZM20 16a3 2.5 0 1 1-6 0 3 2.5 0 1 1 6 0Z",
   image: "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM3 17l5-5 4 4 3-3 6 6M15.5 8.5h.01",
@@ -54,6 +82,9 @@ const ICONS = {
   diff: "M5 4v6c0 5 14 3 14 10M19 4v6c0 5-14 3-14 10",
   duplicates: "M9 8h10a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1ZM16 8V4a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h3",
   moves: "M4 12h15M14 6l6 6-6 6",
+  pause: "M8 5v14M16 5v14",
+  spark: "M12 3l1.9 5.3L19 10l-5.1 1.7L12 17l-1.9-5.3L5 10l5.1-1.7ZM18 16l.8 2.2L21 19l-2.2.8L18 22l-.8-2.2L15 19l2.2-.8Z",
+  clock: "M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18ZM12 7v5l3 2",
   trash: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5",
 };
 const TYPES = {
@@ -126,9 +157,9 @@ async function call(route, args = {}) {
 }
 
 // Animated replacement for prompt() and confirm().
-function ask(title, { input = true, ok = "Apply", value = "" } = {}) {
+function ask(title, { input = true, ok = "Apply", value = "", password = false } = {}) {
   const d = $("ask");
-  const field = input ? h("input", { type: "text", autocomplete: "off" }) : null;
+  const field = input ? h("input", { type: password ? "password" : "text", autocomplete: password ? "current-password" : "off" }) : null;
   if (field) field.value = value;
   return new Promise(done => {
     const finish = v => { d.close(); done(v); };

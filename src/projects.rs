@@ -16,9 +16,10 @@ use std::rc::Rc;
 use flate2::read::MultiGzDecoder;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::rules::Rules;
 use crate::{db, Result};
 
 pub const PROJECT_EXT: [&str; 6] = [".prproj", ".aep", ".aepx", ".drp", ".ptx", ".ptf"];
@@ -232,8 +233,18 @@ fn matches(con: &Connection, reference: &str) -> Result<(Vec<i64>, bool)> {
     Ok((ids, best >= 2))
 }
 
-/// Read every project and record what it refers to.
+/// Raise this when the readers change what they pull out, so saved reads are not reused.
+const READER_VERSION: &str = "1";
+
+/// Read every project and record what it refers to. A project file that has not changed since
+/// the last read is not opened again.
 pub fn read(con: &Connection, root: &Path, tick: &mut dyn FnMut(usize, usize, &[u8]) -> Result<()>) -> Result<()> {
+    let rules = Rules::load(con)?;
+    let saved: Option<String> = con.query_row("SELECT CAST(value AS TEXT) FROM meta WHERE key='reader_version'", [], |r| r.get(0)).optional()?;
+    if saved.as_deref() != Some(READER_VERSION) {
+        con.execute("DELETE FROM project_cache", [])?;
+        con.execute("INSERT OR REPLACE INTO meta VALUES ('reader_version', ?1)", [READER_VERSION])?;
+    }
     // Media names go in a temporary table, not in memory: there can be millions.
     con.execute_batch(
         "DROP TABLE IF EXISTS temp.media; CREATE TEMP TABLE media (name TEXT, id INTEGER, path TEXT);",
@@ -258,7 +269,7 @@ pub fn read(con: &Connection, root: &Path, tick: &mut dyn FnMut(usize, usize, &[
                 if let Some(last) = pieces.last() {
                     put.execute(params![last, id, pieces.join("/")])?;
                 }
-            } else if (kind == "file" && is_project_file(&e)) || (kind == "dir" && is_package(&name)) {
+            } else if (kind == "file" && rules.is_project_ext(&e)) || (kind == "dir" && is_package(&name)) {
                 found.push((id, path, e));
             }
         }
@@ -271,8 +282,29 @@ pub fn read(con: &Connection, root: &Path, tick: &mut dyn FnMut(usize, usize, &[
         tick(i, total, &path)?;
         let (mut status, mut detail) = ("unreadable", "format not supported yet".to_string());
         let t = con.unchecked_transaction()?;
-        if e == ".prproj" || e == FCPXML {
-            match parse(&root.join(OsStr::from_bytes(&path)), e == FCPXML) {
+        // A type switched off is not opened, but its project is still recorded as not read, so the
+        // media beside it is never judged unused.
+        let off = rules.project_type(&e).is_some_and(|t| !t.enabled);
+        if off {
+            (status, detail) = ("skipped", "switched off in the rules".to_string());
+        } else if e == ".prproj" || e == FCPXML {
+            // an unchanged file (same size and modified time) is not opened again
+            let stamp: (Option<i64>, i64) = t.query_row("SELECT mtime_ns,size FROM nodes WHERE id=?1", [node], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let kept: Option<String> = match stamp.0 {
+                Some(m) => t.query_row("SELECT refs FROM project_cache WHERE node_id=?1 AND mtime_ns=?2 AND size=?3", params![node, m, stamp.1],
+                    |r| r.get(0)).optional()?,
+                None => None,
+            };
+            let parsed = match kept.and_then(|k| serde_json::from_str::<HashSet<String>>(&k).ok()) {
+                Some(refs) => Ok(refs),
+                None => parse(&root.join(OsStr::from_bytes(&path)), e == FCPXML).inspect(|refs| {
+                    if let Some(m) = stamp.0 {
+                        let list = serde_json::to_string(refs).unwrap_or_default();
+                        let _ = t.execute("INSERT OR REPLACE INTO project_cache VALUES (?1,?2,?3,?4)", params![node, m, stamp.1, list]);
+                    }
+                }),
+            };
+            match parsed {
                 Ok(refs) => {
                     let mut missing = 0;
                     for reference in &refs {

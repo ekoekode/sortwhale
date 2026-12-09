@@ -32,6 +32,21 @@ Do not expose the port to the internet. From outside your network, use a VPN.
 The folder must be readable by the user who ran `setup.sh`. Folders on other disks mounted inside
 it are skipped.
 
+## Several folders
+Setup lists every database (one index per folder). Switch with Activate once indexing is paused or stopped, or add a folder with New database. Delete removes only that index (not your files, and not its earlier backups) and asks for your password. The choice is remembered across updates. In Docker a new folder has to be one the container can see, so mount it first.
+
+## Connect Agent (MCP)
+Open **Plan, Connect Agent** in the sidebar of the app: it shows the exact commands for your address, with Copy buttons. In short, an agent (Claude Code, or any MCP client) can read the whole index (names, sizes, hashes, duplicates, projects, suggestions, every plan and branch) and queue plan changes on a branch of any plan for you to accept. It never gets file contents and has no request that touches files. Turn it off by removing the flag.
+
+1. Make a key on the server: `openssl rand -hex 32 > secrets/claude.key`
+2. Add `--claude-key-file /secrets/claude.key` to the command in `compose.yaml`, then `docker compose up -d`.
+3. On a Mac with the program built, keep the key in the Keychain and add the server to Claude Code:
+
+```sh
+security add-generic-password -s sortwhale-claude -a claude -w
+claude mcp add sortwhale -- /path/to/sortwhale mcp https://ADDRESS:8765 --ca secrets/cert.pem
+```
+
 ## Moving files
 The archive is mounted read-only, so Apply can only check. To let it move files: take a snapshot or
 backup, remove `:ro` from the archive line in `compose.yaml`, add `--allow-moves` to the command,
@@ -43,16 +58,6 @@ git pull
 docker compose up -d --build
 ```
 The index, password and certificate stay in `state/` and `secrets/`.
-
-## Claude access (optional)
-Lets Claude Code read a redacted copy of the index and queue plan changes on a branch for you to
-review. It has no request that touches files. Make a key (`openssl rand -hex 32 > secrets/claude.key`),
-add `--claude-key-file /secrets/claude.key` to the command, then on a Mac with the program built:
-
-```sh
-security add-generic-password -s sortwhale-claude -a claude -w
-claude mcp add sortwhale -- /path/to/sortwhale mcp https://ADDRESS:8765 --ca secrets/cert.pem
-```
 
 ## Development
 ```sh

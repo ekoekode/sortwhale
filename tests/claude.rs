@@ -65,13 +65,16 @@ impl Site {
 }
 
 #[test]
-fn private_items_are_nowhere_to_be_seen() {
+fn private_items_are_visible_but_stay_locked() {
     let site = site("private", Some(KEY));
-    let all = site.sql("SELECT * FROM files").unwrap().to_string();
-    assert!(all.contains("open/a.mp4"));
-    for reply in [all, site.remote.call("suggestions", &json!({})).unwrap().to_string()] {
-        assert!(!reply.contains("hidden") && !reply.contains("secret"), "{reply}");
-    }
+    let all = site.sql("SELECT path, private, locked FROM files WHERE path LIKE 'secret%'").unwrap().to_string();
+    assert!(all.contains("secret/hidden.mp4"), "{all}");
+    assert!(site.remote.call("suggestions", &json!({})).is_ok());
+    // nothing reaches file contents or downloads
+    assert!(site.remote.call("app", &json!({ "route": "preview", "args": { "id": 8 } })).is_err());
+    let branches = site.remote.call("app", &json!({ "route": "branches" })).unwrap();
+    assert!(branches["branches"].is_array(), "{branches}");
+    assert!(site.remote.call("app", &json!({ "route": "duplicates" })).is_ok());
 }
 
 #[test]
@@ -102,8 +105,8 @@ fn changes_wait_on_a_branch_and_leave_your_decisions_alone() {
             .unwrap()
     };
     let preview = ask(false);
-    assert_eq!((preview["matched"].as_i64(), preview["applied"].as_bool()), (Some(3), Some(false)));
-    assert_eq!(preview["locked"], 1, "the folder you kept: {preview}");
+    assert_eq!((preview["matched"].as_i64(), preview["applied"].as_bool()), (Some(4), Some(false)));
+    assert!(preview["locked"].as_i64() >= Some(2), "the folder you kept: {preview}");
     let con = db::connect(&site.db).unwrap();
     let count = |sql: &str| -> i64 { con.query_row(sql, [], |r| r.get(0)).unwrap() };
     assert_eq!(count("SELECT COUNT(*) FROM lines"), 1, "a preview makes nothing");
@@ -131,9 +134,21 @@ fn the_key_opens_nothing_else_and_nothing_else_opens_claude() {
     std::thread::sleep(Duration::from_millis(10));
     // through the protocol Claude Code speaks
     let list = handle(&on.remote, &json!({ "id": 1, "method": "tools/list" })).unwrap();
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 3);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 4);
     let call = handle(&on.remote, &json!({ "id": 2, "method": "tools/call",
         "params": { "name": "query", "arguments": { "sql": "SELECT COUNT(*) FROM files" } } }))
     .unwrap();
     assert!(call["result"]["isError"].is_null(), "{call}");
+}
+
+#[test]
+fn a_change_can_target_another_plan_and_your_open_one_stays() {
+    let site = site("target", Some(KEY));
+    let ask = |plan: &str| site.remote.call("change", &json!({ "label": "x", "plan": plan, "where": "path='open/a.mp4'", "action": "note", "value": "hi", "apply": true }));
+    assert!(ask("No such").is_err());
+    let con = db::connect(&site.db).unwrap();
+    let open = |c: &rusqlite::Connection| -> Option<String> { c.query_row("SELECT value FROM meta WHERE key='open'", [], |r| r.get(0)).ok() };
+    let before = open(&con);
+    ask("claude").ok(); // may or may not exist yet: either way the open plan is put back
+    assert_eq!(open(&con), before);
 }

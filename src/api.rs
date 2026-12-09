@@ -18,9 +18,18 @@ struct View {
     con: Connection,
 }
 
+/// Routes whose answers take real work and only change when the data does.
+const CACHED: [&str; 6] = ["duplicates", "folders", "years", "moves", "deletions", "projects"];
+const CACHE_ENTRIES: usize = 64;
+
 pub struct Reader {
     path: PathBuf,
     view: Option<View>,
+    /// answers by route and arguments; thrown away when anything is written or re-indexed
+    cache: std::collections::HashMap<String, Value>,
+    stamp: String,
+    /// the duplicate ranking kept in temp tables may be out of date: drop it before the next answer
+    rank_stale: bool,
 }
 
 fn stamp(model: &Model, line: i64) -> Result<String> {
@@ -32,7 +41,7 @@ fn stamp(model: &Model, line: i64) -> Result<String> {
 
 impl Reader {
     pub fn new(path: &Path) -> Self {
-        Reader { path: path.to_path_buf(), view: None }
+        Reader { path: path.to_path_buf(), view: None, cache: Default::default(), stamp: String::new(), rank_stale: false }
     }
 
     /// The model to answer from: the open one, or a view of the line asked for.
@@ -59,11 +68,37 @@ impl Reader {
         Ok(Model { con: &view.con, view: Some(line) })
     }
 
+    /// Forget saved answers: call after anything that writes or re-indexes.
+    pub fn forget(&mut self) {
+        self.cache.clear();
+        self.rank_stale = true;
+    }
+
     pub fn answer(&mut self, model: &Model, route: &str, a: &Value) -> Result<Value> {
         model.refresh()?;
+        if std::mem::take(&mut self.rank_stale) {
+            model.con.execute_batch("DROP TABLE IF EXISTS temp.rankkey")?;
+        }
+        // a new scan or analysis, or another plan line, also makes saved answers wrong
+        let stamp = format!("{:?} {}", model.meta("generation")?, model.open_line()?);
+        if stamp != self.stamp {
+            self.cache.clear();
+            self.stamp = stamp;
+        }
+        let key = CACHED.contains(&route).then(|| format!("{route} {a}"));
+        if let Some(saved) = key.as_ref().and_then(|k| self.cache.get(k)) {
+            return Ok(saved.clone());
+        }
         let on_view = matches!(route, "list" | "search" | "diff");
         let model = self.of(model, if on_view { text(a, "branch") } else { "" })?;
-        answer(&model, route, a)
+        let out = answer(&model, route, a)?;
+        if let Some(key) = key {
+            if self.cache.len() >= CACHE_ENTRIES {
+                self.cache.clear();
+            }
+            self.cache.insert(key, out.clone());
+        }
+        Ok(out)
     }
 }
 
@@ -90,6 +125,12 @@ pub(crate) fn filter(a: &Value) -> Filter {
         kind: text(f, "type").into(),
         year: number(&f["year"]).filter(|&y| (1..9999).contains(&y)),
         min: number(&f["min"]).unwrap_or(0),
+        codec: text(f, "codec").into(),
+        depth: (number(&f["dmin"]).filter(|n| *n > 0), number(&f["dmax"]).filter(|n| *n > 0)),
+        dates: (text(f, "from").into(), text(f, "to").into()),
+        height: number(&f["height"]).unwrap_or(0).max(0),
+        born: (text(f, "cfrom").into(), text(f, "cto").into()),
+        rate: (number(&f["bmin"]).filter(|n| *n >= 0), number(&f["bmax"]).filter(|n| *n >= 0)),
     }
 }
 
@@ -119,6 +160,11 @@ fn tagged(model: &Model, mut folder: Value) -> Result<Value> {
         names.sort();
         names.dedup();
         entry["projects"] = json!(names);
+        if let Some(id) = entry["ids"][0].as_i64() {
+            if let Some(info) = model.recoding(&[id])?.remove(&id) {
+                entry["recode"] = info;
+            }
+        }
     }
     Ok(folder)
 }
@@ -140,6 +186,8 @@ fn answer(model: &Model, route: &str, a: &Value) -> Result<Value> {
     let under = raw(text(a, "under"));
     Ok(match route {
         "years" => model.years()?,
+        "media_summary" => model.media_summary()?,
+        "recode_list" => model.recode_list(text(a, "profile"), number(&a["offset"]).unwrap_or(0), number(&a["limit"]).unwrap_or(100))?,
         "list" => {
             let found = model.listing(text(a, "side"), &raw(text(a, "path")), depth(2), text(a, "needle"), sort)?;
             tagged(model, found)?

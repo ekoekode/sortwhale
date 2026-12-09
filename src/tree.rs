@@ -12,7 +12,7 @@ pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS eff (
   id INTEGER PRIMARY KEY, isdir INTEGER, cdir INTEGER, pdir INTEGER, clname BLOB,
   lname BLOB, pname BLOB, vpath BLOB, own INTEGER, size INTEGER, mtime REAL, cats TEXT,
-  dele INTEGER, ver INTEGER, priv INTEGER, moved INTEGER, conflict INTEGER, score INTEGER);
+  dele INTEGER, ver INTEGER, priv INTEGER, moved INTEGER, conflict INTEGER, score INTEGER, rec TEXT);
 CREATE TABLE IF NOT EXISTS vd (
   id INTEGER PRIMARY KEY, side INTEGER, parent INTEGER, depth INTEGER, path BLOB, name BLOB,
   lname BLOB, size INTEGER DEFAULT 0, n INTEGER DEFAULT 0, mtime REAL DEFAULT 0,
@@ -68,6 +68,7 @@ struct State {
     dele: bool,
     ver: bool,
     private: bool,
+    rec: Option<String>,
 }
 
 /// The parts of an `eff` row that count towards folder totals.
@@ -161,6 +162,7 @@ impl Model<'_> {
             dele: value("delete").map_or(above.dele, |v| v == "1"),
             ver: value("verified").is_some() || above.ver,
             private: value("private").is_some() || above.private,
+            rec: match value("recode") { Some(v) => Some(v.to_string()), None => above.rec.clone() },
             vpath,
         };
         let (head, pname) = split(&state.vpath);
@@ -174,10 +176,12 @@ impl Model<'_> {
         let lname = lower(pname);
         let score: Option<i64> = value("score").and_then(|v| v.parse().ok());
         self.con
-            .prepare_cached("INSERT OR REPLACE INTO eff VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,0,?17)")?
+            .prepare_cached("INSERT OR REPLACE INTO eff VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,0,?17,?18)")?
             .execute(params![
                 node.id, node.dir, cdir, pdir, lower(&node.name), lname, pname, state.vpath, own, node.size,
-                node.mtime.unwrap_or(0) as f64 / 1e9, cats, state.dele, state.ver, state.private, moved, score
+                node.mtime.unwrap_or(0) as f64 / 1e9, cats, state.dele, state.ver, state.private, moved, score,
+                // a folder marked for re-encoding sends only its audio and video
+                if node.dir || crate::probe::is_media(&node.name) { state.rec.clone() } else { None }
             ])?;
         let totals = totals(node.size, moved, state.dele, cats, state.ver, state.private, false);
         Ok((Counted { cdir, pdir, lname, dir: node.dir, totals }, state))
@@ -371,9 +375,9 @@ impl Model<'_> {
                     Some(s) => s.clone(),
                     None => self
                         .con
-                        .prepare_cached("SELECT vpath,dele,ver,priv FROM eff WHERE id=?1")?
+                        .prepare_cached("SELECT vpath,dele,ver,priv,rec FROM eff WHERE id=?1")?
                         .query_row([p], |r| {
-                            Ok(State { vpath: r.get(0)?, dele: r.get(1)?, ver: r.get(2)?, private: r.get(3)? })
+                            Ok(State { vpath: r.get(0)?, dele: r.get(1)?, ver: r.get(2)?, private: r.get(3)?, rec: r.get(4)? })
                         })
                         .optional()?
                         .unwrap_or_default(),

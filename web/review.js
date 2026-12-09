@@ -36,7 +36,7 @@ function editable(path, id) {
 // Your decision, shown the same way in every list: green yes, red delete, faded no.
 const decidedClass = mark => mark === "1" ? " st-del" : mark === "0" ? " st-ok" : "";
 const keptChip = mark => mark === "0" ? chip("✓ kept", COLORS.verified) : null;
-const reviewTabs = () => h("div", { class: "bar" }, h("div", { class: "seg" }, ...[["moves", "Moves"], ["deletions", "Deletes"], ["duplicates", "Duplicates"], ["projects", "Projects"]]
+const reviewTabs = () => h("div", { class: "bar" }, h("div", { class: "seg" }, ...[["moves", "Moves"], ["deletions", "Deletes"], ["duplicates", "Duplicates"], ["projects", "Projects"], ["recode", "Re-encode"]]
   .map(([v, t]) => h("button", { class: v === view ? "on" : null, onclick: () => go(v) }, t))),
   h("label", { class: "todo" }, h("input", { type: "checkbox", checked: todoOnly ? "" : null, onchange: ev => {
     todoOnly = ev.target.checked; pref("todo", todoOnly ? "1" : ""); clearSelection(); show();
@@ -56,7 +56,7 @@ let reviewUnder = ""; // the folder being looked into, shared by the Review tabs
 
 // Breadcrumbs, then a list of the folders below.
 function folderNav({ folders, more_folders }) {
-  const dive = path => { reviewUnder = path; projectLimit = 50; dupes = 100; clearSelection(); show(); };
+  const dive = path => { reviewUnder = path; projectLimit = 50; clearSelection(); show(); };
   const parts = reviewUnder ? reviewUnder.split("/") : [];
   const into = name => reviewUnder ? `${reviewUnder}/${name}` : name;
   const note = d => d.todo ? `${d.count} · ${d.todo} to review` : String(d.count);
@@ -87,7 +87,7 @@ async function moves() {
   folderNav(out),
   h("div", { class: "bar" }, h("span", { class: "meta" }, `${plural(out.total, "suggestion")}${out.total > out.rows.length ? `, ${out.rows.length} shown` : ""}`),
     open_.ids.length ? btn(`Accept all ${open_.ids.length.toLocaleString()} undecided`, all, "pri") : null),
-  h("div", { "data-list": "moves" }, ...out.rows.map((r, i) => {
+  windowed(out.rows.map((r, i) => {
     const el = line(i, h("div", { class: "why" }, icon(r.dir ? "folder" : typeOf(r.path), STATE_COLORS[r.state]),
       h("div", {}, r.path, h("small", {}, "→ ", editable(r.state === "changed" ? r.planned : r.dest, r.id)),
         r.state === "changed" ? h("small", {}, "Suggested was " + r.dest) : null, h("small", {}, `${r.reason} · ${r.dir ? plural(r.count, "file") + " · " : ""}${size(r.size)}`),
@@ -99,7 +99,7 @@ async function moves() {
     if (look) el.classList.add(look);
     selectable(el, "m" + r.id, { ids: [r.id], size: r.size });
     return el;
-  }))];
+  }), { "data-list": "moves" })];
 }
 
 // Every project with its files, so you can move them one by one or all together.
@@ -110,6 +110,7 @@ let projectLimit = 50;
 async function projects() {
   const f = filters.projects ||= {};
   const out = await call("projects", { filter: criteria("projects"), sort: f.sort || "unused", under: reviewUnder, review: todoOnly ? "todo" : "", limit: projectLimit });
+  let have = out.groups.length;
   // Where the project is and where it should go, with a way to type somewhere else.
   const places = g => {
     const p = g.place;
@@ -153,6 +154,47 @@ async function projects() {
     sorts: [["unused", "Most unused"], ["split", "Split first"], ["size", "Largest"], ["name", "Name"]] }),
   folderNav(out),
   h("p", { class: "meta" }, `${plural(out.total, "project")} · ${out.todo} not reviewed${out.total > out.groups.length ? ` · ${out.groups.length} shown` : ""}`),
-  h("div", { "data-list": "projects" }, ...out.groups.map(group)),
-  out.total > out.groups.length && projectLimit < 500 ? btn("Show more", () => { projectLimit += 50; show(); }) : null].filter(Boolean);
+  windowed(out.groups.map(group), { "data-list": "projects", page: 25, more: async () => {
+    // the next 50 projects, up to 500
+    if (out.total <= have || projectLimit >= 500) return [];
+    projectLimit += 50;
+    const next = await call("projects", { filter: criteria("projects"), sort: f.sort || "unused", under: reviewUnder, review: todoOnly ? "todo" : "", limit: projectLimit });
+    const fresh = next.groups.slice(have);
+    have = next.groups.length;
+    return fresh.map(group);
+  } })].filter(Boolean);
+}
+
+// Files waiting to be re-encoded: choose the profile for each, or take them out.
+let recodeProfile = "";
+async function recodeQueue() {
+  const ask_ = offset => call("recode_list", { profile: recodeProfile, offset, limit: 100 });
+  const first = await ask_(0);
+  const names = { high: "High", medium: "Medium", low: "Low" };
+  const total = Object.values(first.by).reduce((a, [n]) => a + n, 0), bytes = Object.values(first.by).reduce((a, [, b]) => a + b, 0);
+  const detail = r => [r.v_codec, r.height ? `${r.height}p` : null, r.bit_depth ? `${r.bit_depth}-bit` : null, r.a_codec && !r.v_codec ? r.a_codec : null,
+    r.bit_rate ? `${Math.round(r.bit_rate / 1000).toLocaleString()} kbps` : null].filter(Boolean).join(" · ");
+  const rowOf = (r, i) => {
+    const pick = h("select", { "aria-label": "Profile", onclick: ev => ev.stopPropagation(), onchange: async ev => { await act_("recode", r.id, ev.target.value); } },
+      ...Object.entries(names).map(([k, t]) => h("option", { value: k, selected: r.profile === k ? "" : null }, t)));
+    const el = line(i, h("div", { class: "why" }, icon(typeOf(r.path)),
+      h("div", {}, r.path, h("small", {}, "→ ", r.planned), h("small", {}, `${detail(r) || "details not read yet"} · ${size(r.size)}`))),
+      h("div", { class: "bar", style: "margin:0" }, pick, btn("Take out", quiet(() => act_("recode", r.id, "")))));
+    selectable(el, "r" + r.id, { ids: [r.id], size: r.size });
+    return el;
+  };
+  const act_ = async (action, id, profile) => { await finish(await call("edit", { action, ids: [id], profile })); };
+  let shown = first.rows.length;
+  const more = async () => {
+    if (shown >= first.total) return [];
+    const next = await ask_(shown);
+    const rows = next.rows.map((r, k) => rowOf(r, shown + k));
+    shown += next.rows.length;
+    return rows;
+  };
+  return [reviewTabs(), await spacePanel(), queuePanel(),
+    h("div", { class: "bar" }, h("div", { class: "seg" }, ...[["", `All (${total.toLocaleString()})`], ...Object.entries(names).map(([k, t]) => [k, `${t} (${first.by[k][0].toLocaleString()})`])]
+      .map(([k, t]) => h("button", { class: recodeProfile === k ? "on" : null, onclick: () => { recodeProfile = k; clearSelection(); show(); } }, t))),
+      h("span", { class: "meta" }, total ? `${size(bytes)} waiting. Apply moves them to the re-encode folder first.` : "Nothing marked. Select audio or video in Files and choose Re-encode…")),
+    windowed(first.rows.map(rowOf), { "data-list": "recode", more })];
 }
