@@ -108,6 +108,8 @@ impl<'a> Model<'a> {
         if !has {
             con.execute("ALTER TABLE eff ADD COLUMN rec TEXT", [])?;
         }
+        // without it every sidebar refresh scanned the whole tree to count a few marked files
+        con.execute("CREATE INDEX IF NOT EXISTS eff_rec ON eff(rec) WHERE rec IS NOT NULL", [])?;
         con.execute(
             "INSERT INTO lines(name,created) SELECT ?1,?2 WHERE NOT EXISTS (SELECT 1 FROM lines)",
             params![ROOT, db::now()],

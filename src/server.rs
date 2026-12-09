@@ -9,7 +9,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
@@ -83,7 +83,9 @@ struct Logins {
 }
 
 struct Server {
-    app: Mutex<App>,
+    app: OnceLock<Mutex<App>>, // set when the start-up work (backup, tables) is done
+    counted: Mutex<Option<(String, Value)>>, // rule counts, until the rules or the index change
+    stage: Mutex<(String, bool)>, // what start-up is doing, and whether it failed
     logins: Mutex<Logins>,
     claude_failures: Mutex<Vec<f64>>, // wrong agent keys, apart from the human login
     token: String,
@@ -103,6 +105,7 @@ pub struct Running {
     pub url: String,
     listener: TcpListener,
     server: Arc<Server>,
+    started: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 fn random<const N: usize>() -> Result<[u8; N]> {
@@ -146,12 +149,23 @@ fn key_file(db: &Path) -> PathBuf {
 }
 
 /// Open a database and everything that works on it.
-fn open_app(db: &Path, claude: bool, allow_moves: bool, pace: f64) -> Result<App> {
+fn open_app(db: &Path, claude: bool, allow_moves: bool, pace: f64, say: &dyn Fn(&str)) -> Result<App> {
     if db.exists() {
+        say("Backing up the database");
         jobs::backup(db)?;
     }
+    say("Opening the index");
     let con = db::connect(db)?;
+    // the folder tree is rebuilt only when a scan or analysis has changed the index since
+    let value = |key: &str| con.query_row("SELECT CAST(value AS TEXT) FROM meta WHERE key=?1", [key], |r| r.get::<_, Option<String>>(0)).ok().flatten();
+    if value("built").is_none_or(|b| Some(b) != value("generation").or(Some("none".into()))) {
+        let files: i64 = con.query_row("SELECT COUNT(*) FROM nodes WHERE present=1", [], |r| r.get(0)).unwrap_or(0);
+        say(&format!("Rebuilding the folder tree ({} items). Only needed after an index run", files));
+    } else {
+        say("Updating the tables");
+    }
     Model::new(&con)?.seed()?; // an index made from the command line
+    say("Getting ready");
     if claude {
         claude::prepare(&con)?;
     } else {
@@ -163,6 +177,18 @@ fn open_app(db: &Path, claude: bool, allow_moves: bool, pace: f64) -> Result<App
 
 /// Prepare everything and bind the port; `Running::serve` then answers.
 pub fn start(options: Options) -> Result<Running> {
+    let running = begin(options)?;
+    running.ready(); // waits: callers that use the server at once need it complete
+    Ok(running)
+}
+
+/// Binds the port at once and does the start-up work on its own thread, so the page can already
+/// say that it is busy instead of the browser finding nothing there.
+pub fn start_background(options: Options) -> Result<Running> {
+    begin(options)
+}
+
+fn begin(options: Options) -> Result<Running> {
     let remote = !options.host.is_loopback();
     let long = options.password.as_ref().is_some_and(|p| p.chars().count() >= 12);
     if remote && (!long || options.tls.is_none() || options.names.is_empty()) {
@@ -185,11 +211,10 @@ pub fn start(options: Options) -> Result<Running> {
         std::fs::read_to_string(key_file(&dir)).ok().map(|k| k.trim().to_string())
             .filter(|k| k.len() >= 32 && Some(k) != options.password.as_ref())
     });
+    let has_claude = claude_key.is_some();
     let tls = options.tls.as_ref().map(|(c, k)| tls_config(c, k)).transpose()?;
     // an update starts on the database chosen last time
     let db = crate::databases::remembered(&options.db);
-    println!("Preparing the index (slow only after a new scan)…");
-    let app = open_app(&db, claude_key.is_some(), options.allow_moves, options.pace)?;
     let listener = TcpListener::bind((options.host, options.port))?;
     let address = listener.local_addr()?;
     let port = address.port();
@@ -209,7 +234,9 @@ pub fn start(options: Options) -> Result<Running> {
         (None, _) => format!("{scheme}://127.0.0.1:{port}/#{token}"),
     };
     let server = Server {
-        app: Mutex::new(app),
+        app: OnceLock::new(),
+        counted: Mutex::new(None),
+        stage: Mutex::new(("Starting".into(), false)),
         logins: Mutex::default(),
         claude_failures: Mutex::default(),
         token,
@@ -217,16 +244,38 @@ pub fn start(options: Options) -> Result<Running> {
         password: options.password,
         claude_key: Mutex::new(claude_key),
         key_from_flag,
-        db: Mutex::new(db),
+        db: Mutex::new(db.clone()),
         allow_moves: options.allow_moves,
         pace: options.pace,
         allowed,
         tls,
     };
-    Ok(Running { address, url, listener, server: Arc::new(server) })
+    let server = Arc::new(server);
+    let (work, claude, moves, pace) = (server.clone(), has_claude, options.allow_moves, options.pace);
+    let started = std::thread::spawn(move || {
+        println!("Preparing the index (the page shows progress)…");
+        let say = |t: &str| locked(&work.stage).0 = t.to_string();
+        match open_app(&db, claude, moves, pace, &say) {
+            Ok(app) => {
+                let _ = work.app.set(Mutex::new(app));
+            }
+            Err(e) => {
+                eprintln!("Could not open the index: {e}");
+                *locked(&work.stage) = (format!("Could not open the index: {e}"), true);
+            }
+        }
+    });
+    Ok(Running { address, url, listener, server, started: Mutex::new(Some(started)) })
 }
 
 impl Running {
+    /// Wait for the start-up work.
+    pub fn ready(&self) {
+        if let Some(t) = locked(&self.started).take() {
+            let _ = t.join();
+        }
+    }
+
     pub fn serve(self) {
         let open = Arc::new(AtomicUsize::new(0));
         for stream in self.listener.incoming() {
@@ -504,7 +553,7 @@ impl Server {
             let a: Value = serde_json::from_slice(&b)?;
             if route == "query" {
                 {
-                    let app = locked(&self.app);
+                    let app = self.app()?;
                     if app.job.running() {
                         return Err("Indexing is running".into());
                     }
@@ -521,7 +570,7 @@ impl Server {
                 if !claude::READ.contains(&name) {
                     return Err(format!("Unknown request. Use one of: {}", claude::READ.join(", ")).into());
                 }
-                let mut app = locked(&self.app);
+                let mut app = self.app()?;
                 let args = if a["args"].is_object() { a["args"].clone() } else { json!({}) };
                 if name == "index" {
                     let App { con, job, .. } = &mut *app;
@@ -533,7 +582,7 @@ impl Server {
                 let App { con, reader, .. } = &mut *app;
                 return reader.answer(&Model::over(con), name, &args);
             }
-            let mut app = locked(&self.app);
+            let mut app = self.app()?;
             if app.job.running() {
                 return Err("Indexing is running".into());
             }
@@ -616,7 +665,7 @@ impl Server {
         let db = locked(&self.db).clone();
         let file = key_file(&db);
         let busy = {
-            let app = locked(&self.app);
+            let app = self.app()?;
             app.job.running() || app.runner.busy() || app.encoder.busy()
         };
         match route {
@@ -645,7 +694,7 @@ impl Server {
                     let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&file)?;
                     f.write_all(key.as_bytes())?;
                 }
-                claude::prepare(&locked(&self.app).con)?;
+                claude::prepare(&self.app()?.con)?;
                 *locked(&self.claude_key) = Some(key);
             }
             "agent_disable" => {
@@ -678,7 +727,7 @@ impl Server {
     /// Profiles, sample tests and the queue of files to re-encode.
     fn reencode(&self, route: &str, a: &Value) -> Result<Value> {
         let db = locked(&self.db).clone();
-        let mut app = locked(&self.app);
+        let mut app = self.app()?;
         let App { con, job, runner, encoder, .. } = &mut *app;
         let tools = json!({ "ffmpeg": crate::probe::find("ffmpeg").is_some() && crate::probe::find("ffprobe").is_some(), "moves": self.allow_moves });
         let with = |mut v: Value, tools: &Value| { v["tools"] = tools.clone(); v };
@@ -738,11 +787,11 @@ impl Server {
         let current = locked(&self.db).clone();
         let file = a["file"].as_str().unwrap_or("");
         let switch = |path: PathBuf| -> Result<()> {
-            let mut app = locked(&self.app);
+            let mut app = self.app()?;
             if app.job.running() || app.runner.busy() || app.encoder.busy() {
                 return Err("Pause or stop indexing and runs before switching".into());
             }
-            let fresh = open_app(&path, locked(&self.claude_key).is_some(), self.allow_moves, self.pace)?;
+            let fresh = open_app(&path, locked(&self.claude_key).is_some(), self.allow_moves, self.pace, &|_| {})?;
             *app = fresh;
             crate::databases::remember(&path)?;
             *locked(&self.db) = path;
@@ -768,7 +817,7 @@ impl Server {
             "db_delete" => {
                 let name = file.trim_end_matches(".db");
                 self.confirm(a, name)?;
-                let app = locked(&self.app);
+                let app = self.app()?;
                 if app.job.running() || app.runner.busy() || app.encoder.busy() {
                     return Err("Pause or stop indexing and runs first".into());
                 }
@@ -778,7 +827,7 @@ impl Server {
         }
         let current = locked(&self.db).clone();
         let busy = {
-            let app = locked(&self.app);
+            let app = self.app()?;
             app.job.running() || app.runner.busy() || app.encoder.busy()
         };
         Ok(json!({ "databases": crate::databases::list(&current)?, "busy": busy, "note": note,
@@ -790,7 +839,7 @@ impl Server {
     fn dry_run(&self, a: &Value) -> Result<Value> {
         let _ = a;
         let (moves, mut problems) = {
-            let app = locked(&self.app);
+            let app = self.app()?;
             if app.job.running() {
                 return Err("Indexing is running".into());
             }
@@ -801,11 +850,49 @@ impl Server {
             let con = db::connect(&path)?;
             problems = executor::check(&con, &moves)?;
         }
-        let app = locked(&self.app);
+        let app = self.app()?;
         executor::summary(&Model::over(&app.con), &moves, &problems)
     }
 
+    /// The app, or an error while start-up is still going on.
+    fn app(&self) -> Result<MutexGuard<'_, App>> {
+        match self.app.get() {
+            Some(app) => Ok(locked(app)),
+            None => Err(locked(&self.stage).0.clone().into()),
+        }
+    }
+
     fn api(&self, route: &str, a: &Value) -> Result<Value> {
+        let mut out = self.api_locked(route, a)?; // the shared lock is let go here
+        if route.starts_with("index_rule") && out.get("rules").is_some() {
+            out["counts"] = self.rule_counts(&out["rules"])?;
+        }
+        Ok(out)
+    }
+
+    /// How many files each rule matches. Reading every name takes a while on a big index, so it
+    /// uses its own connection and never holds up the page's other requests; kept until the
+    /// rules or the index change.
+    fn rule_counts(&self, shown: &Value) -> Result<Value> {
+        let con = db::connect(&locked(&self.db).clone())?;
+        let generation: Option<String> = con.query_row("SELECT CAST(value AS TEXT) FROM meta WHERE key='generation'", [], |r| r.get(0)).ok();
+        let key = format!("{generation:?} {shown}");
+        if let Some((k, v)) = &*locked(&self.counted) {
+            if *k == key {
+                return Ok(v.clone());
+            }
+        }
+        let fresh = crate::rules::Rules::load(&con)?.counts(&con)?;
+        *locked(&self.counted) = Some((key, fresh.clone()));
+        Ok(fresh)
+    }
+
+    fn api_locked(&self, route: &str, a: &Value) -> Result<Value> {
+        if self.app.get().is_none() {
+            // the page asks "index" first: it is told what is happening, and shows it
+            let (stage, failed) = locked(&self.stage).clone();
+            return if route == "index" { Ok(json!({ "preparing": true, "stage": stage, "failed": failed })) } else { Err(stage.into()) };
+        }
         if route.starts_with("db_") {
             return self.databases(route, a);
         }
@@ -818,7 +905,7 @@ impl Server {
         if route == "apply_check" {
             return self.dry_run(a);
         }
-        let mut app = locked(&self.app);
+        let mut app = self.app()?;
         let App { con, reader, job, runner, encoder, .. } = &mut *app;
         let model = Model::over(con);
         // nothing may change under a run's feet
@@ -914,9 +1001,9 @@ impl Server {
         }
         let found = if sample.is_some() {
             let db = locked(&self.db).clone();
-            reencode::sample_path(&locked(&self.app).con, &db, node - media::TEST_BASE, args.get("v") == Some(&"1")).ok_or_else(|| "No such sample".into())
+            self.app().ok().and_then(|app| reencode::sample_path(&app.con, &db, node - media::TEST_BASE, args.get("v") == Some(&"1"))).ok_or_else(|| "No such sample".into())
         } else {
-            media::locate(&locked(&self.app).con, node)
+            self.app().map_err(|e| e.to_string().into()).and_then(|app| media::locate(&app.con, node))
         };
         let Ok((full, name)) = found else { return self.reply(out, 404, "text/plain", b"") };
         let Ok((mut file, size)) = media::open(&full) else { return self.reply(out, 404, "text/plain", b"") };

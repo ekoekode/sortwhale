@@ -147,13 +147,56 @@ function login() {
   });
 }
 
+// Busy indicators: a thin moving bar when an answer takes a moment, and a note when it takes long.
+let waiting = 0, slowTimer = 0, longTimer = 0;
+function busy1(on) {
+  waiting = Math.max(0, waiting + (on ? 1 : -1));
+  const bar = $("busybar") || document.body.appendChild(h("div", { id: "busybar", hidden: true }, h("i")));
+  const note = $("slownote") || document.body.appendChild(h("div", { id: "slownote", hidden: true }, h("span", { class: "dots" }, h("i"), h("i"), h("i")), h("b", {}, "The server is busy, still working")));
+  clearTimeout(slowTimer); clearTimeout(longTimer);
+  if (waiting) {
+    slowTimer = setTimeout(() => { bar.hidden = false; }, 400);
+    longTimer = setTimeout(() => { note.hidden = false; }, 4000);
+  } else { bar.hidden = true; note.hidden = true; }
+}
+
+// While the server does its start-up work (a backup, new tables) the page says so and keeps asking.
+function preparing(stage, failed) {
+  let card = $("preparing");
+  if (!card) {
+    card = h("div", { id: "preparing" }, h("div", { class: "card" }, h("div", { class: "wave" }, h("i"), h("i"), h("i"), h("i"), h("i")),
+      h("h2", {}, "Getting your index ready"), h("p", { class: "stage" }), h("p", { class: "meta" }, "Large indexes take a few minutes after an update. This page continues by itself.")));
+    document.body.append(card);
+  }
+  card.classList.toggle("failed", !!failed);
+  card.querySelector("h2").textContent = failed ? "The index could not be opened" : "Getting your index ready";
+  card.querySelector(".stage").textContent = stage || "Starting";
+}
+
 async function call(route, args = {}) {
   const send = () => fetch("/api/" + route, { method: "POST", headers: { "X-Token": token }, body: JSON.stringify(args) });
-  let r = await send();
-  if (r.status === 401) { await login(); r = await send(); }
-  const out = await r.json();
-  if (!r.ok) { say(out.error, null, true); throw new Error(out.error); }
-  return out;
+  busy1(true);
+  try {
+    for (;;) {
+      let r = await send();
+      if (r.status === 401) { await login(); r = await send(); }
+      const out = await r.json();
+      if (r.ok && out?.preparing) {
+        preparing(out.stage, out.failed);
+        if (out.failed) throw new Error(out.stage);
+        await new Promise(go => setTimeout(go, 1500));
+        continue;
+      }
+      if (!r.ok && /^(Starting|Backing up|Opening the index|Updating the tables|Rebuilding the folder tree|Getting ready)/.test(out?.error || "")) {
+        preparing(out.error);
+        await new Promise(go => setTimeout(go, 1500));
+        continue;
+      }
+      $("preparing")?.remove();
+      if (!r.ok) { say(out.error, null, true); throw new Error(out.error); }
+      return out;
+    }
+  } finally { busy1(false); }
 }
 
 // Animated replacement for prompt() and confirm().

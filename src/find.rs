@@ -239,13 +239,13 @@ impl Model<'_> {
         let mut by = serde_json::Map::new();
         for p in crate::plan::PROFILES {
             let (n, bytes): (i64, i64) = self.con.query_row(
-                "SELECT COUNT(*),COALESCE(SUM(e.size),0) FROM eff e JOIN nodes n ON n.id=e.id WHERE e.rec=?1 AND e.isdir=0 AND n.present=1",
+                "SELECT COUNT(*),COALESCE(SUM(e.size),0) FROM eff e INDEXED BY eff_rec JOIN nodes n ON n.id=e.id WHERE e.rec=?1 AND e.rec IS NOT NULL AND e.isdir=0 AND n.present=1",
                 [p], |r| Ok((r.get(0)?, r.get(1)?)))?;
             by.insert(p.into(), json!([n, bytes]));
         }
         let mut q = self.con.prepare(
             "SELECT e.id,n.path,e.vpath,e.size,e.rec,m.v_codec,m.a_codec,m.width,m.height,m.bit_depth,m.bit_rate,m.duration
-             FROM eff e JOIN nodes n ON n.id=e.id LEFT JOIN media m ON m.node_id=n.id
+             FROM eff e INDEXED BY eff_rec JOIN nodes n ON n.id=e.id LEFT JOIN media m ON m.node_id=n.id
              WHERE e.rec IS NOT NULL AND e.isdir=0 AND n.present=1 AND (?1='' OR e.rec=?1)
              ORDER BY e.size DESC, e.id LIMIT ?2 OFFSET ?3",
         )?;

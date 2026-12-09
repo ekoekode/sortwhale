@@ -89,7 +89,7 @@ fn serve(database: &str, mut rest: std::slice::Iter<String>) -> Result<()> {
     if let Some(folder) = folder {
         use_folder(&folder, &options.db)?;
     }
-    let running = server::start(options)?;
+    let running = server::start_background(options)?;
     println!("Open {}", running.url);
     running.serve();
     Ok(())

@@ -325,7 +325,6 @@ pub struct Job {
     /// until the data changes (a new generation) or another job starts
     totals: Option<(String, Value)>,
     started: u64,
-    counted: Option<(String, Value)>, // rule counts, until the rules or the index change
 }
 
 impl Job {
@@ -336,7 +335,7 @@ impl Job {
             let _ = tasks::adopt(&con); // an index made before tasks were recorded
             let _ = tasks::mark_changed(&con); // what an update improved shows as outdated
         }
-        Job { db_path: db_path.to_path_buf(), shared: Arc::default(), thread: None, totals: None, started: 0, counted: None }
+        Job { db_path: db_path.to_path_buf(), shared: Arc::default(), thread: None, totals: None, started: 0 }
     }
 
     pub fn running(&self) -> bool {
@@ -486,16 +485,7 @@ impl Job {
             if route.starts_with("index_rule") {
                 let rules = Rules::load(con)?;
                 out["rules"] = rules.json();
-                // counting walks every file, so it is kept until the rules or the index change
-                let key = format!("{:?} {}", meta(con, "generation")?, out["rules"]);
-                match &self.counted {
-                    Some((k, v)) if *k == key => out["counts"] = v.clone(),
-                    _ => {
-                        let fresh = rules.counts(con)?;
-                        self.counted = Some((key, fresh.clone()));
-                        out["counts"] = fresh;
-                    }
-                }
+                // the counts walk every file: the server makes them on its own connection, off the shared lock
             }
         }
         Ok(out)

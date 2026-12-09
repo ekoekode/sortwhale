@@ -891,7 +891,7 @@ pub fn space(con: &Connection) -> Result<Value> {
     let (mut marked, mut low, mut high) = (0i64, 0f64, 0f64);
     for p in PROFILES {
         let (files, bytes): (i64, i64) = con.query_row(
-            "SELECT COUNT(*),COALESCE(SUM(e.size),0) FROM eff e JOIN nodes n ON n.id=e.id WHERE e.rec=?1 AND e.isdir=0 AND n.present=1",
+            "SELECT COUNT(*),COALESCE(SUM(e.size),0) FROM eff e INDEXED BY eff_rec JOIN nodes n ON n.id=e.id WHERE e.rec=?1 AND e.rec IS NOT NULL AND e.isdir=0 AND n.present=1",
             [p], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let mut ratios: Vec<f64> = con
             .prepare("SELECT out_size*1.0/in_size FROM reencodes WHERE status='done' AND profile=?1 AND in_size>0 AND out_size>0")?
