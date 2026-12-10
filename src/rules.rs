@@ -67,6 +67,8 @@ impl Rules {
             kind("type_davinci", "DaVinci Resolve", None, &[".drp"]),
             kind("type_protools", "Pro Tools", None, &[".ptx", ".ptf"]),
             kind("type_other", "Other project types", None, &[]),
+            switch("slim_fcp", "slim", "slim", "Final Cut render, analysis, proxy, optimized and cache files"),
+            Entry { enabled: false, ..switch("slim_logic_freeze", "slim", "slim", "Logic freeze files (need the same plug-ins to be made again)") },
             switch("move_backups", "moves", "moves", "Computer and drive backups"),
             switch("move_events", "moves", "moves", "Folders named with a date"),
             list("move_library", "moves", "moves", "Library folders",

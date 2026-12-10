@@ -219,11 +219,11 @@ impl Model<'_> {
             [], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let (first, last): (Option<String>, Option<String>) = self.con.query_row(
             "SELECT strftime('%Y-%m-%d',MIN(e.mtime),'unixepoch','localtime'), strftime('%Y-%m-%d',MAX(e.mtime),'unixepoch','localtime')
-             FROM eff e WHERE e.isdir=0 AND e.mtime>0 AND e.id IN (SELECT node_id FROM media WHERE error IS NULL)",
+             FROM media m JOIN eff e ON e.id=m.node_id WHERE m.error IS NULL AND e.isdir=0 AND e.mtime>0", // from the media rows, not by scanning every file
             [], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let (born_first, born_last): (Option<String>, Option<String>) = self.con.query_row(
             "SELECT strftime('%Y-%m-%d',MIN(born),'unixepoch','localtime'), strftime('%Y-%m-%d',MAX(born),'unixepoch','localtime')
-             FROM nodes WHERE kind='file' AND present=1 AND born>0",
+             FROM nodes INDEXED BY nodes_born WHERE kind='file' AND present=1 AND born>0",
             [], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(json!({ "total": total, "bitrate": [lo.unwrap_or(0), hi.unwrap_or(0)], "dates": [first, last], "created": [born_first, born_last],
             "video": list("SELECT v_codec,COUNT(*) FROM media WHERE v_codec IS NOT NULL GROUP BY v_codec ORDER BY 2 DESC")?,
@@ -265,10 +265,11 @@ impl Model<'_> {
         Ok(json!({ "total": total, "by": by, "rows": rows }))
     }
 
+    /// By day first: one date conversion per distinct day, not one per file.
     pub fn years(&self) -> Result<Value> {
         let years: Vec<String> = self
             .con
-            .prepare("SELECT DISTINCT strftime('%Y',mtime,'unixepoch','localtime') y FROM eff WHERE isdir=0 AND mtime>0 ORDER BY y DESC")?
+            .prepare("SELECT DISTINCT strftime('%Y',d*86400,'unixepoch','localtime') y FROM (SELECT DISTINCT CAST(mtime/86400 AS INTEGER) d FROM eff WHERE isdir=0 AND mtime>0) ORDER BY y DESC")?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(json!(years))
@@ -594,7 +595,7 @@ impl Model<'_> {
                     Some(_) => "accepted",
                 }
             };
-            let both = format!("{}\n{}", lossy(&path), lossy(&dest));
+            let both = if words.is_empty() { String::new() } else { format!("{}\n{}", lossy(&path), lossy(&dest)) };
             let right = match state {
                 "" => true,
                 "undecided" => now == "pending" || now == "applied",

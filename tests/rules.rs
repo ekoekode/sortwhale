@@ -52,7 +52,8 @@ const PREMIERE: &[u8] = b"not a project that can be read";
 fn defaults_are_the_old_lists() {
     let con = db::connect(&std::env::temp_dir().join(format!("sortwhale-r-def-{}.db", std::process::id()))).unwrap();
     let rules = Rules::load(&con).unwrap();
-    assert!(rules.entries.iter().all(|e| e.enabled));
+    // Logic freeze files are the one thing left off until asked for
+    assert!(rules.entries.iter().all(|e| e.enabled || e.id == "slim_logic_freeze"));
     assert!(rules.has("sys_names", ".ds_store") && rules.has("sys_names", "thumbs.db") && rules.has("sys_names", "desktop.ini"));
     assert!(rules.has("cache_dirs", "media cache files") && rules.has("cache_ext", ".pek"));
     assert!(rules.has("installer_ext", ".dmg"));
@@ -138,13 +139,13 @@ fn changes_are_checked_and_mark_the_task_outdated() {
     assert_eq!(Rules::set(&con, "move_events", &json!({ "enabled": false })).unwrap(), "moves");
     assert!(!Rules::load(&con).unwrap().on("move_events"));
 
-    for id in ["scan", "ends", "samples", "media", "projects", "candidates", "moves", "build"] {
+    for id in ["scan", "ends", "samples", "media", "projects", "candidates", "slim", "moves", "build"] {
         tasks::begin(&con, id).unwrap();
         tasks::finish(&con, id, 1).unwrap();
     }
     tasks::stale(&con, "moves").unwrap();
     let status: Vec<String> = tasks::list(&con).unwrap().iter().map(|t| t["status"].as_str().unwrap().into()).collect();
-    assert_eq!(status, ["done", "done", "done", "done", "done", "done", "outdated", "outdated"]);
+    assert_eq!(status, ["done", "done", "done", "done", "done", "done", "done", "outdated", "outdated"]);
     tasks::begin(&con, "moves").unwrap();
     tasks::finish(&con, "moves", 1).unwrap();
     tasks::begin(&con, "build").unwrap();

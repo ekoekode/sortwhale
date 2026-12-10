@@ -92,7 +92,7 @@ pub fn find_candidates(con: &Connection) -> Result<()> {
         .collect();
     backups.sort_by_key(String::len); // outermost first
     let t = con.unchecked_transaction()?;
-    t.execute("DELETE FROM candidates", [])?;
+    t.execute("DELETE FROM candidates WHERE category!='regen'", [])?;
     {
         let mut q = t.prepare("SELECT id,path FROM nodes WHERE present=1 AND kind='file'")?;
         let mut put = t.prepare("INSERT INTO candidates VALUES (?1,?2,?3)")?;

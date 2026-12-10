@@ -3,9 +3,9 @@
 const line = (i, ...kids) => h("div", { class: "line", style: `animation-delay:${Math.min(i, 14) * 30}ms` }, ...kids);
 const text = (main, sub) => h("div", {}, main, h("small", {}, sub || ""));
 
-const REASONS = [["", "All reasons"], ["unused", "Unused footage"], ["duplicate", "Duplicates"], ["system", "System files"], ["application", "Applications"], ["cache", "Caches"], ["installer", "Installers"], ["download", "Downloads"], ["user_file", "User files"], ["junk", "Junk"]];
+const REASONS = [["", "All reasons"], ["unused", "Unused footage"], ["duplicate", "Duplicates"], ["system", "System files"], ["application", "Applications"], ["cache", "Caches"], ["regen", "Project render and proxy files"], ["installer", "Installers"], ["download", "Downloads"], ["user_file", "User files"], ["junk", "Junk"]];
 // One colour per reason, so the list can be read at a glance.
-const REASON_COLORS = { unused: "#f6c453", duplicate: "#a78bfa", system: "#c4a484", application: "#d6d6db", cache: "#2dd4bf",
+const REASON_COLORS = { unused: "#f6c453", duplicate: "#a78bfa", system: "#c4a484", application: "#d6d6db", cache: "#2dd4bf", regen: "#38bdf8",
   installer: "#fb923c", download: "#a3e635", user_file: "#f472b6", junk: "#94a3b8" };
 const reasonName = c => REASONS.find(r => r[0] === c)?.[1] || c;
 const reasonChip = c => h("span", { class: "chip", style: `--c:${REASON_COLORS[c] || COLORS.candidate}` }, reasonName(c));
@@ -82,7 +82,7 @@ async function changes() {
   const words = (f.q || "").toLowerCase().split(/\s+/).filter(Boolean);
   const listed = sets.filter(c => (!f.who || c.author === f.who) && (!f.status || status(c) === f.status) && words.every(w => c.label.toLowerCase().includes(w)));
   if (f.sort === "oldest") listed.reverse();
-  return [await branchCard(), filterBar("changes", show, { files: false, placeholder: "Search changes",
+  return [await branchCard(), snapshotCard(), filterBar("changes", show, { files: false, placeholder: "Search changes",
     more: [["who", [["", "Anyone"], ["user", "You"], ["claude", "Claude"]]], ["status", [["", "Any status"], ["applied", "Applied"], ["pending", "Waiting for you"], ["undone", "Undone"]]]],
     sorts: [["newest", "Newest first"], ["oldest", "Oldest first"]] }),
   ...(listed.length ? [] : [h("p", { class: "meta" }, sets.length ? "No matches." : "No changes yet.")]),
@@ -93,6 +93,45 @@ async function changes() {
       c.author === "claude" && !c.accepted && !c.undone ? btn("Accept", () => act("accept", c.id), "pri") : null,
       btn(c.undone ? "Redo" : c.author === "claude" && !c.accepted ? "Reject" : "Undo", () => act("flip", c.id))))),
   detail];
+}
+
+// A whole structure out as CSV, and an edited one back in as a new branch.
+function snapshotCard() {
+  const names = ["Original", ...BRANCHES.branches.map(b => b.name)];
+  const pick = h("select", { "aria-label": "What to export" }, ...names.map(n => h("option", { value: n }, n === "Original" ? "Original (files as they are)" : n)));
+  pick.value = BRANCHES.current;
+  const send = async (url, body) => {
+    const r = await fetch(url, { method: "POST", headers: { "X-Token": token }, body });
+    if (!r.ok) throw new Error((await r.json()).error);
+    return r;
+  };
+  const save = async () => {
+    say("Building the snapshot…");
+    try {
+      const blob = await (await send("/api/export", JSON.stringify({ plan: pick.value }))).blob();
+      const link = h("a", { href: URL.createObjectURL(blob), download: `sortwhale-${pick.value.replace(/[^\p{L}\p{N}]+/gu, "-")}.csv.gz` });
+      document.body.append(link); link.click(); link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+    } catch (e) { say(e.message, null, true); }
+  };
+  const file = h("input", { type: "file", accept: ".csv,.gz", hidden: true });
+  file.onchange = async () => {
+    const chosen = file.files[0];
+    if (!chosen) return;
+    const name = await ask("Name the new branch", { ok: "Upload", value: chosen.name.replace(/\.csv(\.gz)?$/, "").replace(/[^\p{L}\p{N} _.()-]+/gu, " ").slice(0, 40) });
+    file.value = "";
+    if (!name) return;
+    say("Uploading…");
+    try {
+      const out = await (await send(`/api/import?name=${encodeURIComponent(name)}`, chosen)).json();
+      say(`${out.branch}: ${plural(out.changes, "change")}${out.stale ? `, ${out.stale} rows no longer match` : ""}${out.locked ? `, ${out.locked} kept as you decided` : ""}`);
+      BRANCHES = await call("branches");
+      refresh();
+    } catch (e) { say(e.message, null, true); }
+  };
+  return h("div", { class: "card wide" }, h("h2", {}, "Snapshots"),
+    h("p", { class: "meta note" }, "Download a plan or branch as a spreadsheet (CSV, zipped). Upload an edited one to get a new branch of the open plan, to review and merge."),
+    h("div", { class: "bar" }, pick, btn("Export", save, "pri"), btn("Upload…", () => file.click()), file));
 }
 
 async function conflicts() {
@@ -469,6 +508,7 @@ const TASKS = {
   media: ["Read media details", "Codec, bit rate, resolution and bit depth (needs ffprobe)"],
   projects: ["Read project files", "Premiere and Final Cut projects"],
   candidates: ["Find files to review", "System files, caches, copies, unused footage"],
+  slim: ["Mark project render files", "Final Cut renders, proxies and caches, marked to delete"],
   moves: ["Suggest folders", "Dated events, libraries, backups"],
   build: ["Build the plan", "Plan 1 (Suggested) from the results"],
 };
@@ -514,16 +554,37 @@ function switchEl(on, disabled, change) {
   return el;
 }
 
+// The card's numbers belong to the step that is running: reading folders counts what it finds,
+// comparing counts what it has checked and the likely copies, media counts files read.
+function heroNumbers(state) {
+  const job = state.job || {}, st = state.stats || {};
+  const n = v => (v || 0).toLocaleString();
+  if (!state.running) {
+    const [num, unit] = bigSize(st.size || 0);
+    return { num, unit, caption: "in the index", stats: [["file", n(st.files), "files"]] };
+  }
+  const speed = job.step > 3 && job.done ? `${n(Math.round(job.done / job.step))}/s` : "…";
+  if (job.stage === 2) return { num: n(job.done), unit: "", caption: `of ${n(job.total)} files checked`, stats: [
+    ["duplicates", n(job.found), "likely copies so far"], ["file", n(Math.max(0, (job.total || 0) - (job.done || 0))), "left to check"], ["index", speed, "files per second"]] };
+  if (job.stage === 3) return { num: n(job.done), unit: "", caption: `of ${n(job.total)} media files read`, stats: [
+    ["file", n(Math.max(0, (job.total || 0) - (job.done || 0))), "left to read"], ["index", speed, "files per second"]] };
+  if (job.stage === 1) {
+    const [num, unit] = bigSize(job.bytes || 0);
+    const rate = job.elapsed > 5 ? `${bigSize((job.bytes || 0) / job.elapsed).join(" ")}/s` : "…";
+    return { num, unit, caption: "indexed so far", stats: [["file", n(job.files), "items found"], ["folder", n(job.folders), "folders"], ["index", rate, "speed"]] };
+  }
+  // backing up, working out suggestions, building the view: nothing to count
+  return { num: job.total ? n(job.done) : "…", unit: "", caption: job.total ? `of ${n(job.total)}` : job.label || "working", stats: [] };
+}
+
 function indexHero(state) {
   const job = state.job || {}, st = state.stats || {}, running = state.running;
-  const bytes = running ? job.bytes || 0 : st.size || 0;
   // a stop, crash or failure part way: one button carries on from there
   const cut = !running && (state.tasks || []).some(t => ["interrupted", "partial", "failed"].includes(t.status));
   const unfinished = st.unfinished || cut;
-  const [num, unit] = bigSize(bytes);
+  const shown = heroNumbers(state);
   const act = (route, args) => async () => { await call(route, args); await watch(); show(); };
   const stage = running ? `Step ${Math.min(job.stage || 1, 5)} of 5 · ${job.label}` : cut ? "Stopped part way" : st.finished ? "Indexed" : st.unfinished ? "Paused part way" : "Not indexed yet";
-  const rate = running && job.stage <= 1 && job.elapsed > 5 ? `${bigSize(bytes / job.elapsed).join(" ")}/s` : null;
   const buttons = running ? [ibtn("pause", "Pause", act("index_stop"), "pri")] : [
     // carry on with what is not done, without reading finished tasks again
     unfinished ? ibtn("apply", "Resume", cut ? act("index_run", { tasks: state.tasks.filter(t => t.status !== "done" && t.enabled).map(t => t.id) }) : act("index_start", { mode: "update" }), "pri") : null,
@@ -537,20 +598,18 @@ function indexHero(state) {
   const total = job.stage === 1 && job.expected ? job.expected : job.total, done = job.stage === 1 && job.expected ? Math.min(job.files, job.expected) : job.done;
   const share = running && total ? Math.min(1, done / total) : 0;
   const left = running && done > 0 && total > done && job.step > 2 ? job.step / done * (total - done) : null;
-  return h("div", { class: "card wide hero", id: "hero", role: "status" },
+  return h("div", { class: "card wide hero", id: "hero", role: "status", "data-stage": String(running ? job.stage : -1) },
     h("div", { class: "eyebrow" }, icon(running ? "index" : cut ? "conflicts" : st.finished ? "planned" : "clock"), h("span", {}, stage),
       running ? h("span", { class: "grow" }) : null, running ? h("span", { class: "meta", id: "hero-time" }, icon("clock"), ` ${duration(job.elapsed || 0)}`) : null),
     h("div", { class: "herorow" },
-      h("div", { class: "big" }, h("span", { class: "num", id: "bignum" }, num), h("span", { class: "unit", id: "bigunit" }, unit), h("small", {}, running ? "indexed so far" : "in the index")),
+      h("div", { class: "big" }, h("span", { class: "num", id: "bignum" }, shown.num), h("span", { class: "unit", id: "bigunit" }, shown.unit), h("small", { id: "bigcap" }, shown.caption)),
       h("div", { class: "hstats" },
-        h("div", { class: "hstat" }, icon("file"), h("div", {}, h("b", { id: "hs-files" }, (running ? job.files || 0 : st.files || 0).toLocaleString()), h("small", {}, running ? "items found" : "files"))),
-        running ? h("div", { class: "hstat" }, icon("folder"), h("div", {}, h("b", { id: "hs-folders" }, (job.folders || 0).toLocaleString()), h("small", {}, "folders"))) : null,
-        rate ? h("div", { class: "hstat" }, icon("index"), h("div", {}, h("b", { id: "hs-rate" }, rate), h("small", {}, "speed"))) : null,
+        ...shown.stats.map(([art, value, label], i) => h("div", { class: "hstat" }, icon(art), h("div", {}, h("b", { id: `hs-${i}` }, value), h("small", {}, label)))),
         !running && st.finished ? h("div", { class: "hstat" }, icon("clock"), h("div", {}, h("b", {}, new Date(st.finished * 1000).toLocaleDateString()), h("small", {}, "last indexed"))) : null),
       h("div", { class: "acts" }, ...buttons.filter(Boolean))),
     running ? h("div", { class: "meter" + (total ? "" : " wait") }, h("i", { id: "hero-meter", style: total ? `width:${100 * share}%` : "" })) : null,
     running ? h("div", { class: "meta", id: "hero-line" }, [total ? `${Math.floor(100 * share)}% of this step` : null,
-      left != null ? `about ${duration(left)} left in this step` : total ? "estimating…" : "time left unknown until the folders are counted"].filter(Boolean).join(" · ")) : null,
+      left != null ? `about ${duration(left)} left in this step` : total ? "estimating…" : job.stage === 1 ? "time left unknown until the folders are counted" : ""].filter(Boolean).join(" · ")) : null,
     running && state.load && loadNote(state.load) ? h("div", { class: "meta busy-note" }, loadNote(state.load)) : null,
     running && job.path ? h("div", { class: "meta path", id: "hero-path" }, icon("open"), " ", job.path) : null,
     job.error ? h("div", { class: "meta", style: `color:${COLORS.deleted}` }, job.error) : !running && job.label && !["Finished", "Starting"].includes(job.label) ? h("div", { class: "meta" }, job.label) : null);
@@ -576,7 +635,7 @@ function phasePanel(state) {
     if (await tryCall("index_run", { ...args, ...proof })) { await watch(); show(); }
   };
   const rows = p.tasks.map(t => {
-    const s = taskState(state, t), [label, note] = TASKS[t.id];
+    const s = taskState(state, t), [label, note] = TASKS[t.id] || [t.id, ""];
     const hash = t.id === "ends" || t.id === "samples";
     const live = s === "running" && job.total ? Math.min(1, job.done / job.total) : null;
     const detail = s === "done" && t.count ? `${t.count.toLocaleString()} · ${duration(t.seconds || 0)}` : s === "failed" ? t.detail : STATE_TEXT[s];
@@ -601,7 +660,7 @@ function phasePanel(state) {
 // marks the task that uses it as outdated. Counts say how much of the index each name matches.
 let rulesCache = null, rulesKey = "";
 const RULE_GROUPS = [["system", "System files and caches", "folder"], ["backups", "Backups", "changes"],
-  ["duplicates", "Copies and unused footage", "file"], ["moves", "Suggested folders", "planned"]];
+  ["duplicates", "Copies and unused footage", "file"], ["slim", "Inside Final Cut and Logic projects", "candidates"], ["moves", "Suggested folders", "planned"]];
 
 async function loadRules(state, into) {
   const key = (state.tasks || []).map(t => t.finished).join();
@@ -681,7 +740,8 @@ function indexNodes(state) {
 // Called on every poll: numbers move in place, the cards are replaced only when something changed.
 function paintIndex(state) {
   const job = state.job || {};
-  if (indexSig(state) !== phaseSig) {
+  const moved = $("hero") && state.running && $("hero").dataset.stage !== String(job.stage); // another step, other numbers
+  if (indexSig(state) !== phaseSig || moved) {
     const [hero, row, panel] = indexNodes(state);
     for (const [id, el] of [["hero", hero], ["phases", row], ["phasepanel", panel]]) {
       const old = $(id);
@@ -689,10 +749,10 @@ function paintIndex(state) {
       if (old) old.replaceWith(el);
     }
   } else if (state.running) {
-    const [num, unit] = bigSize(job.bytes || 0);
+    const shown = heroNumbers(state);
     const put = (id, v) => { const el = $(id); if (el && el.textContent !== v) el.textContent = v; };
-    put("bignum", num); put("bigunit", unit);
-    put("hs-files", (job.files || 0).toLocaleString()); put("hs-folders", (job.folders || 0).toLocaleString());
+    put("bignum", shown.num); put("bigunit", shown.unit); put("bigcap", shown.caption);
+    shown.stats.forEach((x, i) => put(`hs-${i}`, x[1]));
     const time = $("hero-time"); if (time) time.lastChild.textContent = ` ${duration(job.elapsed || 0)}`;
     const total = job.stage === 1 && job.expected ? job.expected : job.total, done = job.stage === 1 && job.expected ? Math.min(job.files, job.expected) : job.done;
     const meter = $("hero-meter"); if (meter && total) meter.style.width = `${100 * Math.min(1, done / total)}%`;
@@ -828,6 +888,7 @@ async function agentPage() {
       h("ul", { class: "plain" },
         h("li", {}, "Read everything in the index: every file and folder name, size, date, hashes, plans, duplicates, projects, suggestions, branches and the indexing state, through the same cached requests this app uses. Private items are visible to it, and stay locked."),
         h("li", {}, "Propose changes to any plan or branch. They wait on a branch of their own until you merge them in Manage plans. Your own decisions stay locked."),
+        h("li", {}, "Save a snapshot (names and marks, as CSV) to your Mac to work on, and upload an edited one as a new branch. That needs the sortwhale program on your Mac to be as new as this server."),
         h("li", {}, "It gets names only: it cannot read, download or preview file contents, and it has no request that moves, renames or deletes real files. It cannot see this page's password."),
         h("li", {}, "Turn it off here, any time."))),
     h("details", { class: "card wide" }, h("summary", {}, "Advanced: set the key from the start command instead"),
@@ -883,7 +944,8 @@ async function setupPage() {
   const banner = h("div", { class: "card claudebanner" + (state.claude ? " on" : "") }, icon("spark"),
     h("div", {}, h("b", {}, "Connect Agent"), h("small", {}, state.claude ? "Key set on this server. Finish the Mac steps." : "Let an AI agent help review your index. Takes five minutes.")),
     btn(state.claude ? "Open" : "Set up", () => go("agent"), state.claude ? "" : "pri"));
-  return [h("div", { class: "bar" }, h("h1", {}, "Setup")), banner, databases, stepsCard(state), ...settingsCard(state), await profilesCard()];
+  return [h("div", { class: "bar" }, h("h1", {}, "Setup")), banner, fold(databases), fold(stepsCard(state)), ...[].concat(settingsCard(state)).map(c => fold(c)),
+    h("div", { class: "card wide" }, h("h2", {}, "Re-encode profiles"), h("p", { class: "meta" }, "The ffmpeg settings behind High, Medium and Low."), h("div", { class: "bar" }, btn("Edit profiles…", openProfiles)))];
 }
 
 const phased = state => !!(state.running ? state.job?.tasks : state.tasks);

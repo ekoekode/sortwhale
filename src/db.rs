@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS candidates (
   node_id INTEGER, category TEXT, reason TEXT, PRIMARY KEY (node_id, category));
 CREATE TABLE IF NOT EXISTS proposals (
   node_id INTEGER PRIMARY KEY, dest BLOB NOT NULL, reason TEXT, conflict INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS regen (node_id INTEGER PRIMARY KEY); -- what to throw out, whole
 CREATE TABLE IF NOT EXISTS projects (node_id INTEGER PRIMARY KEY, status TEXT, detail TEXT);
 -- what a project file named, kept until the file changes so it is not opened again
 CREATE TABLE IF NOT EXISTS project_cache (node_id INTEGER PRIMARY KEY, mtime_ns INTEGER, size INTEGER, refs TEXT NOT NULL);
@@ -82,9 +83,13 @@ pub fn connect(path: &Path) -> Result<Connection> {
     // Created owner-only before SQLite sees it: the names in here can be sensitive.
     OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path)?;
     let con = Connection::open(path)?;
-    con.busy_timeout(Duration::from_secs(30))?;
+    // long: a write waits for reads running beside it, and an index run must never give up on one
+    con.busy_timeout(Duration::from_secs(600))?;
     // TRUNCATE rather than WAL: safe on shared and network volumes.
     con.query_row("PRAGMA journal_mode=TRUNCATE", [], |_| Ok(()))?;
+    // 48 MiB of table and index pages kept in memory (the default is 2): repeat page loads on a big index
+    // then come from memory and not from the NAS disks
+    con.execute_batch("PRAGMA cache_size=-49152")?;
     con.execute_batch(SCHEMA)?;
     // a tasks table made before `stale` existed
     if !con.prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name='stale'")?.exists([])? {

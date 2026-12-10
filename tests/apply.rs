@@ -288,3 +288,57 @@ fn a_file_where_a_destination_folder_must_go_blocks_apply() {
     let (_, problems) = executor::operations(&m).unwrap();
     assert!(problems.iter().any(|p| p.contains("A file is where a folder has to go")), "{problems:?}");
 }
+
+#[test]
+fn regenerable_files_go_first_so_the_library_moves_in_one_piece() {
+    let base = std::env::temp_dir().join(format!("sortwhale-a-{}-slim", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let root = base.join("share");
+    let event = "Film.fcpbundle/Event";
+    let kept = ["CurrentVersion.fcpevent", "Original Media/clip.mov", "Transcoded Media/Proxy Media/orphan.mov"];
+    let gone = ["Render Files/High Quality Media/r.mov", "Analysis Files/a.plist", "Transcoded Media/Proxy Media/clip.mov",
+        "Transcoded Media/High Quality Media/clip.mov"];
+    let mut all: Vec<String> = kept.iter().chain(&gone).map(|f| format!("{event}/{f}")).collect();
+    all.push("Film.fcpbundle/CurrentVersion.flexolibrary".into());
+    all.push("Song.logicx/Alternatives/000/Freeze Files/t.aif".into());
+    for (i, rel) in all.iter().enumerate() {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "x".repeat(i + 1)).unwrap();
+    }
+    let db = base.join("c.db");
+    let con = index(&root, &db);
+    sortwhale::slim::find(&con, &root).unwrap();
+    let s = Site { root, db, con };
+    let m = s.model();
+    m.apply_suggestions().unwrap();
+    m.apply("user", "move", &[edit(node(&s.con, "Film.fcpbundle"), "dest", Some(&enc(b"sorted/Film.fcpbundle")))]).unwrap();
+    m.confirm_deletes(false).unwrap();
+    let (moves, problems) = executor::operations(&s.model()).unwrap();
+    assert!(problems.is_empty(), "{problems:?}");
+    let first_move = moves.iter().position(|m| !m.trash).unwrap();
+    assert!(moves[first_move..].iter().all(|m| !m.trash), "deletes first");
+    let moved: Vec<_> = moves.iter().filter(|m| !m.trash).collect();
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert!(moved[0].dir && moved[0].src == b"Film.fcpbundle" && moved[0].files == 4);
+
+    let before = files(&s.root);
+    let mut r = s.runner(0.0);
+    s.start(&mut r);
+    assert_eq!(s.wait(&mut r)["run"]["state"], "done");
+    for f in gone {
+        assert!(s.root.join(format!("_deleted/{event}/{f}")).is_file(), "{f}");
+    }
+    for f in kept {
+        assert!(s.root.join(format!("sorted/{event}/{f}")).is_file(), "{f}");
+    }
+    assert!(s.root.join("sorted/Film.fcpbundle/CurrentVersion.flexolibrary").is_file());
+    // Logic freeze files are left unless asked for
+    assert!(s.root.join("Song.logicx/Alternatives/000/Freeze Files/t.aif").is_file());
+    r.verify(&s.con).unwrap();
+    let out = s.wait(&mut r);
+    assert_eq!(out["problems"].as_array().unwrap().len(), 0, "{out}");
+    r.undo(&s.con).unwrap();
+    assert_eq!(s.wait(&mut r)["run"]["state"], "done");
+    assert_eq!(files(&s.root), before);
+}

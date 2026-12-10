@@ -87,7 +87,7 @@ fn add(found: &mut HashSet<String>, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn unquote(value: &str) -> String {
+pub fn unquote(value: &str) -> String {
     let b = value.as_bytes();
     let hex = |c: u8| (c as char).to_digit(16);
     let mut out = Vec::with_capacity(b.len());

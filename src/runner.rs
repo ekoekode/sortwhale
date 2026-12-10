@@ -502,7 +502,12 @@ pub fn rename(root: &Path, a: &[u8], b: &[u8], known: Option<(i64, i64)>) -> Res
 fn check(con: &Connection, root: &Path, run: i64, shared: &Shared, before: &(String, String)) -> Result<()> {
     let total: usize =
         con.query_row("SELECT COUNT(*) FROM steps WHERE run=?1", [run], |r| r.get::<_, i64>(0))? as usize;
-    let mut q = con.prepare("SELECT src,dst,isdir,done FROM steps WHERE run=?1 ORDER BY seq")?;
+    // what was thrown out first is no longer inside a folder that moved afterwards
+    let thrown: std::collections::HashSet<Vec<u8>> = con
+        .prepare("SELECT src FROM steps WHERE run=?1 AND trash=1 AND done=1")?
+        .query_map([run], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut q = con.prepare("SELECT src,dst,isdir,done,trash FROM steps WHERE run=?1 ORDER BY seq")?;
     let mut rows = q.query([run])?;
     let mut inside = con.prepare(
         "SELECT path,size,mtime_ns FROM nodes WHERE present=1 AND kind='file' AND path>=?1 AND path<?2",
@@ -516,7 +521,7 @@ fn check(con: &Connection, root: &Path, run: i64, shared: &Shared, before: &(Str
         *locked(&shared.checked) = Some((number, total));
         number += 1;
         let (src, dst): (Vec<u8>, Vec<u8>) = (r.get(0)?, r.get(1)?);
-        let (isdir, done): (bool, bool) = (r.get(2)?, r.get(3)?);
+        let (isdir, done, trash): (bool, bool, bool) = (r.get(2)?, r.get(3)?, r.get(4)?);
         let (here, gone) = if done { (&dst, &src) } else { (&src, &dst) };
         if fs::symlink_metadata(join(root, gone)).is_ok() {
             problems.push(format!("Should not exist: {}", name(gone)));
@@ -532,8 +537,13 @@ fn check(con: &Connection, root: &Path, run: i64, shared: &Shared, before: &(Str
             single.query([&src])?
         };
         while let Some(f) = held.next()? {
-            files += 1;
             let old: Vec<u8> = f.get(0)?;
+            let left = !trash && (thrown.contains(&old)
+                || old.iter().enumerate().any(|(i, &c)| c == b'/' && i > src.len() && thrown.contains(&old[..i])));
+            if left {
+                continue;
+            }
+            files += 1;
             let now = [&here[..], &old[src.len()..]].concat();
             match fs::symlink_metadata(join(root, &now)) {
                 Err(_) => problems.push(format!("Missing: {}", name(&now))),

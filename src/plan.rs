@@ -85,7 +85,7 @@ pub fn check_dest(path: &[u8], bin: &[u8]) -> Result<()> {
 }
 
 /// A destination may not be inside Trash or the re-encode folder, which the app manages.
-pub fn check_dest_in(path: &[u8], managed: &[&[u8]]) -> Result<()> {
+pub(crate) fn check_dest_in(path: &[u8], managed: &[&[u8]]) -> Result<()> {
     let bad_part = |p: &[u8]| p.is_empty() || p == b"." || p == b".." || p[0] == b'@' || p[0] == b'#';
     if path.contains(&0) || managed.iter().any(|m| under(path, m)) || path.split(|&c| c == b'/').any(bad_part) {
         return Err("Not a usable destination (Trash and system folders are set by the app)".into());
@@ -108,6 +108,13 @@ impl<'a> Model<'a> {
         if !has {
             con.execute("ALTER TABLE eff ADD COLUMN rec TEXT", [])?;
         }
+        // the date range on the media page: without it, min and max read every file row
+        con.execute("CREATE INDEX IF NOT EXISTS nodes_born ON nodes(born) WHERE kind='file' AND present=1 AND born>0", [])?;
+        // folder sizes by path (one lookup per suggested folder move), and the issue count per scan
+        con.execute("CREATE INDEX IF NOT EXISTS vd_path ON vd(side, path)", [])?;
+        let _ = con.execute("CREATE INDEX IF NOT EXISTS issues_scan ON issues(scan_id)", []);
+        // the rules page counts every file name: from this narrow copy, not from the wide file rows
+        con.execute("CREATE INDEX IF NOT EXISTS nodes_name_size ON nodes(name, size) WHERE present=1", [])?;
         // without it every sidebar refresh scanned the whole tree to count a few marked files
         con.execute("CREATE INDEX IF NOT EXISTS eff_rec ON eff(rec) WHERE rec IS NOT NULL", [])?;
         con.execute(
@@ -632,6 +639,43 @@ impl<'a> Model<'a> {
         Ok(self.con.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The first plan is filled from the index once; before that, suggestions only need listing.
+    pub fn seeded(&self) -> Result<bool> {
+        let used: i64 = self.con.query_row(
+            "SELECT (SELECT COUNT(*) FROM decisions)+(SELECT COUNT(*) FROM change_sets)+(SELECT COUNT(*)-1 FROM lines)",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(self.meta("seeded")?.is_some() || used != 0)
+    }
+
+    /// Mark what project apps can make again, as the index's suggestion. Your own delete or
+    /// keep, on it or on a folder around it, is left alone.
+    pub fn mark_regenerable(&self) -> Result<Applied> {
+        self.refresh()?;
+        let marks: HashSet<i64> = self
+            .rows(self.open_line()?)?
+            .into_iter()
+            .filter(|((_, field), (_, author))| field == "delete" && author == "user")
+            .map(|((node, _), _)| node)
+            .collect();
+        let off: HashSet<i64> = self.ids("SELECT id FROM eff WHERE priv=1 OR ver=1")?.into_iter().collect();
+        let mut edits = Vec::new();
+        'next: for id in self.ids("SELECT r.node_id FROM regen r JOIN nodes n ON n.id=r.node_id WHERE n.present=1")? {
+            let mut at = Some(id);
+            while let Some(i) = at {
+                if marks.contains(&i) {
+                    continue 'next;
+                }
+                at = self.parent(i)?;
+            }
+            if !off.contains(&id) {
+                edits.push(edit(id, "delete", Some("1")));
+            }
+        }
+        self.apply("index", "Regenerable project files", &edits)
+    }
+
     /// Every suggested move and delete you have not answered, into what is open, marked as
     /// the index's. A file a project uses is never marked, and one copy of each set of
     /// identical files is always left.
@@ -667,7 +711,8 @@ impl<'a> Model<'a> {
         let mut used_paths = used.iter().map(|&i| self.path_of(i)).collect::<Result<Vec<_>>>()?;
         used_paths.sort();
         let mut remove: BTreeSet<i64> = self
-            .ids("SELECT c.node_id FROM candidates c JOIN nodes n ON n.id=c.node_id WHERE n.present=1 AND c.category!='duplicate'")?
+            .ids("SELECT c.node_id FROM candidates c JOIN nodes n ON n.id=c.node_id WHERE n.present=1 AND c.category NOT IN ('duplicate','regen')
+                  UNION SELECT r.node_id FROM regen r JOIN nodes n ON n.id=r.node_id WHERE n.present=1")?
             .into_iter()
             .collect();
         // sets of identical files, one at a time, in hash order

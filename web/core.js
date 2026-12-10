@@ -147,6 +147,20 @@ function login() {
   });
 }
 
+// A card turned into an animated drop-down, folded until opened. Its own heading becomes the button.
+function fold(card, open = false) {
+  const title = card.querySelector("h2");
+  const label = title?.textContent || "More";
+  title?.remove();
+  const box = h("section", { class: "fold" + (open ? "" : " shut") });
+  const head = h("button", { class: "foldhead", type: "button", "aria-expanded": String(open), onclick: () => {
+    const now = box.classList.toggle("shut");
+    head.setAttribute("aria-expanded", String(!now));
+  } }, h("span", {}, label), h("i", {}, "›"));
+  box.append(head, h("div", { class: "foldbody" }, h("div", {}, card)));
+  return box;
+}
+
 // Busy indicators: a thin moving bar when an answer takes a moment, and a note when it takes long.
 let waiting = 0, slowTimer = 0, longTimer = 0;
 function busy1(on) {
@@ -160,35 +174,55 @@ function busy1(on) {
   } else { bar.hidden = true; note.hidden = true; }
 }
 
-// While the server does its start-up work (a backup, new tables) the page says so and keeps asking.
-function preparing(stage, failed) {
+// While the server does its start-up work the page says so, in a small panel that leaves the page usable.
+function preparing(info) {
   let card = $("preparing");
   if (!card) {
-    card = h("div", { id: "preparing" }, h("div", { class: "card" }, h("div", { class: "wave" }, h("i"), h("i"), h("i"), h("i"), h("i")),
-      h("h2", {}, "Getting your index ready"), h("p", { class: "stage" }), h("p", { class: "meta" }, "Large indexes take a few minutes after an update. This page continues by itself.")));
+    card = h("div", { id: "preparing" }, h("b", { class: "ptitle" }), h("div", { class: "pbar" }, h("i")), h("ol", { class: "psteps" }), h("p", { class: "meta pnow" }));
     document.body.append(card);
   }
+  const { steps, step, stage, failed } = info;
   card.classList.toggle("failed", !!failed);
-  card.querySelector("h2").textContent = failed ? "The index could not be opened" : "Getting your index ready";
-  card.querySelector(".stage").textContent = stage || "Starting";
+  card.querySelector(".ptitle").textContent = failed ? "The index could not be opened" : "Getting your index ready";
+  if (steps) {
+    card.dataset.steps = JSON.stringify(steps);
+    card.querySelector(".pbar i").style.width = `${Math.round(100 * step / steps.length + 100 / steps.length / 2)}%`;
+    card.querySelector(".psteps").replaceChildren(...steps.map((t, i) => h("li", { class: i < step ? "done" : i === step ? "now" : "" }, h("i"), t)));
+  }
+  card.querySelector(".pnow").textContent = stage || "";
 }
 
-async function call(route, args = {}) {
+// Questions that only read: while one is on its way, asking it again shares the answer.
+const READS = new Set(["index", "list", "moves", "years", "media_summary", "recode_list", "branches", "deletions", "duplicates", "conflicts", "folders", "projects", "search", "tags", "info", "history", "changes", "tiers", "pile", "diff", "compare"]);
+const flying = new Map();
+function call(route, args = {}) {
+  if (!READS.has(route)) return ask1(route, args);
+  const key = route + " " + JSON.stringify(args);
+  if (!flying.has(key)) flying.set(key, ask1(route, args).finally(() => flying.delete(key)));
+  return flying.get(key);
+}
+
+let pageBuild = null;
+async function ask1(route, args = {}) {
   const send = () => fetch("/api/" + route, { method: "POST", headers: { "X-Token": token }, body: JSON.stringify(args) });
   busy1(true);
   try {
     for (;;) {
       let r = await send();
       if (r.status === 401) { await login(); r = await send(); }
+      // the server was updated under this tab: its old code would not know the new answers
+      const built = r.headers.get("X-Build");
+      if (built && pageBuild && built !== pageBuild) { location.reload(); await new Promise(() => {}); }
+      pageBuild ||= built;
       const out = await r.json();
       if (r.ok && out?.preparing) {
-        preparing(out.stage, out.failed);
+        preparing(out);
         if (out.failed) throw new Error(out.stage);
         await new Promise(go => setTimeout(go, 1500));
         continue;
       }
-      if (!r.ok && /^(Starting|Backing up|Opening the index|Updating the tables|Rebuilding the folder tree|Getting ready)/.test(out?.error || "")) {
-        preparing(out.error);
+      if (!r.ok && /^(Starting|Backing up|Opening the index|Updating the tables|Rebuilding the folder tree|Counting files|Reading years|Looking for hardware|Getting ready)/.test(out?.error || "")) {
+        $("preparing") && ($("preparing").querySelector(".pnow").textContent = out.error);
         await new Promise(go => setTimeout(go, 1500));
         continue;
       }

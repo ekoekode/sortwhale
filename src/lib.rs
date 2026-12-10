@@ -23,6 +23,8 @@ pub mod projects;
 pub mod rules;
 pub mod runner;
 pub mod scan;
+pub mod slim;
+pub mod snapshot;
 pub mod tasks;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

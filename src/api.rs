@@ -19,15 +19,30 @@ struct View {
 }
 
 /// Routes whose answers take real work and only change when the data does.
-const CACHED: [&str; 6] = ["duplicates", "folders", "years", "moves", "deletions", "projects"];
+const CACHED: [&str; 9] = ["duplicates", "folders", "years", "moves", "deletions", "projects", "media_summary", "recode_list", "list"];
 const CACHE_ENTRIES: usize = 64;
+
+/// Answers shared by every connection that reads. Each is filed under the database's change
+/// counter, so anything written by anyone makes the old ones miss.
+static SAVED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Value>>> = std::sync::LazyLock::new(Default::default);
+
+fn saved() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, Value>> {
+    SAVED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// SQLite's own count of committed writes, four bytes at offset 24 of the file (rollback journal).
+fn changes_made(path: &Path) -> u32 {
+    use std::os::unix::fs::FileExt;
+    let mut b = [0u8; 4];
+    let _ = std::fs::File::open(path).and_then(|f| f.read_exact_at(&mut b, 24));
+    u32::from_be_bytes(b)
+}
 
 pub struct Reader {
     path: PathBuf,
     view: Option<View>,
-    /// answers by route and arguments; thrown away when anything is written or re-indexed
-    cache: std::collections::HashMap<String, Value>,
-    stamp: String,
+    /// the database's change counter at the last answer
+    seen: String,
     /// the duplicate ranking kept in temp tables may be out of date: drop it before the next answer
     rank_stale: bool,
 }
@@ -41,7 +56,7 @@ fn stamp(model: &Model, line: i64) -> Result<String> {
 
 impl Reader {
     pub fn new(path: &Path) -> Self {
-        Reader { path: path.to_path_buf(), view: None, cache: Default::default(), stamp: String::new(), rank_stale: false }
+        Reader { path: path.to_path_buf(), view: None, seen: String::new(), rank_stale: false }
     }
 
     /// The model to answer from: the open one, or a view of the line asked for.
@@ -70,33 +85,33 @@ impl Reader {
 
     /// Forget saved answers: call after anything that writes or re-indexes.
     pub fn forget(&mut self) {
-        self.cache.clear();
+        saved().clear();
         self.rank_stale = true;
     }
 
     pub fn answer(&mut self, model: &Model, route: &str, a: &Value) -> Result<Value> {
         model.refresh()?;
+        let version = format!("{:?}:{}", self.path, changes_made(&self.path));
+        if version != self.seen {
+            self.rank_stale = true; // the duplicate ranking in this connection's temp tables is old
+            self.seen = version.clone();
+        }
         if std::mem::take(&mut self.rank_stale) {
             model.con.execute_batch("DROP TABLE IF EXISTS temp.rankkey")?;
         }
-        // a new scan or analysis, or another plan line, also makes saved answers wrong
-        let stamp = format!("{:?} {}", model.meta("generation")?, model.open_line()?);
-        if stamp != self.stamp {
-            self.cache.clear();
-            self.stamp = stamp;
-        }
-        let key = CACHED.contains(&route).then(|| format!("{route} {a}"));
-        if let Some(saved) = key.as_ref().and_then(|k| self.cache.get(k)) {
-            return Ok(saved.clone());
+        let key = CACHED.contains(&route).then(|| format!("{version} {route} {a}"));
+        if let Some(found) = key.as_ref().and_then(|k| saved().get(k).cloned()) {
+            return Ok(found);
         }
         let on_view = matches!(route, "list" | "search" | "diff");
         let model = self.of(model, if on_view { text(a, "branch") } else { "" })?;
         let out = answer(&model, route, a)?;
         if let Some(key) = key {
-            if self.cache.len() >= CACHE_ENTRIES {
-                self.cache.clear();
+            let mut kept = saved();
+            if kept.len() >= CACHE_ENTRIES {
+                kept.clear();
             }
-            self.cache.insert(key, out.clone());
+            kept.insert(key, out.clone());
         }
         Ok(out)
     }
@@ -151,19 +166,22 @@ pub(crate) fn within(model: &Model, a: &Value, kind: &str, folder: bool) -> Resu
 
 /// Add each listed file's projects to a table of files.
 fn tagged(model: &Model, mut folder: Value) -> Result<Value> {
+    // one lookup for the whole page, not one per file
+    let files: Vec<&Value> = folder["children"].as_array().into_iter().flatten().filter(|e| e["kind"] != "dir").collect();
+    let every: Vec<i64> = files.iter().flat_map(|e| ids(e, usize::MAX)).collect();
+    let first: Vec<i64> = files.iter().filter_map(|e| e["ids"][0].as_i64()).collect();
+    let found = model.tags(&every)?;
+    let mut recoded = model.recoding(&first)?;
     for entry in folder["children"].as_array_mut().into_iter().flatten() {
         if entry["kind"] == "dir" {
             continue;
         }
-        let found = model.tags(&ids(entry, usize::MAX))?;
-        let mut names: Vec<&String> = found.values().flatten().collect();
+        let mut names: Vec<&String> = ids(entry, usize::MAX).iter().filter_map(|i| found.get(i)).flatten().collect();
         names.sort();
         names.dedup();
         entry["projects"] = json!(names);
-        if let Some(id) = entry["ids"][0].as_i64() {
-            if let Some(info) = model.recoding(&[id])?.remove(&id) {
-                entry["recode"] = info;
-            }
+        if let Some(info) = entry["ids"][0].as_i64().and_then(|id| recoded.remove(&id)) {
+            entry["recode"] = info;
         }
     }
     Ok(folder)

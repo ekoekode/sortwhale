@@ -2,8 +2,8 @@
 // ---------- re-encoding: profiles, testing them on short samples, and the queue ----------
 const PROFILE_NAMES = { high: "High", medium: "Medium", low: "Low" };
 
-// Profiles in Setup. A blank box means "use the built-in", which is shown in grey.
-async function profilesCard() {
+// Profiles open in a window of their own. A blank box means "use the built-in", shown in grey.
+async function openProfiles() {
   const data = await call("recode_profiles");
   const boxes = {};
   const field = (profile, kind) => {
@@ -23,12 +23,17 @@ async function profilesCard() {
     }
     try { await call("recode_profiles_save", { profiles }); say("Profiles saved"); } catch (e) { say(e.message, null, true); }
   };
-  return h("div", { class: "card settings" }, h("h2", {}, "Re-encode profiles"),
-    h("p", { class: "meta" }, `Built-in video profiles use ${data.encoder.name}${data.encoder.hardware ? ", found on this server" : ": no hardware encoder was found"}. If a hardware encode fails the built-in falls back to H.264 software. `),
+  const d = h("dialog", { class: "retest profiles" });
+  const close = () => { d.close(); d.remove(); };
+  d.oncancel = () => d.remove();
+  d.append(h("div", { class: "bar" }, h("h2", {}, "Re-encode profiles"), h("span", { class: "grow" }), btn("Test…", () => { close(); openTest(); }), btn("Close", close)),
+    h("p", { class: "meta" }, `Built-in video profiles use ${data.encoder.name}${data.encoder.hardware ? ", found on this server" : ": no hardware encoder was found"}. If a hardware encode fails the built-in falls back to H.264 software.`),
     h("p", { class: "meta" }, "Each profile is ffmpeg's arguments on one line. {in} and {out} stand for the files, and {out} comes last. Leave a box blank to use the built-in, shown in grey. Video profiles apply to files with a picture, audio profiles to the rest. Nothing runs through a shell."),
-    data.tools.ffmpeg ? null : h("p", { class: "meta", style: `color:${COLORS.deleted}` }, "ffmpeg was not found, so testing and encoding are off."),
+    ...(data.tools.ffmpeg ? [] : [h("p", { class: "meta", style: `color:${COLORS.deleted}` }, "ffmpeg was not found, so testing and encoding are off.")]),
     ...Object.keys(PROFILE_NAMES).flatMap(p => [field(p, "video"), field(p, "audio")]),
-    h("div", {}, btn("Save profiles", save, "pri")));
+    h("div", { class: "acts" }, btn("Save profiles", save, "pri")));
+  document.body.append(d);
+  d.showModal();
 }
 
 // Space: a short line, then one small card per profile.
@@ -151,6 +156,7 @@ function queuePanel() {
       s.running ? (s.paused ? btn("Resume", run("resume"), "pri") : btn("Pause", run("pause"))) : btn("Start encoding", run("start"), "pri"),
       s.running ? btn("Stop", run("stop")) : null,
       !s.running && n("failed") + n("missing") ? btn("Retry failed", run("retry")) : null,
+      btn("Profiles…", openProfiles),
       btn("Test profiles…", openTest)].filter(Boolean));
     clearTimeout(timer);
     if (s.running) timer = setTimeout(() => { if (body.isConnected) draw(); }, 1000);

@@ -603,6 +603,9 @@ textarea.profile{width:100%;font:12.5px ui-monospace,Menlo,monospace;color:inher
 .grow{flex:1}
 dialog.retest{width:min(1100px,94vw);max-height:90vh;overflow:auto;padding:22px}
 dialog.retest h2{margin:0;font-size:20px}
+dialog.profiles{width:min(820px,94vw)}
+dialog.profiles p.meta{white-space:normal}
+dialog.profiles .pbox textarea{width:100%;box-sizing:border-box}
 .tgrid{grid-template-columns:repeat(auto-fit,minmax(190px,1fr))}
 .tcell{overflow-wrap:anywhere}
 .tcell small{overflow-wrap:anywhere;white-space:normal}
@@ -636,14 +639,34 @@ dialog.retest .card .bar input[type=range]{flex:1;min-width:80px}
 .dots i{width:6px;height:6px;border-radius:50%;background:currentColor;opacity:.35;animation:blink 1.2s infinite}
 .dots i:nth-child(2){animation-delay:.2s}.dots i:nth-child(3){animation-delay:.4s}
 @keyframes blink{40%{opacity:1}}
-#preparing{position:fixed;inset:0;z-index:70;display:grid;place-items:center;background:#0009;backdrop-filter:blur(8px)}
-#preparing .card{width:min(440px,90vw);padding:26px 28px;border-radius:16px;background:var(--panel,#1c1c20);border:1px solid var(--line,#333);text-align:center}
-#preparing h2{margin:14px 0 6px;font-size:18px}
-#preparing .stage{margin:0 0 10px;font-weight:600}
-#preparing.failed .stage{color:#f87171}
-.wave{display:flex;gap:6px;justify-content:center;height:30px;align-items:flex-end}
-.wave i{width:6px;height:10px;border-radius:3px;background:var(--gold,#e8b84a);animation:wave 1s ease-in-out infinite}
-.wave i:nth-child(2){animation-delay:.12s}.wave i:nth-child(3){animation-delay:.24s}.wave i:nth-child(4){animation-delay:.36s}.wave i:nth-child(5){animation-delay:.48s}
-#preparing.failed .wave i{animation:none;background:#f87171}
-@keyframes wave{50%{height:30px}}
-@media (prefers-reduced-motion:reduce){#busybar i,.dots i,.wave i{animation-duration:3s}}
+#preparing{position:fixed;right:18px;bottom:18px;z-index:70;width:min(340px,92vw);box-sizing:border-box;padding:14px 16px;border-radius:14px;background:var(--panel,#1c1c20);border:1px solid var(--line,#333);box-shadow:0 10px 34px #0008;pointer-events:none}
+#preparing .ptitle{display:block;margin-bottom:9px;font-size:14px}
+#preparing.failed .ptitle,#preparing.failed .pnow{color:#f87171}
+.pbar{height:5px;border-radius:5px;background:#ffffff14;overflow:hidden;margin-bottom:10px}
+.pbar i{display:block;height:100%;width:5%;border-radius:5px;background:var(--gold,#e8b84a);transition:width .6s var(--ease,ease);background-image:linear-gradient(90deg,transparent,#fff6,transparent);background-size:60px 100%;animation:sheenbar 1.4s linear infinite}
+@keyframes sheenbar{from{background-position:-60px 0}to{background-position:260px 0}}
+.psteps{list-style:none;margin:0 0 8px;padding:0;display:grid;gap:4px;font-size:12.5px}
+.psteps li{display:flex;align-items:center;gap:8px;opacity:.5}
+.psteps li i{width:9px;height:9px;border-radius:50%;border:1.5px solid currentColor;flex:none}
+.psteps li.done{opacity:.8}.psteps li.done i{background:#4ade80;border-color:#4ade80}
+.psteps li.now{opacity:1;font-weight:600}.psteps li.now i{background:var(--gold,#e8b84a);border-color:var(--gold,#e8b84a);animation:blink 1.2s infinite}
+#preparing .pnow{white-space:normal;margin:0;line-height:1.45}
+@media (prefers-reduced-motion:reduce){#busybar i,.dots i,.pbar i,.psteps li.now i{animation-duration:3s}}
+#preparing .meta{white-space:normal;overflow:visible;text-overflow:clip;max-width:none;margin:0;line-height:1.5}
+#preparing .card{box-sizing:border-box}
+
+/* animated drop-downs, folded at the start */
+.fold{margin:10px 0;border:1px solid var(--line);border-radius:16px;background:var(--panel2,#ffffff08);max-width:100%;overflow:hidden}
+.foldhead{display:flex;align-items:center;gap:10px;width:100%;padding:14px 18px;border:0;background:none;color:var(--text);font:600 16px var(--sans);text-align:left;cursor:pointer;transition:background .2s}
+.foldhead:hover{background:rgba(255,255,255,.05)}
+.foldhead i{margin-left:auto;font-style:normal;color:var(--mute);rotate:90deg;transition:rotate .3s var(--ease)}
+.fold.shut .foldhead i{rotate:0deg}
+.foldbody{display:grid;grid-template-rows:1fr;transition:grid-template-rows .35s var(--ease),visibility .35s}
+.foldbody>div{overflow:hidden;min-height:0}
+.fold.shut .foldbody{grid-template-rows:0fr;visibility:hidden}
+.fold .card{border:0;border-radius:0;margin:0;background:none;box-shadow:none;padding-top:4px}
+.card p.meta{white-space:normal}
+.fold .card,.fold .pbox{min-width:0;max-width:100%}
+.pbox .phead{flex-wrap:wrap}
+.pbox .phead input{width:96px;flex:none;margin:0}
+.pbox .phead .btn{margin:0}

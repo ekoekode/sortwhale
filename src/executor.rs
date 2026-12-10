@@ -157,8 +157,18 @@ pub fn operations(model: &Model) -> Result<(Vec<Move>, Vec<String>)> {
     }
 
     let follows = |n: &Node, up: &Node| n.target == [&up.target[..], &n.path[up.path.len()..]].concat();
+    // Deletes are done first, so what is thrown out of a folder does not stop it moving in one
+    // piece. That holds only where nothing inside is kept: `kept` is a folder with something to keep.
+    let pile = below(&bin).0;
+    let thrown = |n: &Node| n.path != n.target && n.target.starts_with(&pile);
+    let mut kept: Vec<bool> = dirs.iter().map(|d| !thrown(&d.node)).collect();
     each(con, &bin, &recode, false, &mut |n| {
         let Some(&p) = n.parent.and_then(|p| at.get(&p)) else { return };
+        if !thrown(&n) {
+            kept[p] = true;
+        } else if !thrown(&dirs[p].node) {
+            return; // gone before the folder moves
+        }
         if !follows(&n, &dirs[p].node) {
             dirs[p].whole = false;
         }
@@ -167,6 +177,11 @@ pub fn operations(model: &Model) -> Result<(Vec<Move>, Vec<String>)> {
     })?;
     for i in (0..dirs.len()).rev() {
         let Some(&p) = dirs[i].node.parent.and_then(|p| at.get(&p)) else { continue };
+        if kept[i] {
+            kept[p] = true;
+        } else if !thrown(&dirs[p].node) {
+            continue;
+        }
         if !follows(&dirs[i].node, &dirs[p].node) || !dirs[i].whole {
             dirs[p].whole = false;
         }
@@ -192,10 +207,9 @@ pub fn operations(model: &Model) -> Result<(Vec<Move>, Vec<String>)> {
         }
     }
 
-    let pile = below(&bin).0;
     let waiting = below(&recode).0;
     let mut moves = Vec::new();
-    let mut covered: HashSet<i64> = HashSet::new();
+    let mut covered: HashMap<i64, bool> = HashMap::new(); // folder carried along, and whether to the bin
     let step = |n: &Node, dir, files, bytes| Move {
         src: n.path.clone(),
         dst: n.target.clone(),
@@ -207,19 +221,22 @@ pub fn operations(model: &Model) -> Result<(Vec<Move>, Vec<String>)> {
         profile: n.rec.clone().filter(|_| n.target.starts_with(&waiting) && n.path != n.target),
     };
     for d in &dirs {
-        if d.node.parent.is_some_and(|p| covered.contains(&p)) {
-            covered.insert(d.node.id);
+        let carried = d.node.parent.and_then(|p| covered.get(&p).copied()).filter(|&bin| bin || !thrown(&d.node));
+        if let Some(bin) = carried {
+            covered.insert(d.node.id, bin);
         } else if d.node.path != d.node.target && d.whole {
-            covered.insert(d.node.id);
+            covered.insert(d.node.id, thrown(&d.node));
             moves.push(step(&d.node, true, d.files, d.bytes));
         }
     }
     each(con, &bin, &recode, false, &mut |n| {
-        if n.path != n.target && !n.parent.is_some_and(|p| covered.contains(&p)) {
+        let carried = n.parent.and_then(|p| covered.get(&p).copied()).is_some_and(|bin| bin || !thrown(&n));
+        if n.path != n.target && !carried {
             moves.push(step(&n, false, 1, n.size));
         }
     })?;
-    moves.sort_by(|a, b| a.src.cmp(&b.src));
+    // deletes first, while every path is still where the index saw it
+    moves.sort_by(|a, b| (!a.trash, &a.src).cmp(&(!b.trash, &b.src)));
     let problems = blockers(model, line, &moves)?;
     Ok((moves, problems))
 }

@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -44,8 +44,16 @@ const PAGES: [(&str, &str, &str); 10] = [
     page!("app.js", "text/javascript"),
 ];
 
+/// Changes whenever any file of the page does, so a tab left open through an update reloads.
+static BUILD: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let all: String = PAGES.iter().map(|p| p.2).chain([HTML]).collect();
+    blake3::hash(all.as_bytes()).to_hex()[..16].to_string()
+});
+
 const HEAD_MOST: usize = 16 * 1024;
 const BODY_MOST: usize = 5_000_000;
+const UPLOAD_MOST: usize = 250_000_000; // a snapshot sent back
+const UPLOAD_PATIENCE: Duration = Duration::from_secs(600);
 const PATIENCE: Duration = Duration::from_secs(30); // for a whole request to arrive
 const CONNECTIONS: usize = 64;
 
@@ -85,7 +93,9 @@ struct Logins {
 struct Server {
     app: OnceLock<Mutex<App>>, // set when the start-up work (backup, tables) is done
     counted: Mutex<Option<(String, Value)>>, // rule counts, until the rules or the index change
-    stage: Mutex<(String, bool)>, // what start-up is doing, and whether it failed
+    lanes: [Mutex<Option<Lane>>; LANES], // read connections of their own, so reads run side by side
+    working: AtomicBool,                 // an index or a run is writing: reads wait their turn then
+    stage: Mutex<(usize, String, bool)>, // start-up: step, what it is doing, and whether it failed
     logins: Mutex<Logins>,
     claude_failures: Mutex<Vec<f64>>, // wrong agent keys, apart from the human login
     token: String,
@@ -149,30 +159,70 @@ fn key_file(db: &Path) -> PathBuf {
 }
 
 /// Open a database and everything that works on it.
-fn open_app(db: &Path, claude: bool, allow_moves: bool, pace: f64, say: &dyn Fn(&str)) -> Result<App> {
-    if db.exists() {
-        say("Backing up the database");
+/// A copy newer than the database is already what a new one would hold, so a restart that changed
+/// nothing does not copy the whole file again.
+pub(crate) fn backup_is_current(db: &Path) -> bool {
+    let Some(prefix) = db.file_name().and_then(|n| n.to_str()).map(|n| format!("{n}.")) else { return false };
+    let Ok(changed) = std::fs::metadata(db).and_then(|m| m.modified()) else { return false };
+    let folder = db.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix) && e.file_name().to_string_lossy().ends_with(".bak"))
+        .filter_map(|e| e.metadata().ok()?.modified().ok())
+        .any(|made| made >= changed)
+}
+
+const LANES: usize = 3;
+/// Requests that only read, and may be answered beside each other.
+const SIDE_BY_SIDE: [&str; 20] = ["list", "search", "info", "tags", "moves", "years", "media_summary", "recode_list", "projects", "folders",
+    "deletions", "duplicates", "diff", "tiers", "pile", "conflicts", "history", "changes", "branch_changes", "compare"];
+
+struct Lane {
+    path: PathBuf,
+    con: Connection,
+    reader: Reader,
+}
+
+/// The start-up tasks the page lists, in order.
+const START_STEPS: [&str; 8] = ["Back up the database", "Open the index", "Update tables and folder tree", "Count files and sizes", "Read years and media totals", "Check for hardware encoders", "Count files for the rules", "Get ready"];
+
+fn open_app(db: &Path, claude: bool, allow_moves: bool, pace: f64, say: &dyn Fn(usize, &str)) -> Result<App> {
+    if db.exists() && !backup_is_current(db) {
+        say(0, "Backing up the database");
         jobs::backup(db)?;
     }
-    say("Opening the index");
+    say(1, "Opening the index");
     let con = db::connect(db)?;
     // the folder tree is rebuilt only when a scan or analysis has changed the index since
     let value = |key: &str| con.query_row("SELECT CAST(value AS TEXT) FROM meta WHERE key=?1", [key], |r| r.get::<_, Option<String>>(0)).ok().flatten();
     if value("built").is_none_or(|b| Some(b) != value("generation").or(Some("none".into()))) {
         let files: i64 = con.query_row("SELECT COUNT(*) FROM nodes WHERE present=1", [], |r| r.get(0)).unwrap_or(0);
-        say(&format!("Rebuilding the folder tree ({} items). Only needed after an index run", files));
+        say(2, &format!("Rebuilding the folder tree ({} items). Only needed after an index run", files));
+    } else if con.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('nodes_born','eff_rec','nodes_name_size','vd_path','issues_scan')", [], |r| r.get::<_, i64>(0)).unwrap_or(5) < 5 {
+        say(2, "Building new lookups, one time only, a few minutes on a big index");
     } else {
-        say("Updating the tables");
+        say(2, "Updating the tables");
     }
     Model::new(&con)?.seed()?; // an index made from the command line
-    say("Getting ready");
+    say(3, "Counting files and sizes");
+    let mut job = Job::new(db);
+    job.warm(&con)?;
+    // the first page load asks for these, and on a big index they take many seconds: they are kept
+    // from here, so that request is answered at once
+    say(4, "Reading years and media totals");
+    let mut reader = Reader::new(db);
+    for route in ["years", "media_summary"] {
+        let _ = reader.answer(&Model::over(&con), route, &json!({}));
+    }
     if claude {
         claude::prepare(&con)?;
     } else {
         claude::remove(db);
     }
     let runner = Runner::new(db, allow_moves, pace)?;
-    Ok(App { con, reader: Reader::new(db), job: Job::new(db), runner, encoder: reencode::Encoder::new(db) })
+    Ok(App { con, reader, job, runner, encoder: reencode::Encoder::new(db) })
 }
 
 /// Prepare everything and bind the port; `Running::serve` then answers.
@@ -236,7 +286,9 @@ fn begin(options: Options) -> Result<Running> {
     let server = Server {
         app: OnceLock::new(),
         counted: Mutex::new(None),
-        stage: Mutex::new(("Starting".into(), false)),
+        lanes: Default::default(),
+        working: AtomicBool::new(false),
+        stage: Mutex::new((0, "Starting".into(), false)),
         logins: Mutex::default(),
         claude_failures: Mutex::default(),
         token,
@@ -254,14 +306,32 @@ fn begin(options: Options) -> Result<Running> {
     let (work, claude, moves, pace) = (server.clone(), has_claude, options.allow_moves, options.pace);
     let started = std::thread::spawn(move || {
         println!("Preparing the index (the page shows progress)…");
-        let say = |t: &str| locked(&work.stage).0 = t.to_string();
+        let say = |n: usize, t: &str| {
+            let mut stage = locked(&work.stage);
+            (stage.0, stage.1) = (n, t.to_string());
+        };
         match open_app(&db, claude, moves, pace, &say) {
             Ok(app) => {
+                // the Setup and Index pages ask for these first; asked here, they are ready when the page is
+                say(5, "Looking for hardware encoders");
+                let _ = reencode::hardware();
+                say(6, "Counting files for the rules (reads every file name)");
+                // the path is copied out first: a lock held in the `if let` would still be held inside it
+                let path = locked(&work.db).clone();
+                if let Ok(con) = db::connect(&path) {
+                    if let Ok(rules) = crate::rules::Rules::load(&con) {
+                        let _ = work.rule_counts(&rules.json());
+                    }
+                }
+                say(7, "Getting ready");
                 let _ = work.app.set(Mutex::new(app));
             }
             Err(e) => {
                 eprintln!("Could not open the index: {e}");
-                *locked(&work.stage) = (format!("Could not open the index: {e}"), true);
+                {
+                    let mut stage = locked(&work.stage);
+                    (stage.1, stage.2) = (format!("Could not open the index: {e}"), true);
+                }
             }
         }
     });
@@ -461,6 +531,7 @@ impl Server {
             ("Content-Type", format!("{kind}; charset=utf-8")),
             ("Content-Length", body.len().to_string()),
             ("Content-Security-Policy", policy.to_string()),
+            ("X-Build", BUILD.clone()),
         ];
         self.start_reply(out, code, &headers)?;
         out.write_all(body)?;
@@ -497,7 +568,11 @@ impl Server {
             "POST" => {
                 let route = path.strip_prefix("/api/").unwrap_or("").to_string();
                 if let Some(route) = route.strip_prefix("claude/") {
-                    return self.claude(stream, &mut request, route, since);
+                    if route == "upload" {
+                        *locked(until) = Instant::now() + UPLOAD_PATIENCE;
+                    }
+                    let query = query.to_string();
+                    return self.claude(stream, &mut request, route, &query, since);
                 }
                 if known && route == "login" {
                     return self.login(stream, &mut request, since);
@@ -510,6 +585,25 @@ impl Server {
                 if route == "logout" {
                     locked(&self.logins).sessions.remove(&given);
                     return self.json(stream, 200, &json!({}));
+                }
+                if route == "export" {
+                    let made = body(stream, &mut request, BODY_MOST, since).and_then(|b| {
+                        let args: Value = serde_json::from_slice(&b)?;
+                        self.snapshot(args["plan"].as_str().unwrap_or(""))
+                    });
+                    return match made {
+                        Ok(file) => self.reply(stream, 200, "application/gzip", &file),
+                        Err(e) => self.json(stream, 400, &json!({ "error": e.to_string() })),
+                    };
+                }
+                if route == "import" {
+                    *locked(until) = Instant::now() + UPLOAD_PATIENCE;
+                    let query = query.to_string();
+                    let made = body(stream, &mut request, UPLOAD_MOST, since + UPLOAD_PATIENCE).and_then(|b| self.upload(&b, &query));
+                    return match made {
+                        Ok(out) => self.json(stream, 200, &out),
+                        Err(e) => self.json(stream, 400, &json!({ "error": e.to_string() })),
+                    };
                 }
                 let answer = body(stream, &mut request, BODY_MOST, since).and_then(|b| {
                     let args = if b.is_empty() { json!({}) } else { serde_json::from_slice(&b)? };
@@ -531,8 +625,30 @@ impl Server {
         }
     }
 
+    /// The whole structure of one plan or branch, or of the files as they are, as gzipped CSV.
+    fn snapshot(&self, plan: &str) -> Result<Vec<u8>> {
+        let app = self.app()?;
+        if app.job.running() || app.runner.busy() {
+            return Err("Wait for the indexing or the run to finish".into());
+        }
+        crate::snapshot::export(&Model::over(&app.con), plan)
+    }
+
+    /// A snapshot sent back, as a new branch. `query` is name=…&plan=…
+    fn upload(&self, file: &[u8], query: &str) -> Result<Value> {
+        let part = |key: &str| {
+            query.split('&').find_map(|p| p.strip_prefix(key)?.strip_prefix('=')).map_or(String::new(), crate::projects::unquote)
+        };
+        let mut app = self.app()?;
+        if app.job.running() || app.runner.busy() {
+            return Err("Wait for the indexing or the run to finish".into());
+        }
+        app.reader.forget();
+        crate::snapshot::import(&Model::over(&app.con), file, &part("name"), &part("plan"))
+    }
+
     /// Claude's requests carry its own key, which opens nothing else.
-    fn claude<S: Read + Write>(&self, stream: &mut S, request: &mut Request, route: &str, since: Instant) -> std::io::Result<()> {
+    fn claude<S: Read + Write>(&self, stream: &mut S, request: &mut Request, route: &str, query: &str, since: Instant) -> std::io::Result<()> {
         let known = self.allowed.contains(&request.header("host").to_lowercase());
         let right = locked(&self.claude_key).as_ref().is_some_and(|k| same(request.header("x-claude-key"), k));
         if !known || !right {
@@ -548,6 +664,22 @@ impl Server {
             }
             std::thread::sleep(Duration::from_secs(1));
             return self.json(stream, 403, &json!({ "error": "Not authorized" }));
+        }
+        if route == "snapshot" {
+            let made = body(stream, request, 100_000, since).and_then(|b| {
+                let a: Value = serde_json::from_slice(&b)?;
+                self.snapshot(a["plan"].as_str().unwrap_or(""))
+            });
+            return match made {
+                Ok(file) => self.reply(stream, 200, "application/gzip", &file),
+                Err(e) => self.json(stream, 400, &json!({ "error": e.to_string() })),
+            };
+        }
+        if route == "upload" {
+            return match body(stream, request, UPLOAD_MOST, since + UPLOAD_PATIENCE).and_then(|b| self.upload(&b, query)) {
+                Ok(out) => self.json(stream, 200, &out),
+                Err(e) => self.json(stream, 400, &json!({ "error": e.to_string() })),
+            };
         }
         let answer = body(stream, request, 100_000, since).and_then(|b| {
             let a: Value = serde_json::from_slice(&b)?;
@@ -791,7 +923,7 @@ impl Server {
             if app.job.running() || app.runner.busy() || app.encoder.busy() {
                 return Err("Pause or stop indexing and runs before switching".into());
             }
-            let fresh = open_app(&path, locked(&self.claude_key).is_some(), self.allow_moves, self.pace, &|_| {})?;
+            let fresh = open_app(&path, locked(&self.claude_key).is_some(), self.allow_moves, self.pace, &|_, _| {})?;
             *app = fresh;
             crate::databases::remember(&path)?;
             *locked(&self.db) = path;
@@ -858,11 +990,21 @@ impl Server {
     fn app(&self) -> Result<MutexGuard<'_, App>> {
         match self.app.get() {
             Some(app) => Ok(locked(app)),
-            None => Err(locked(&self.stage).0.clone().into()),
+            None => Err(locked(&self.stage).1.clone().into()),
         }
     }
 
     fn api(&self, route: &str, a: &Value) -> Result<Value> {
+        let began = Instant::now();
+        let answer = self.api_timed(route, a);
+        // shows in `docker logs`: which request was slow, and how long it took (waiting for the lock included)
+        if began.elapsed() >= Duration::from_secs(1) && self.app.get().is_some() {
+            eprintln!("slow request: {route} took {:.1}s", began.elapsed().as_secs_f64());
+        }
+        answer
+    }
+
+    fn api_timed(&self, route: &str, a: &Value) -> Result<Value> {
         let mut out = self.api_locked(route, a)?; // the shared lock is let go here
         if route.starts_with("index_rule") && out.get("rules").is_some() {
             out["counts"] = self.rule_counts(&out["rules"])?;
@@ -887,11 +1029,35 @@ impl Server {
         Ok(fresh)
     }
 
+    /// Answer a read on a connection of its own, without the shared lock. None when it has to
+    /// take its turn instead: something is writing, or the folder tree needs rebuilding.
+    fn beside(&self, route: &str, a: &Value) -> Result<Option<Value>> {
+        if self.working.load(Ordering::SeqCst) || !SIDE_BY_SIDE.contains(&route) {
+            return Ok(None);
+        }
+        // a free lane, or else wait for the first
+        let mut lane = self.lanes.iter().find_map(|l| l.try_lock().ok()).unwrap_or_else(|| locked(&self.lanes[0]));
+        let path = locked(&self.db).clone();
+        if lane.as_ref().is_none_or(|l| l.path != path) {
+            *lane = Some(Lane { con: db::connect(&path)?, reader: Reader::new(&path), path });
+        }
+        let Some(Lane { con, reader, .. }) = lane.as_mut() else { return Ok(None) };
+        let value = |key: &str| con.query_row("SELECT CAST(value AS TEXT) FROM meta WHERE key=?1", [key], |r| r.get::<_, Option<String>>(0)).ok().flatten();
+        if value("built").is_none() || value("built") != value("generation").or(Some("none".into())) {
+            return Ok(None);
+        }
+        reader.answer(&Model::over(con), route, a).map(Some)
+    }
+
     fn api_locked(&self, route: &str, a: &Value) -> Result<Value> {
         if self.app.get().is_none() {
             // the page asks "index" first: it is told what is happening, and shows it
-            let (stage, failed) = locked(&self.stage).clone();
-            return if route == "index" { Ok(json!({ "preparing": true, "stage": stage, "failed": failed })) } else { Err(stage.into()) };
+            let (step, stage, failed) = locked(&self.stage).clone();
+            return if route == "index" {
+                Ok(json!({ "preparing": true, "step": step, "steps": START_STEPS, "stage": stage, "failed": failed }))
+            } else {
+                Err(stage.into())
+            };
         }
         if route.starts_with("db_") {
             return self.databases(route, a);
@@ -905,6 +1071,9 @@ impl Server {
         if route == "apply_check" {
             return self.dry_run(a);
         }
+        if let Some(out) = self.beside(route, a)? {
+            return Ok(out);
+        }
         let mut app = self.app()?;
         let App { con, reader, job, runner, encoder, .. } = &mut *app;
         let model = Model::over(con);
@@ -915,7 +1084,8 @@ impl Server {
             return Err("A run is in progress".into());
         }
         // answers kept for repeat page loads are wrong after any write, run or re-index
-        if changes || route == "run" || route.starts_with("index") {
+        // (looking at the Index or Setup page changes nothing, and must not throw them away)
+        if changes || route == "run" || (route.starts_with("index") && !matches!(route, "index" | "index_rules")) {
             reader.forget();
         }
         if route == "verify_hashes" {
@@ -928,6 +1098,7 @@ impl Server {
             let count = sets.len();
             if count > 0 {
                 job.start("verify", sets)?;
+                self.working.store(true, Ordering::SeqCst);
             }
             return Ok(json!({ "sets": count }));
         }
@@ -944,7 +1115,9 @@ impl Server {
             if encoder.busy() && matches!(route, "index_start" | "index_run") {
                 return Err("Wait for the re-encoding to finish".into());
             }
-            let mut out = job.request(con, route, a)?;
+            let out = job.request(con, route, a);
+            self.working.store(job.running() || runner.busy(), Ordering::SeqCst);
+            let mut out = out?;
             out["secret"] = self.password.is_some().into();
             out["claude"] = locked(&self.claude_key).is_some().into();
             return Ok(out);
@@ -972,6 +1145,7 @@ impl Server {
                     "verify" => runner.verify(con)?,
                     _ => return Err("Unknown action".into()),
                 }
+                self.working.store(job.running() || runner.busy(), Ordering::SeqCst);
                 runner.status(&model, depth)
             }
             "apply" => {
@@ -1046,5 +1220,34 @@ impl Server {
             length -= n as u64;
         }
         out.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With the shared lock held (as a slow request would hold it), a read is still answered.
+    #[test]
+    fn reads_do_not_wait_for_the_shared_lock() {
+        let dir = std::env::temp_dir().join(format!("sw-lanes-{}", std::process::id()));
+        let files = dir.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("a.txt"), "a").unwrap();
+        let db = dir.join("index.db");
+        let con = db::connect(&db).unwrap();
+        crate::scan::scan(&con, &files, &Default::default(), &mut |_| Ok(())).unwrap();
+        crate::analyze::find_candidates(&con).unwrap();
+        con.execute("INSERT OR REPLACE INTO meta VALUES ('root',?1)", [files.to_str().unwrap().as_bytes()]).unwrap();
+        drop(con);
+        let running = start(Options { db, host: [127, 0, 0, 1].into(), port: 0, token: None, password: None, tls: None, names: Vec::new(), claude_key: None, allow_moves: false, pace: 0.0 }).unwrap();
+        let server = running.server.clone();
+        let held = server.app().unwrap();
+        let (tell, hear) = std::sync::mpsc::channel();
+        let other = running.server.clone();
+        std::thread::spawn(move || tell.send(other.api("list", &json!({ "side": "planned", "path": "" })).is_ok()));
+        assert_eq!(hear.recv_timeout(Duration::from_secs(10)), Ok(true), "list waited for the shared lock");
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

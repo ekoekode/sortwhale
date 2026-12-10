@@ -134,7 +134,7 @@ fn the_key_opens_nothing_else_and_nothing_else_opens_claude() {
     std::thread::sleep(Duration::from_millis(10));
     // through the protocol Claude Code speaks
     let list = handle(&on.remote, &json!({ "id": 1, "method": "tools/list" })).unwrap();
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
     let call = handle(&on.remote, &json!({ "id": 2, "method": "tools/call",
         "params": { "name": "query", "arguments": { "sql": "SELECT COUNT(*) FROM files" } } }))
     .unwrap();

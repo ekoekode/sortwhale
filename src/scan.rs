@@ -1,6 +1,9 @@
 //! Walk a tree and record it, then hash likely duplicates. Source files are only read.
 //!
 //! Work is committed as it goes, so a stopped or killed scan carries on where it was.
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{self, Metadata, OpenOptions};
@@ -22,7 +25,8 @@ const POINTS: [u64; 5] = [10, 25, 50, 75, 90]; // ... at these percentages of th
 /// What the caller hears about progress. Returning an error stops the work cleanly.
 pub enum Progress<'a> {
     Folder { done: u64, entries: u64, files: u64, bytes: u64, path: &'a [u8] },
-    Hash { sampling: bool, done: u64, total: u64, path: &'a [u8] },
+    /// `found` counts files whose size and pieces match another file's, so far.
+    Hash { sampling: bool, done: u64, total: u64, found: u64, path: &'a [u8] },
     Verify { done: u64, total: u64, path: &'a [u8] },
     Media { done: u64, total: u64, path: &'a [u8] },
     /// A piece of a large file was read: a chance to rest or stop.
@@ -372,6 +376,27 @@ fn pass(con: &Connection, root: &Path, sampling: bool, tick: &mut Tick) -> Resul
         ))?;
         let total: u64 = con.query_row("SELECT COUNT(*) FROM temp.todo", [], |r| r.get::<_, i64>(0))? as u64;
         let (mut last, mut done) = (0, 0);
+        // what is already known counts too, so a resumed pass shows the whole figure
+        let mut seen: HashMap<u64, u32> = HashMap::new();
+        let mut found: u64 = 0;
+        let mut note = |size: i64, value: &str, found: &mut u64| {
+            let mut h = DefaultHasher::new();
+            (size, value).hash(&mut h);
+            let n = seen.entry(h.finish()).or_default();
+            *n += 1;
+            match *n {
+                1 => {}
+                2 => *found += 2,
+                _ => *found += 1,
+            }
+        };
+        {
+            let mut known = con.prepare(&format!("SELECT size,{column} FROM nodes WHERE kind='file' AND present=1 AND size>0 AND {column} IS NOT NULL"))?;
+            let mut rows = known.query([])?;
+            while let Some(r) = rows.next()? {
+                note(r.get(0)?, &r.get::<_, String>(1)?, &mut found);
+            }
+        }
         loop {
             let batch: Vec<Todo> = con
                 .prepare_cached(&format!(
@@ -388,7 +413,7 @@ fn pass(con: &Connection, root: &Path, sampling: bool, tick: &mut Tick) -> Resul
             let (mut pending, mut since) = (0, Instant::now());
             let outcome: Result<()> = (|| {
             for item in batch {
-                tick(Progress::Hash { sampling, done, total, path: &item.path })?;
+                tick(Progress::Hash { sampling, done, total, found, path: &item.path })?;
                 done += 1;
                 let small = item.size as u64 <= 2 * EDGE;
                 let path = full_path(root, &item.path);
@@ -409,6 +434,9 @@ fn pass(con: &Connection, root: &Path, sampling: bool, tick: &mut Tick) -> Resul
                     }
                 };
                 let stored = record(con, scan_id, column, &item, value)?;
+                if let Some(v) = &stored {
+                    note(item.size, v, &mut found);
+                }
                 if let (false, true, Some(v)) = (sampling, small, stored) {
                     // that was the whole file
                     con.execute("UPDATE nodes SET full_hash=?1 WHERE id=?2", params![v, item.node])?;

@@ -17,7 +17,7 @@ use crate::browse::name;
 use crate::load::{self, Governor, Machine};
 use crate::plan::{dec, enc, Model};
 use crate::rules::Rules;
-use crate::{analyze, db, probe, projects, scan, tasks, Result};
+use crate::{analyze, db, probe, projects, scan, slim, tasks, Result};
 
 #[derive(Debug)]
 struct Stopped;
@@ -400,6 +400,13 @@ impl Job {
         self.shared.halt.store(true, Ordering::SeqCst);
     }
 
+    /// Work out the totals the Index page shows now, so the first request does not wait for them.
+    pub fn warm(&mut self, con: &Connection) -> Result<()> {
+        let key = format!("{:?} {}", meta(con, "generation")?, self.started);
+        self.totals = Some((key, stats(con)?));
+        Ok(())
+    }
+
     /// The Index and Setup requests.
     pub fn request(&mut self, con: &Connection, route: &str, a: &Value) -> Result<Value> {
         let text = |k: &str, other: &'static str| a[k].as_str().unwrap_or(other).to_string();
@@ -522,8 +529,10 @@ fn work(shared: &Shared, db_path: &Path, root: &Path, mode: &str, chosen: &Value
     let wants = |id: &str| run.iter().any(|r| r == id);
     // what suggestions and the view are made from is rebuilt, never lost: a backup is for the rest
     if mode == "verify" || ["scan", "ends", "samples", "projects"].iter().any(|id| wants(id)) {
-        shared.set(0, "Backing up the database", 0, 0, b"")?;
-        backup(db_path)?;
+        if !crate::server::backup_is_current(db_path) {
+            shared.set(0, "Backing up the database", 0, 0, b"")?;
+            backup(db_path)?;
+        }
     }
     let (con, root) = scan::open(root, db_path)?;
     let open: bool = con.prepare("SELECT 1 FROM scans WHERE finished IS NULL")?.exists([])?;
@@ -560,7 +569,8 @@ fn work(shared: &Shared, db_path: &Path, root: &Path, mode: &str, chosen: &Value
                 }
                 shared.set(1, "Reading folders", done, 0, path)?;
             }
-            scan::Progress::Hash { sampling, done, total, path } => {
+            scan::Progress::Hash { sampling, done, total, found, path } => {
+                shared.state()["found"] = found.into();
                 let label = if sampling { "Sampling likely duplicates" } else { "Comparing files" };
                 shared.set(2, label, done, total, path)?;
             }
@@ -641,6 +651,17 @@ fn work(shared: &Shared, db_path: &Path, root: &Path, mode: &str, chosen: &Value
             "candidates" => {
                 shared.set(4, "Finding candidates", 0, 0, b"")?;
                 step(shared, &con, id, count("SELECT COUNT(*) FROM candidates"), || analyze::find_candidates(&con))?;
+            }
+            "slim" => {
+                shared.set(4, "Finding files projects can make again", 0, 0, b"")?;
+                step(shared, &con, id, count("SELECT COUNT(*) FROM candidates WHERE category='regen'"), || {
+                    slim::find(&con, &root)?;
+                    let model = Model::new(&con)?;
+                    if model.seeded()? {
+                        model.mark_regenerable()?;
+                    }
+                    Ok(())
+                })?;
             }
             "moves" => {
                 shared.set(4, "Suggesting folders", 0, 0, b"")?;

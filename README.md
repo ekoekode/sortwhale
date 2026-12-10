@@ -36,7 +36,7 @@ it are skipped.
 Setup lists every database (one index per folder). Switch with Activate once indexing is paused or stopped, or add a folder with New database. Delete removes only that index (not your files, and not its earlier backups) and asks for your password. The choice is remembered across updates. In Docker a new folder has to be one the container can see, so mount it first.
 
 ## Connect Agent (MCP)
-Open **Plan, Connect Agent** in the sidebar of the app: it shows the exact commands for your address, with Copy buttons. In short, an agent (Claude Code, or any MCP client) can read the whole index (names, sizes, hashes, duplicates, projects, suggestions, every plan and branch) and queue plan changes on a branch of any plan for you to accept. It never gets file contents and has no request that touches files. Turn it off by removing the flag.
+Open **Plan, Connect Agent** in the sidebar of the app: it shows the exact commands for your address, with Copy buttons. In short, an agent (Claude Code, or any MCP client) can read the whole index (names, sizes, hashes, duplicates, projects, suggestions, every plan and branch) and queue plan changes on a branch of any plan for you to accept. It can also save a snapshot of any plan or branch (CSV of names and marks) to your computer and upload an edited one as a new branch; **Manage plans** does the same by hand. It never gets file contents and has no request that touches files. Turn it off by removing the flag.
 
 1. Make a key on the server: `openssl rand -hex 32 > secrets/claude.key`
 2. Add `--claude-key-file /secrets/claude.key` to the command in `compose.yaml`, then `docker compose up -d`.
