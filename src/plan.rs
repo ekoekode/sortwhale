@@ -124,6 +124,8 @@ impl<'a> Model<'a> {
         con.execute("CREATE INDEX IF NOT EXISTS nodes_name_size ON nodes(name, size) WHERE present=1", [])?;
         // the few colliding files, found before and after each change
         con.execute("CREATE INDEX IF NOT EXISTS eff_conflict ON eff(conflict) WHERE conflict=1", [])?;
+        // what is marked for deletion, without reading the whole tree: the Files page asks each time
+        con.execute("CREATE INDEX IF NOT EXISTS eff_dele ON eff(dele) WHERE dele=1", [])?;
         // without it every sidebar refresh scanned the whole tree to count a few marked files
         con.execute("CREATE INDEX IF NOT EXISTS eff_rec ON eff(rec) WHERE rec IS NOT NULL", [])?;
         con.execute(

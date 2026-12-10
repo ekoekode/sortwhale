@@ -39,6 +39,7 @@ impl Side {
     }
 }
 
+#[derive(Clone)]
 struct File {
     id: i64,
     path: Vec<u8>,
@@ -95,6 +96,57 @@ fn join(folder: &[u8], leaf: &[u8]) -> Vec<u8> {
         [folder, b"/", leaf].concat()
     }
 }
+
+/// One line of a window's list.
+#[derive(Default)]
+struct Row_ {
+    dir: bool,
+    files: i64,
+    size: i64,
+    unknown: bool,
+    ghosts: i64,
+    marked: i64,
+    stays: i64,
+    // already sorted, already deleted
+    went: i64,
+    binned: i64,
+    modified: f64,
+    created: f64,
+    id: i64,
+    profile: Option<String>,
+}
+
+/// What `plain` needs: which side's totals, what to leave out of them and how deep to go.
+struct Plain<'a> {
+    side: i64,
+    /// files and bytes under each folder that are counted one by one instead
+    special: &'a HashMap<Vec<u8>, (i64, i64)>,
+    seen: &'a HashSet<i64>,
+    skipped: &'a [&'a [u8]],
+    depth: usize,
+    /// folders smaller than this are slivers on the chart: their insides are not read
+    least: i64,
+}
+
+/// Count a file against every folder above it, down from the one shown.
+fn spread(into: &mut HashMap<Vec<u8>, (i64, i64)>, path: &[u8], skip: usize, size: i64) {
+    let mut up = path;
+    while let Some(i) = up.iter().rposition(|&c| c == b'/') {
+        up = &up[..i];
+        let have = into.entry(up.to_vec()).or_default();
+        *have = (have.0 + 1, have.1 + size);
+        if up.len() < skip {
+            break;
+        }
+    }
+    if skip == 0 {
+        let have = into.entry(Vec::new()).or_default();
+        *have = (have.0 + 1, have.1 + size);
+    }
+}
+
+/// Past this many sorted or marked files, reading them one by one costs more than reading all.
+const MANY_DECIDED: i64 = 200_000;
 
 /// A folder or file as the chart draws it.
 #[derive(Default)]
@@ -180,6 +232,110 @@ impl Model<'_> {
             })?;
         }
         Ok(out.iter().map(|(key, _, found)| (key.to_string(), found.iter().take(2000).map(|p| json!(name(p))).collect())).collect::<serde_json::Map<_, _>>().into())
+    }
+
+    /// The files one of the two small indexes holds.
+    fn listed(&self, index: &str, test: &str) -> Result<Vec<File>> {
+        let mut q = self.con.prepare(&format!(
+            "SELECT {COLUMNS} FROM eff e INDEXED BY {index} CROSS JOIN nodes n ON n.id=e.id WHERE {test} AND n.present=1 AND n.kind='file'"
+        ))?;
+        let found = q.query_map([], read)?.collect::<rusqlite::Result<_>>()?;
+        Ok(found)
+    }
+
+    /// Files and bytes marked for deletion under a folder, as saved.
+    fn deleted_in(&self, side: i64, path: &[u8]) -> Result<(i64, i64)> {
+        Ok(self
+            .con
+            .prepare_cached("SELECT deleted,dsize FROM vd WHERE side=?1 AND path=?2")?
+            .query_row(params![side, path], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    /// A folder's saved row: id, files and bytes. Zeros when there is none.
+    fn folder_total(&self, side: i64, path: &[u8]) -> Result<(i64, i64, i64)> {
+        Ok(self
+            .con
+            .prepare_cached("SELECT id,n,size FROM vd WHERE side=?1 AND path=?2")?
+            .query_row(params![side, path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?
+            .unwrap_or((-1, 0, 0)))
+    }
+
+    /// Add the plain files of a folder: the ones directly in it, and each folder inside as one
+    /// total. Goes `depth` levels down for the chart; `rows` is filled for the top level.
+    fn plain(&self, p: &Plain, folder: i64, path: &[u8], level: usize, node: &mut Branch, mut rows: Option<&mut BTreeMap<Vec<u8>, Row_>>) -> Result<()> {
+        let less = p.special.get(path).copied().unwrap_or_default();
+        let total: (i64, i64) = self
+            .con
+            .prepare_cached("SELECT n,size FROM vd WHERE id=?1")?
+            .query_row([folder], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .unwrap_or_default();
+        // this folder's own totals were already added by its parent, except at the top
+        if level == 0 {
+            node.count += total.0 - less.0;
+            node.size += total.1 - less.1;
+        }
+        if level >= p.depth && rows.is_none() {
+            return Ok(());
+        }
+        // all folders for the list; the chart draws only the biggest
+        let most = if rows.is_some() { -1 } else { 80 };
+        let inside_: Vec<(i64, Vec<u8>, i64, i64)> = self
+            .con
+            .prepare_cached("SELECT id,path,n,size FROM vd WHERE parent=?1 AND n>0 ORDER BY size DESC LIMIT ?2")?
+            .query_map(params![folder, most], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (i, (id, child, n, size)) in inside_.into_iter().enumerate() {
+            let less = p.special.get(&child).copied().unwrap_or_default();
+            if p.skipped.contains(&&child[..]) || n <= less.0 {
+                // nothing plain here, but what is special inside still has plain neighbours
+                continue;
+            }
+            let leaf = child.rsplit(|&c| c == b'/').next().unwrap_or(&child).to_vec();
+            if let Some(rows) = rows.as_deref_mut() {
+                let row = rows.entry(leaf.clone()).or_default();
+                row.dir = true;
+                row.files += n - less.0;
+                row.size += size - less.1;
+            }
+            if level < p.depth && i < 80 {
+                let kid = node.kids.entry(leaf).or_default();
+                kid.dir = true;
+                kid.count += n - less.0;
+                kid.size += size - less.1;
+                if level + 1 < p.depth && size >= p.least {
+                    self.plain(p, id, &child, level + 1, kid, None)?;
+                }
+            }
+        }
+        let column = if p.side == 0 { ("eff_c", "e.cdir") } else { ("eff_p", "e.pdir") };
+        let mut q = self.con.prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM eff e INDEXED BY {} CROSS JOIN nodes n ON n.id=e.id
+             WHERE {}=?1 AND e.isdir=0 AND n.present=1 AND n.kind='file' ORDER BY e.size DESC LIMIT ?2", column.0, column.1
+        ))?;
+        for f in q.query_map(params![folder, most], read)? {
+            let f = f?;
+            if p.seen.contains(&f.id) {
+                continue;
+            }
+            let at = if p.side == 0 { &f.path } else { &f.vpath };
+            let leaf = at.rsplit(|&c| c == b'/').next().unwrap_or(at).to_vec();
+            if let Some(rows) = rows.as_deref_mut() {
+                let row = rows.entry(leaf.clone()).or_default();
+                row.files += 1;
+                row.size += f.size;
+                row.id = f.id;
+            }
+            if level < p.depth {
+                let kid = node.kids.entry(leaf).or_default();
+                kid.add(f.size, &f);
+                kid.id = f.id;
+            }
+        }
+        Ok(())
     }
 
     /// New size over old for each profile, where it has been measured.
@@ -383,23 +539,6 @@ impl Model<'_> {
             }
         };
 
-        #[derive(Default)]
-        struct Row_ {
-            dir: bool,
-            files: i64,
-            size: i64,
-            unknown: bool,
-            ghosts: i64,
-            marked: i64,
-            stays: i64,
-            // already sorted, already deleted
-            went: i64,
-            binned: i64,
-            modified: f64,
-            created: f64,
-            id: i64,
-            profile: Option<String>,
-        }
         let mut rows: BTreeMap<Vec<u8>, Row_> = BTreeMap::new();
         let skip = if at.is_empty() { 0 } else { at.len() + 1 };
         let mut tree = Branch::default(); // for the chart, `depth` levels down
@@ -409,7 +548,20 @@ impl Model<'_> {
         // with "Hide decided" off, Source also shows what has been sorted or deleted, greyed
         let source = side == Side::Source;
         let looked = if source { Side::Original } else { side };
-        self.files_of(looked, &at, &places, &mut |f| {
+        // The saved folder totals answer without reading the whole index, unless a filter or a
+        // date order needs every file, or so much is decided that it would not be quicker.
+        let order = crate::order::keys(a);
+        let sorted_total = self.folder_total(1, &places.sorted)?;
+        let (gone, gone_sorted) = (self.deleted_in(0, b"")?, self.deleted_in(1, &places.sorted)?);
+        let waiting = self.listed("eff_rec", "e.rec IS NOT NULL")?;
+        let quick = matched.is_none() && order.iter().all(|k| matches!(k.0.as_str(), "name" | "size" | "files"))
+            && gone.0 + sorted_total.1 + waiting.len() as i64 <= MANY_DECIDED;
+        // marked files one by one, only where this window needs them
+        let mut marked = waiting.clone();
+        if quick && (source || side == Side::Deleted || (side == Side::Sorted && gone_sorted.0 > 0)) {
+            marked.extend(self.listed("eff_dele", "e.dele=1")?);
+        }
+        let mut add = |f: File| {
             let path = shown(side, &f);
             if path.len() <= skip || matched.as_ref().is_some_and(|m| !m.file(f.id)) {
                 return;
@@ -454,9 +606,70 @@ impl Model<'_> {
                 row.id = f.id;
                 row.profile = f.rec.clone();
             }
-        })?;
+        };
+        // what the saved totals hold that is not a plain file of this window
+        let mut special: HashMap<Vec<u8>, (i64, i64)> = HashMap::new();
+        let mut seen: HashSet<i64> = HashSet::new();
+        if !quick {
+            self.files_of(looked, &at, &places, &mut add)?;
+        } else if side == Side::Deleted || side == Side::Recode {
+            // these hold marked files only
+            for f in &marked {
+                if places.holds(side, f) && (at.is_empty() || shown(side, f) == &at[..] || inside(shown(side, f), &at)) {
+                    add(f.clone());
+                }
+            }
+        } else {
+            let mut odd: Vec<File> = marked.clone();
+            if source {
+                self.files_of(Side::Sorted, &places.sorted, &places, &mut |f| odd.push(f))?;
+                for &id in &stay_files {
+                    odd.extend(self.con.query_row(&format!("SELECT {COLUMNS} FROM nodes n JOIN eff e ON e.id=n.id WHERE n.id=?1 AND n.present=1 AND n.kind='file'"), [id], read).optional()?);
+                }
+                for dir in &stay_dirs {
+                    self.files_of(Side::Original, dir, &places, &mut |f| odd.push(f))?;
+                }
+            }
+            for f in odd {
+                let path = shown(side, &f);
+                if !seen.insert(f.id) || !(at.is_empty() || inside(path, &at)) || (source && !places.holds(Side::Original, &f)) {
+                    continue;
+                }
+                spread(&mut special, path, skip, f.size);
+                if places.holds(looked, &f) {
+                    add(f);
+                }
+            }
+        }
+        drop(add);
+        if quick && (side == Side::Sorted || source) {
+            let column = if source { 0 } else { 1 };
+            // Source leaves out the sorted, trash and re-encode folders themselves
+            let mut skipped: Vec<&[u8]> = Vec::new();
+            if source {
+                for place in [&places.sorted, &places.bin, &places.recode] {
+                    if at.is_empty() || inside(place, &at) {
+                        let (_, n, size) = self.folder_total(0, place)?;
+                        // take it out of itself and of every folder above, up to the one shown
+                        let mut up = &place[..];
+                        loop {
+                            let have = special.entry(up.to_vec()).or_default();
+                            *have = (have.0 + n, have.1 + size);
+                            if up.len() <= at.len() {
+                                break;
+                            }
+                            up = &up[..up.iter().rposition(|&c| c == b'/').unwrap_or(0)];
+                        }
+                        skipped.push(place);
+                    }
+                }
+            }
+            let here = self.folder_total(column, &at)?.0;
+            let least = self.folder_total(column, &at)?.2 / 400;
+            let plain = Plain { side: column, special: &special, seen: &seen, skipped: &skipped, depth, least };
+            self.plain(&plain, here, &at, 0, &mut tree, Some(&mut rows))?;
+        }
         let mut list: Vec<(Vec<u8>, Row_)> = rows.into_iter().collect();
-        let order = crate::order::keys(a);
         if order.is_empty() {
             list.sort_by_key(|(_, r)| -r.size);
         } else {
@@ -476,28 +689,24 @@ impl Model<'_> {
             })
             .collect();
 
-        let mut totals = serde_json::Map::new();
-        for (key, s) in [("sorted", Side::Sorted), ("deleted", Side::Deleted), ("recode", Side::Recode)] {
-            let (mut files, mut size) = (0i64, 0i64);
-            let mut add = |f: File| {
-                files += 1;
-                size += weigh(s, &f).0;
-            };
-            if s == Side::Deleted {
-                // marked files, then the originals of sorted re-encodes
-                let mut q = self.con.prepare(&format!(
-                    "SELECT {COLUMNS} FROM eff e CROSS JOIN nodes n ON n.id=e.id WHERE n.present=1 AND n.kind='file' AND e.dele=1"
-                ))?;
-                for f in q.query_map([], read)? {
-                    let f = f?;
-                    if places.holds(s, &f) {
-                        add(f);
-                    }
-                }
-                self.files_of(Side::Recode, &places.sorted, &places, &mut add)?;
-            } else {
-                self.files_of(s, &places.sorted, &places, &mut add)?;
+        // from the saved totals; only the re-encodes are looked at one by one
+        let binned = self.deleted_in(0, &places.bin)?;
+        let mut sorted = (sorted_total.1 - gone_sorted.0, sorted_total.2 - gone_sorted.1);
+        let mut deleted = (gone.0 - binned.0, gone.1 - binned.1);
+        let mut recode = (0i64, 0i64);
+        for f in &waiting {
+            if places.holds(Side::Sorted, f) {
+                sorted.1 += weigh(Side::Sorted, f).0 - f.size;
             }
+            if !f.dele && places.holds(Side::Deleted, f) {
+                deleted = (deleted.0 + 1, deleted.1 + f.size);
+            }
+            if places.holds(Side::Recode, f) {
+                recode = (recode.0 + 1, recode.1 + f.size);
+            }
+        }
+        let mut totals = serde_json::Map::new();
+        for (key, (files, size)) in [("sorted", sorted), ("deleted", deleted), ("recode", recode)] {
             totals.insert(key.into(), json!({ "files": files, "size": size }));
         }
         Ok(json!({ "at": name(&at), "tree": (depth > 0).then(|| tree.json(&at, b"")), "rows": list, "more": more, "totals": totals, "sorted": name(&places.sorted), "hidden": hidden, "buckets": self.buckets()? }))
@@ -694,5 +903,65 @@ impl Model<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    /// The saved totals must give what reading every file gives.
+    #[test]
+    fn saved_totals_match_reading_every_file() {
+        let base = std::env::temp_dir().join(format!("sortwhale-quick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("share");
+        for (rel, text) in [("a/one.mov", "1111111111"), ("a/deep/two.mov", "22222"), ("a/deep/three.txt", "333"), ("a/deep/er/four.mov", "4444444"),
+            ("b/five.wav", "55"), ("b/six.mov", "666666666666"), ("b/keep/seven.txt", "7"), ("c/empty.txt", ""), ("c/eight.mov", "88888888"), ("top.txt", "top")] {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let (con, root) = crate::scan::open(&root, &base.join("c.db")).unwrap();
+        crate::scan::scan(&con, &root, &HashSet::new(), &mut |_| Ok(())).unwrap();
+        let m = Model::new(&con).unwrap();
+        // asking for a date order forces the full read; without it the saved totals answer
+        let check = |step: &str| {
+            for side in ["source", "sorted", "deleted", "recode"] {
+                for at in ["", "a", "a/deep", "b", "sorted", "sorted/F", "sorted/F/deep"] {
+                    for hide in [true, false] {
+                        for depth in [0, 3] {
+                            let quick = m.side_list_with(side, at, depth, hide, &Value::Null).unwrap();
+                            let full = m.side_list_with(side, at, depth, hide, &json!({ "order": [["created", 1]] })).unwrap();
+                            let rows = |v: &Value| {
+                                let mut r: Vec<String> = v["rows"].as_array().unwrap().iter().map(Value::to_string).collect();
+                                r.sort();
+                                r
+                            };
+                            let what = format!("{step}: {side} {at:?} hide={hide} depth={depth}");
+                            assert_eq!(rows(&quick), rows(&full), "{what}");
+                            assert_eq!((&quick["totals"], &quick["hidden"], &quick["tree"]), (&full["totals"], &full["hidden"], &full["tree"]), "{what}");
+                        }
+                    }
+                }
+            }
+        };
+        let send = |to: &str, into: &str, from: &str, path: &str| {
+            m.arrange(to, into, &json!([{ "from": from, "path": path }]), true, false).unwrap();
+        };
+        check("untouched");
+        send("sorted", "sorted/F", "source", "a/deep");
+        send("deleted", "", "source", "b/five.wav");
+        send("stay", "", "source", "b/keep");
+        send("stay", "", "source", "c/eight.mov");
+        check("after moves");
+        send("deleted", "", "sorted", "sorted/F/deep/three.txt");
+        let ids: Vec<i64> = con.prepare("SELECT id FROM nodes WHERE kind='file' AND path IN (CAST('b/six.mov' AS BLOB),CAST('a/deep/two.mov' AS BLOB))").unwrap()
+            .query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        let edits: Vec<Edit> = ids.into_iter().map(|id| edit(id, "recode", Some("medium"))).collect();
+        m.apply("user", "mark", &edits).unwrap();
+        check("after deletes and re-encodes");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

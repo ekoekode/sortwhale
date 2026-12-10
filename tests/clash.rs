@@ -78,3 +78,24 @@ fn an_old_clash_does_not_block_other_work() {
     let _choice = choose("");
     m.apply("user", "unrelated", &[edit(node(&con, "c/free.txt"), "dest", Some(&enc(b"a/free.txt")))]).unwrap();
 }
+
+#[test]
+fn accented_names_that_differ_only_in_case_still_clash() {
+    let con = site("accent");
+    let base = std::env::temp_dir().join(format!("sortwhale-c-{}-accent/share", std::process::id()));
+    fs::write(base.join("a/café.mov"), "1").unwrap();
+    fs::write(base.join("b/CAFÉ.mov"), "22").unwrap();
+    scan::scan(&con, &base, &HashSet::new(), &mut |_| Ok(())).unwrap();
+    analyze::find_candidates(&con).unwrap();
+    let m = Model::new(&con).unwrap();
+    let _choice = choose("");
+    let refused = m.apply("user", "move", &[edit(node(&con, "b/CAFÉ.mov"), "dest", Some(&enc("a/CAFÉ.mov".as_bytes())))]).unwrap_err();
+    let clash = refused.downcast_ref::<Clash>().expect("a clash");
+    assert_eq!((clash.count, clash.can_rename, clash.can_skip), (1, true, true), "{clash:?}");
+}
+
+#[test]
+fn moving_on_the_files_page_counts_as_a_change() {
+    // so it waits while files are being moved, and saved answers are thrown away
+    assert!(sortwhale::writes::changes("arrange", &serde_json::json!({})));
+}

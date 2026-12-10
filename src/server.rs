@@ -808,7 +808,7 @@ impl Server {
     /// The whole structure of one plan or branch, or of the files as they are, as gzipped CSV.
     fn snapshot(&self, plan: &str) -> Result<Vec<u8>> {
         let app = self.app()?;
-        if app.job.running() || app.runner.busy() {
+        if app.job.running() || app.runner.busy() || app.encoder.busy() {
             return Err("Wait for the indexing or the run to finish".into());
         }
         crate::snapshot::export(&Model::over(&app.con), plan)
@@ -820,10 +820,11 @@ impl Server {
             query.split('&').find_map(|p| p.strip_prefix(key)?.strip_prefix('=')).map_or(String::new(), crate::projects::unquote)
         };
         let mut app = self.app()?;
-        if app.job.running() || app.runner.busy() {
+        if app.job.running() || app.runner.busy() || app.encoder.busy() {
             return Err("Wait for the indexing or the run to finish".into());
         }
         app.reader.forget();
+        let _choice = crate::clash::choose(""); // two files may not be planned for one place
         crate::snapshot::import(&Model::over(&app.con), file, &part("name"), &part("plan"))
     }
 
@@ -836,8 +837,12 @@ impl Server {
             let blocked = {
                 let mut failures = locked(&self.claude_failures);
                 failures.retain(|t| now - t < 300.0);
-                failures.push(now);
-                failures.len() > 20
+                // once locked out, further tries are not counted: the wait ends
+                let full = failures.len() >= 20;
+                if !full {
+                    failures.push(now);
+                }
+                full
             };
             if blocked {
                 return self.json(429, &json!({ "error": "Too many tries. Wait five minutes." }));
@@ -1261,6 +1266,10 @@ impl Server {
         }
         let mut app = self.app()?;
         let App { con, reader, job, runner, encoder, .. } = &mut *app;
+        // a job or run that has ended lets reads go side by side again
+        if !job.running() && !runner.busy() {
+            self.working.store(false, Ordering::SeqCst);
+        }
         let model = Model::over(con);
         // nothing may change under a run's feet
         let changes = (writes::changes(route, a) && !writes::preview(route, a))

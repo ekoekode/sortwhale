@@ -146,11 +146,17 @@ async function sidebar() {
   pileCount = marked;
 }
 
+let factsAsked = null;
 async function show() {
   const mine = ++turn, box = $("view");
   $("tip").style.opacity = 0;
   toolbar();
-  if (!YEARS.length && !busy && view !== "index" && view !== "setup" && view !== "agent") { YEARS = await call("years"); MEDIA = await call("media_summary"); forgetBars(); }
+  if (!YEARS.length && !busy && view !== "index" && view !== "setup" && view !== "agent") {
+    // these read many files: the Files and Tools pages do not wait for them
+    factsAsked ||= (async () => { YEARS = await call("years"); MEDIA = await call("media_summary"); forgetBars(); })().finally(() => { factsAsked = null; });
+    if (view !== "home" && view !== "tools") await factsAsked;
+    else factsAsked.catch(() => {});
+  }
   const typingIn = document.activeElement?.closest(".filters") && document.activeElement;
   // Compare is one of the tools, so the tabs stay above it
   const tabs = view === "both" || view === "diff" ? toolTabs("compare") : null;

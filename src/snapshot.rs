@@ -19,6 +19,8 @@ pub const ORIGINAL: &str = "Original";
 const COLUMNS: &str = "id,path,planned,delete,recode,score,reason,note,kind,size,modified,categories,locked,private,\
                        hash,full_hash,v_codec,width,height,bit_rate,bit_depth,a_codec,duration";
 const MOST_UNPACKED: u64 = 1_500_000_000;
+/// Changes held in memory while an upload is read: more would not fit a small NAS.
+const MOST_CHANGES: usize = 500_000;
 
 fn cell(out: &mut String, value: &str) {
     if value.contains([',', '"', '\n', '\r']) {
@@ -209,6 +211,9 @@ fn fill(model: &Model, file: &[u8], branch: &str) -> Result<Value> {
                 return Err(format!("Row {rows}: score is 1 to 10").into());
             }
             if !same {
+                if changes.len() >= MOST_CHANGES {
+                    return Err(format!("This file changes more than {MOST_CHANGES} things. Upload it in parts.").into());
+                }
                 changes.push(Change { node, at: at.clone(), field, value: value.to_string() });
             }
         }

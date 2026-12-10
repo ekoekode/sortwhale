@@ -8,8 +8,8 @@ Reviewed by the author only, not independently.
 - Login is limited to 10 wrong tries per 5 minutes. Requests have size, time and count limits.
 - Moving files is off unless the server is started with `--allow-moves`. Moves are renames only,
   checked against the index just before each one, logged, and reversible.
-- Claude's key opens only its own routes, over a read-only copy. It sees every name, with private
-  items flagged and locked; it never gets file contents or previews. Its changes wait on a branch.
+- Claude's key opens only its own routes, over a read-only copy. It sees every name, size and date;
+  it never gets file contents or previews. What you have decided is locked. Its changes wait on a branch.
   Wrong keys are limited to 20 per 5 minutes.
 - The compose file runs unprivileged, with a read-only archive and no capabilities.
 

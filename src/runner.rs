@@ -233,19 +233,6 @@ impl Runner {
         if !con.prepare("SELECT 1 FROM steps WHERE run=?1 AND done=1")?.exists([run.id])? {
             return Err("Nothing to undo".into());
         }
-        // encoded originals have moved on to the deleted folder: bring them back first
-        let root = executor::root(con)?;
-        let moved: Vec<Vec<u8>> = con
-            .prepare("SELECT dst FROM steps WHERE run=?1 AND done=1")?
-            .query_map([run.id], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for dst in moved {
-            if let Some(now) = retired(con, &root, &dst)? {
-                make_folders(join(&root, &dst).parent().ok_or("Unsafe path")?)?;
-                no_replace(&join(&root, &now), &join(&root, &dst))?;
-                con.execute("UPDATE reencodes SET status='undone' WHERE dst=?1", [&dst])?;
-            }
-        }
         con.execute("UPDATE runs SET mode='undo', seconds=0 WHERE id=?1", [run.id])?;
         self.go(con, run.id, "running")
     }
@@ -383,6 +370,9 @@ fn work(con: &Connection, root: &Path, run: i64, shared: &Shared, pace: f64) -> 
     let (mode, mut spent): (String, f64) =
         con.query_row("SELECT mode,seconds FROM runs WHERE id=?1", [run], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let back = mode == "undo";
+    if back {
+        restore_retired(con, root, run)?;
+    }
     let order = if back { "DESC" } else { "ASC" };
     // One step at a time from the database, so a long list is not held in memory.
     let mut next = con.prepare(&format!(
@@ -537,6 +527,24 @@ fn retired(con: &Connection, root: &Path, dst: &[u8]) -> Result<Option<Vec<u8>>>
         .optional()?;
     let bin = db::folders(con)?.1;
     Ok(src.map(|s| [&bin[..], b"/", &s].concat()).filter(|p| fs::symlink_metadata(join(root, p)).is_ok()))
+}
+
+/// Encoded originals have moved on to the deleted folder: bring them back before undoing the
+/// moves. Safe to run again after a stop or a failure.
+fn restore_retired(con: &Connection, root: &Path, run: i64) -> Result<()> {
+    let mut q = con.prepare("SELECT dst FROM steps WHERE run=?1 AND done=1")?;
+    let moved: Vec<Vec<u8>> = q.query_map([run], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    for dst in moved {
+        if let Some(now) = retired(con, root, &dst)? {
+            if let Some(folder) = executor::link_above(root, &now).or_else(|| executor::link_above(root, &dst)) {
+                return Err(format!("A link is in the way: {}", name(folder)).into());
+            }
+            make_folders(join(root, &dst).parent().ok_or("Unsafe path")?)?;
+            no_replace(&join(root, &now), &join(root, &dst))?;
+            con.execute("UPDATE reencodes SET status='undone' WHERE dst=?1", [&dst])?;
+        }
+    }
+    Ok(())
 }
 
 /// Every move is where the list says it is, and files are the size and age indexed.

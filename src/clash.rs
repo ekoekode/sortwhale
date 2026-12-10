@@ -106,14 +106,14 @@ impl Model<'_> {
     pub(crate) fn weigh_clash(&self, new: &[Hit], old: &HashMap<i64, (Vec<u8>, bool)>) -> Result<Found> {
         // the ones this change brought there; one already in place is left alone
         let came: Vec<&Hit> = new.iter().filter(|h| old.get(&h.0).is_some_and(|was| *was != (h.1.clone(), h.2))).collect();
-        let settled: HashSet<Vec<u8>> = new.iter().filter(|h| !came.iter().any(|c| c.0 == h.0)).map(|h| h.1.to_ascii_lowercase()).collect();
-        let mut met: HashSet<Vec<u8>> = HashSet::new();
+        let settled: HashSet<String> = new.iter().filter(|h| !came.iter().any(|c| c.0 == h.0)).map(|h| name(&h.1).to_lowercase()).collect();
+        let mut met: HashSet<String> = HashSet::new();
         let movers: Vec<&Hit> = came
             .iter()
             .copied()
             // where two arrive at an empty place, the first keeps the name
             .filter(|h| {
-                let key = h.1.to_ascii_lowercase();
+                let key = name(&h.1).to_lowercase(); // as the tree folds names, accents too
                 settled.contains(&key) || !met.insert(key)
             })
             .collect();

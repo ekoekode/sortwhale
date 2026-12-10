@@ -211,10 +211,10 @@ function preparing(info) {
 }
 
 // Questions that only read: while one is on its way, asking it again shares the answer.
-const READS = new Set(["summary", "tool_tree", "index", "list", "moves", "years", "media_summary", "recode_list", "branches", "deletions", "project_dates", "protected", "spare", "keeper_rules", "rules_preview", "like_preview", "only_here", "leftovers", "folder_sets", "duplicates", "conflicts", "folders", "projects", "search", "tags", "info", "history", "changes", "tiers", "pile", "diff", "compare"]);
+const READS = new Set(["summary", "tool_tree", "index", "list", "moves", "years", "media_summary", "recode_list", "branches", "deletions", "project_dates", "protected", "spare", "keeper_rules", "rules_preview", "like_preview", "only_here", "leftovers", "folder_sets", "duplicates", "conflicts", "folders", "projects", "search", "tags", "info", "history", "changes", "tiers", "pile", "diff", "compare", "sides", "stats", "tool", "tool_media", "tool_moves", "tool_projects", "lit"]);
 const flying = new Map();
 function call(route, args = {}) {
-  if (!READS.has(route)) return ask1(route, args);
+  if (!READS.has(route) || args.action) return ask1(route, args); // a branch action changes things
   const key = route + " " + JSON.stringify(args);
   if (!flying.has(key)) flying.set(key, ask1(route, args).finally(() => flying.delete(key)));
   return flying.get(key);
@@ -279,7 +279,7 @@ async function ask1(route, args = {}) {
         await new Promise(go => setTimeout(go, 1500));
         continue;
       }
-      if (!r.ok && /^(Starting|Backing up|Opening the index|Updating the tables|Rebuilding the folder tree|Counting files|Reading years|Looking for hardware|Getting ready)/.test(out?.error || "")) {
+      if (!r.ok && /^(Starting|Backing up|Opening the index|Updating the tables|Rebuilding the folder tree|Counting files|Reading years|Looking for hardware|Building new lookups|Getting ready)/.test(out?.error || "")) {
         $("preparing") && ($("preparing").querySelector(".pnow").textContent = out.error);
         await new Promise(go => setTimeout(go, 1500));
         continue;

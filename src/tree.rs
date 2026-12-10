@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS vd (
   candidate INTEGER DEFAULT 0, verified INTEGER DEFAULT 0, private INTEGER DEFAULT 0,
   conflict INTEGER DEFAULT 0, dsize INTEGER DEFAULT 0, dupsize INTEGER DEFAULT 0, UNIQUE (side, path));
 ";
-const INDEXES: [(&str, &str); 10] = [
+const INDEXES: [(&str, &str); 11] = [
+    ("eff_dele", "eff(dele) WHERE dele=1"),
     ("eff_conflict", "eff(conflict) WHERE conflict=1"),
     ("vd_path", "vd(side, path)"),
     ("eff_rec", "eff(rec) WHERE rec IS NOT NULL"), // the sidebar counts re-encodes on every refresh

@@ -515,10 +515,9 @@ pub fn rename_skipped(model: &Model) -> Result<Value> {
     let disk = root(con).ok();
     let sorted_into_waiting = below(&db::recode_folder(con)?).0;
     let mut used: HashSet<Vec<u8>> = moves.iter().map(|m| lower(&m.dst)).collect();
-    let mut q = con.prepare("SELECT path FROM nodes WHERE present=1")?;
-    for path in q.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
-        used.insert(lower(&path?));
-    }
+    // names already indexed, read only for the folders something is renamed into
+    let mut indexed: HashMap<Vec<u8>, HashSet<Vec<u8>>> = HashMap::new();
+    let mut beside = con.prepare("SELECT c.name FROM nodes p JOIN nodes c ON c.parent_id=p.id WHERE p.path=?1 AND c.present=1")?;
     let mut node = con.prepare("SELECT id FROM nodes WHERE present=1 AND path=?1")?;
     let mut edits = Vec::new();
     for s in skipped.iter().filter(|s| s.renamable) {
@@ -526,9 +525,14 @@ pub fn rename_skipped(model: &Model) -> Result<Value> {
         let at = m.dst.iter().rposition(|&c| c == b'/').map_or(0, |i| i + 1);
         let (folder, leaf) = m.dst.split_at(at);
         let dot = leaf.iter().rposition(|&c| c == b'.').filter(|&i| i > 0 && !m.dir).unwrap_or(leaf.len());
+        let parent = folder.strip_suffix(b"/").unwrap_or(folder);
+        if !indexed.contains_key(parent) {
+            let names = beside.query_map([parent], |r| r.get::<_, Vec<u8>>(0))?.map(|n| n.map(|n| lower(&n))).collect::<rusqlite::Result<_>>()?;
+            indexed.insert(parent.to_vec(), names);
+        }
         for n in 2.. {
             let fresh = [folder, &leaf[..dot], format!(" ({n})").as_bytes(), &leaf[dot..]].concat();
-            if used.contains(&lower(&fresh)) || disk.as_ref().is_some_and(|r| present(&join(r, &fresh))) {
+            if indexed[parent].contains(&lower(&fresh[folder.len()..])) || used.contains(&lower(&fresh)) || disk.as_ref().is_some_and(|r| present(&join(r, &fresh))) {
                 continue;
             }
             used.insert(lower(&fresh));
