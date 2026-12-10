@@ -39,7 +39,8 @@ CREATE TABLE IF NOT EXISTS regen (node_id INTEGER PRIMARY KEY); -- what to throw
 -- folders and projects that repeat each other; set 0 in `covered` is the inside of a package
 -- folders no bulk action or suggestion may mark anything in
 CREATE TABLE IF NOT EXISTS protected (node_id INTEGER PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS folder_sets (id INTEGER PRIMARY KEY, kind TEXT, bytes INTEGER);
+CREATE TABLE IF NOT EXISTS folder_sets (id INTEGER PRIMARY KEY, kind TEXT, bytes INTEGER,
+  share INTEGER, camera INTEGER); -- for a part match: percent found elsewhere, and under the same names
 CREATE TABLE IF NOT EXISTS folder_members (set_id INTEGER, node_id INTEGER, role TEXT, files INTEGER,
   size INTEGER, newest REAL, blocked TEXT, PRIMARY KEY (set_id, node_id));
 CREATE INDEX IF NOT EXISTS folder_members_node ON folder_members(node_id);
@@ -103,5 +104,10 @@ pub fn connect(path: &Path) -> Result<Connection> {
     if !con.prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name='stale'")?.exists([])? {
         con.execute("ALTER TABLE tasks ADD COLUMN stale INTEGER NOT NULL DEFAULT 0", [])?;
     }
+    // the scan a file first turned up in; empty for what was there at the first one
+    if !con.prepare("SELECT 1 FROM pragma_table_info('nodes') WHERE name='first_scan'")?.exists([])? {
+        con.execute("ALTER TABLE nodes ADD COLUMN first_scan INTEGER", [])?;
+    }
+    con.execute("CREATE INDEX IF NOT EXISTS nodes_first ON nodes(first_scan) WHERE first_scan IS NOT NULL", [])?;
     Ok(con)
 }

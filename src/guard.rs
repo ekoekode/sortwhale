@@ -57,7 +57,7 @@ impl Model<'_> {
     }
 
     pub fn protected_paths(&self) -> Result<Vec<Vec<u8>>> {
-        self.paths("SELECT n.path FROM protected p JOIN nodes n ON n.id=p.node_id WHERE n.present=1 ORDER BY n.path", [])
+        self.paths("SELECT n.path FROM protected p CROSS JOIN nodes n ON n.id=p.node_id WHERE n.present=1 ORDER BY n.path", [])
     }
 
     pub fn guard(&self) -> Result<Guard> {
@@ -148,7 +148,7 @@ impl Model<'_> {
     /// left because something holds them.
     fn spare(&self) -> Result<(Vec<(i64, i64, i64)>, usize)> {
         let guard = self.guard()?;
-        let used = self.paths("SELECT DISTINCT n.path FROM refs r JOIN nodes n ON n.id=r.node_id ORDER BY n.path", [])?;
+        let used = self.paths("SELECT DISTINCT n.path FROM refs r CROSS JOIN nodes n ON n.id=r.node_id ORDER BY n.path", [])?;
         let decided: HashSet<i64> = self
             .rows(self.open_line()?)?
             .into_iter()

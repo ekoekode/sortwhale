@@ -37,13 +37,84 @@ fn is_backup(list: &[Folder], children: &[usize]) -> bool {
     let names: HashSet<String> = children.iter().map(|&i| text(&list[i].name).to_lowercase()).collect();
     let has = |n: &str| names.contains(n);
     let mac = has("users") && ["system", "applications", "library"].iter().any(|n| has(n));
-    let windows = has("windows") && (has("users") || has("program files"));
     let home = has("desktop") && has("documents") && has("downloads");
-    mac || windows || home || has("backups.backupdb")
+    is_system_disk(list, children) || mac || home || has("backups.backupdb")
+}
+
+/// A copy of a whole system disk (Mac, Windows or Linux), not only someone's home folder.
+fn is_system_disk(list: &[Folder], children: &[usize]) -> bool {
+    let names: HashSet<String> = children.iter().map(|&i| text(&list[i].name).to_lowercase()).collect();
+    let has = |n: &str| names.contains(n);
+    let mac = has("users") && has("library") && (has("system") || has("applications"));
+    let windows = has("windows") && (has("users") || has("program files"));
+    let linux = has("etc") && has("usr") && (has("var") || has("home"));
+    mac || windows || linux
+}
+
+/// Things people made that applications keep among their own files.
+const KEEP: &[&str] = &["fonts", "mobilesync", "mail", "messages", "keychains", "mobile documents", "cloudstorage",
+    "containers", "group containers", "autosave information", "addressbook", "calendars", "safari", "presets", "lut",
+    "luts", "plug-ins", "audio", "motion templates", "templates", "auto-save", "adobe premiere pro auto-save",
+    "resolve project library", "resolve disk database", "outlook", "thunderbird", "firefox", "chrome"];
+
+/// Files and folders that belong to an operating system or its programs. `dirs` and `name` are
+/// lowercased and relative to the backup; `disk` says the backup is a whole system disk.
+fn system_rules(dirs: &[&str], name: &str, disk: bool, project: bool) -> Option<(&'static str, &'static str)> {
+    const REVIEW: (&str, &str) = ("user_file", "app data that may be your own work: review carefully");
+    // inside someone's home folder, wherever that sits in the backup
+    let home = if matches!(dirs.first(), Some(&("users" | "home" | "documents and settings"))) {
+        dirs.get(2..).unwrap_or_default()
+    } else {
+        dirs
+    };
+    if dirs.iter().any(|d| matches!(*d, ".trash" | ".trashes" | "$recycle.bin")) {
+        return Some(("junk", "in the trash of a backed up computer"));
+    }
+    if dirs.contains(&".cache") {
+        return Some(("cache", "cache folder in a backup"));
+    }
+    let data = matches!(home.first(), Some(&("library" | "appdata" | "application data" | "local settings")))
+        || (disk && dirs.first() == Some(&"programdata"));
+    if data {
+        return Some(if project || dirs.iter().any(|d| KEEP.contains(d)) {
+            REVIEW
+        } else if dirs.iter().any(|d| matches!(*d, "cache" | "caches" | "logs" | "temp")) {
+            ("cache", "cache or log in a backup")
+        } else {
+            ("application", "application support files in a backup")
+        });
+    }
+    if home.first() == Some(&"applications") {
+        return Some(("application", "installed application in a backup"));
+    }
+    if home.is_empty() && name.starts_with("ntuser.") {
+        return Some(("system", "Windows user settings file"));
+    }
+    if !disk {
+        return None; // names like bin, var or system only mean this on a system disk
+    }
+    let Some(&top) = dirs.first() else {
+        return matches!(name, "pagefile.sys" | "hiberfil.sys" | "swapfile.sys" | "bootmgr")
+            .then_some(("system", "operating system file in a backup"));
+    };
+    match top {
+        "windows" | "windows.old" | "$windows.~bt" | "$winreagent" | "system volume information" | "recovery"
+        | "perflogs" | "boot" | "system" | "private" | "usr" | "bin" | "sbin" | "lib" | "lib32" | "lib64" | "cores"
+        | "dev" | "proc" | "run" | "sys" | "tmp" | "lost+found" | ".spotlight-v100" | ".fseventsd"
+        | ".documentrevisions-v100" | ".temporaryitems" | ".mobilebackups" | ".vol" => {
+            Some(("system", "operating system folder in a backup"))
+        }
+        "program files" | "program files (x86)" | "opt" | "msocache" => {
+            Some(("application", "installed application in a backup"))
+        }
+        // Linux keeps settings, websites and databases here
+        "etc" | "var" => Some(("user_file", "settings and server data in a backup: review carefully")),
+        _ => None,
+    }
 }
 
 /// parts: lowercased path components; backup: those below a backup root.
-fn classify(parts: &[&str], backup: Option<&[&str]>, rules: &Rules) -> Option<(&'static str, &'static str)> {
+fn classify(parts: &[&str], backup: Option<&[&str]>, disk: bool, rules: &Rules) -> Option<(&'static str, &'static str)> {
     let (name, above) = parts.split_last()?;
     if rules.has("sys_names", name) || (rules.on("sys_appledouble") && name.starts_with("._")) {
         return Some(("junk", "operating system metadata file"));
@@ -73,24 +144,21 @@ fn classify(parts: &[&str], backup: Option<&[&str]>, rules: &Rules) -> Option<(&
     if !rules.on("backup_system") {
         return None;
     }
-    match inside[0] {
-        "windows" | "system" => Some(("system", "operating system folder in a backup")),
-        "applications" | "program files" | "program files (x86)" => {
-            Some(("application", "installed application in a backup"))
-        }
-        _ => None,
-    }
+    system_rules(dirs, name, disk, rules.project_type(&ext(name)).is_some())
 }
 
 pub fn find_candidates(con: &Connection) -> Result<()> {
     let rules = Rules::load(con)?;
     let (list, kids) = folders(con)?;
-    let mut backups: Vec<String> = list
+    let mut backups: Vec<(String, bool)> = list
         .iter()
-        .filter(|f| rules.on("backup_detect") && kids.get(&f.id).is_some_and(|k| is_backup(&list, k)))
-        .map(|f| text(&f.path))
+        .filter_map(|f| {
+            let k = kids.get(&f.id).filter(|k| rules.on("backup_detect") && is_backup(&list, k))?;
+            Some((text(&f.path), is_system_disk(&list, k)))
+        })
         .collect();
-    backups.sort_by_key(String::len); // outermost first
+    // whole system disks before anything around them (a Time Machine folder), then outermost first
+    backups.sort_by_key(|(path, disk)| (!disk, path.len()));
     let t = con.unchecked_transaction()?;
     t.execute("DELETE FROM candidates WHERE category!='regen'", [])?;
     {
@@ -102,12 +170,12 @@ pub fn find_candidates(con: &Connection) -> Result<()> {
             let path = text(&path);
             let lower = path.to_lowercase();
             let parts: Vec<&str> = lower.split('/').collect();
-            let root = backups.iter().find(|b| {
+            let root = backups.iter().find(|(b, _)| {
                 b.is_empty() || path.strip_prefix(b.as_str()).is_some_and(|rest| rest.starts_with('/'))
             });
             // a backup root is that many components deep
-            let inside = root.map(|b| &parts[if b.is_empty() { 0 } else { b.split('/').count() }..]);
-            if let Some((category, reason)) = classify(&parts, inside, &rules) {
+            let inside = root.map(|(b, _)| &parts[if b.is_empty() { 0 } else { b.split('/').count() }..]);
+            if let Some((category, reason)) = classify(&parts, inside, root.is_some_and(|r| r.1), &rules) {
                 put.execute(params![id, category, reason])?;
             }
         }

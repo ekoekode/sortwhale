@@ -9,6 +9,9 @@ renames you can undo. A single Rust program in a Docker container, with a web pa
 - Likely duplicates found by sampling, with a full comparison on request
 - Identical, contained and repeated folders and projects decided as one item
 - Protected folders, and one button to mark everything that can be made again
+- Keeper rules with a preview, and "do the same" for other sets between the same folders
+- Folders that are mostly (90% or more) somewhere else, with what is only in them
+- Leftovers: empty folders and files, "name copy" twins, and what is new since the last scan
 - Premiere (`.prproj`) and Final Cut XML (`.fcpxml`) projects read, so moves do not silently
   break media links
 - Plans and branches: try layouts side by side without touching a file

@@ -160,7 +160,7 @@ fn tools() -> Value {
         { "name": "app",
           "description": "The app's own read requests, with its caching. route is one of: years, media_summary (codecs, bit depths and counts found), recode_list (profile, offset: files marked for re-encoding), list (side, path, \
               depth, needle, branch), search (side, path, filter {q, type, year, min, codec, dmin, dmax (bit depth), bmin, bmax (bit rate, kbps), from, to (modified dates), cfrom, cto (created dates), height}, branch), info (id), tags, moves (q, state, reason, \
-              sort), projects, folders, deletions, duplicates (sort, within, page), protected, spare (what can be made again), folder_sets (offset, under, min, sort=space: folders and projects that repeat each other), diff, tiers, pile, conflicts, \
+              sort), projects, folders, deletions, duplicates (sort, within, page), protected, spare (what can be made again), keeper_rules, rules_preview (rules), only_here (id of a partial set), leftovers (part: new, folders, files, twins), folder_sets (offset, under, min, sort=space: folders and projects that repeat each other), diff, tiers, pile, conflicts, \
               history, changes (id), branches (every plan and branch with its change count), branch_changes (name), \
               compare, index (state of the indexing tasks, totals and rules). args holds that request's arguments, \
               as the app's pages send them.",

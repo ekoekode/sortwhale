@@ -36,7 +36,7 @@ function editable(path, id) {
 // Your decision, shown the same way in every list: green yes, red delete, faded no.
 const decidedClass = mark => mark === "1" ? " st-del" : mark === "0" ? " st-ok" : "";
 const keptChip = mark => mark === "0" ? chip("✓ kept", COLORS.verified) : null;
-const reviewTabs = () => h("div", { class: "bar" }, h("div", { class: "seg" }, ...[["moves", "Moves"], ["deletions", "Deletes"], ["duplicates", "Duplicates"], ["projects", "Projects"], ["recode", "Re-encode"]]
+const reviewTabs = () => h("div", { class: "bar" }, h("div", { class: "seg" }, ...[["moves", "Moves"], ["deletions", "Deletes"], ["duplicates", "Duplicates"], ["leftovers", "Leftovers"], ["projects", "Projects"], ["recode", "Re-encode"]]
   .map(([v, t]) => h("button", { class: v === view ? "on" : null, onclick: () => go(v) }, t))),
   h("label", { class: "todo" }, h("input", { type: "checkbox", checked: todoOnly ? "" : null, onchange: ev => {
     todoOnly = ev.target.checked; pref("todo", todoOnly ? "1" : ""); clearSelection(); show();

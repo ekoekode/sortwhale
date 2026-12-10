@@ -90,8 +90,9 @@ fn upsert(con: &Connection, scan: i64, parent: Option<i64>, path: &[u8], name: &
         .optional()?;
     let Some((id, same)) = old else {
         con.prepare_cached(
-            "INSERT INTO nodes(parent_id,path,name,kind,size,mtime_ns,dev,inode,seen_scan,born)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            "INSERT INTO nodes(parent_id,path,name,kind,size,mtime_ns,dev,inode,seen_scan,born,first_scan)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,
+               CASE WHEN EXISTS(SELECT 1 FROM scans WHERE finished IS NOT NULL) THEN ?9 END)",
         )?
         .execute(params![parent, path, name, kind, size, mtime, dev, ino, scan, born])?;
         return Ok(con.last_insert_rowid());

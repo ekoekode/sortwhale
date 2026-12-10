@@ -9,7 +9,7 @@ use crate::plan::{check_dest_in, edit, enc, Applied, Edit, Model};
 use crate::{db, Result};
 
 pub fn changes(route: &str, a: &Value) -> bool {
-    matches!(route, "edit" | "flip" | "keep_only" | "keep_folder" | "keep_set" | "protect" | "mark_spare" | "suggest_all" | "confirm_deletes")
+    matches!(route, "edit" | "flip" | "keep_only" | "keep_folder" | "keep_set" | "protect" | "mark_spare" | "mark_leftovers" | "rules_save" | "rules_run" | "like_apply" | "suggest_all" | "confirm_deletes")
         || (route == "branches" && !text(a, "action").is_empty())
 }
 
@@ -72,6 +72,13 @@ pub fn answer(model: &Model, route: &str, a: &Value) -> Result<Value> {
             Ok(applied(model.protect(id, flag(&a["on"]))?))
         }
         "mark_spare" => Ok(applied(model.mark_spare()?)),
+        "mark_leftovers" => Ok(applied(model.mark_leftovers(text(a, "part"))?)),
+        "rules_save" => {
+            model.save_keeper_rules(&a["rules"])?;
+            Ok(json!({}))
+        }
+        "rules_run" => Ok(applied(model.run_rules()?)),
+        "like_apply" => Ok(applied(model.like_apply(number(&a["id"]).ok_or("No such change")?)?)),
         "suggest_all" => Ok(applied(model.apply_suggestions()?)),
         "confirm_deletes" => Ok(applied(model.confirm_deletes(flag(&a["dry"]))?)),
         "branches" => branches(model, a),

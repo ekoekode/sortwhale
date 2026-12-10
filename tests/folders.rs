@@ -306,3 +306,117 @@ fn everything_that_can_be_made_again_in_one_step() {
     assert!(s.marked("Lib.fcpbundle/E/Render Files") && s.marked("job/clip.pek") && !s.marked("job/keep.pek"));
     assert!(!s.marked("Lib.fcpbundle/E/Original Media/c.mov"));
 }
+
+#[test]
+fn keeper_rules_preview_then_mark_untouched_sets_only() {
+    let s = site("rules", &[
+        ("Library/a.mov", "alpha-1"), ("Dump/one/a.mov", "alpha-1"),
+        ("Library/b.mov", "bravo-22"), ("Dump/two/b.mov", "bravo-22"),
+        ("Library/c.mov", "charlie-333"), ("Dump/three/c.mov", "charlie-333"),
+    ]);
+    let m = s.model();
+    m.apply("user", "t", &[edit(s.node("Library/c.mov"), "delete", Some("1"))]).unwrap();
+    let rules = serde_json::json!([{ "kind": "folder", "folder": "Library" }]);
+    let found = m.preview_rules(&rules).unwrap();
+    assert_eq!((found["marks"].as_i64(), found["rules"][0]["sets"].as_i64()), (Some(2), Some(2)), "{found}");
+    assert!(!s.marked("Dump/one/a.mov"), "a preview marks nothing");
+    m.save_keeper_rules(&rules).unwrap();
+    m.run_rules().unwrap();
+    assert!(s.marked("Dump/one/a.mov") && s.marked("Dump/two/b.mov"));
+    assert!(!s.marked("Dump/three/c.mov") && !s.marked("Library/a.mov"), "the decided set is left");
+    assert!(m.save_keeper_rules(&serde_json::json!([{ "kind": "folder" }])).is_err());
+}
+
+#[test]
+fn the_same_choice_is_offered_for_the_rest_of_the_folder() {
+    let s = site("like", &[
+        ("keep/a.mov", "alpha-1"), ("keep/b.mov", "bravo-22"), ("keep/c.mov", "charlie-333"), ("keep/own.mov", "only-in-keep-9999"),
+        ("dump/a.mov", "alpha-1"), ("dump/b.mov", "bravo-22"), ("dump/c.mov", "charlie-333"), ("dump/own.mov", "only-in-dump-88"),
+    ]);
+    let m = s.model();
+    let (edits, _) = m.keep_only(s.node("keep/a.mov")).unwrap();
+    let change = m.apply("user", "keep", &edits).unwrap().change_set.unwrap();
+    let found = m.like_preview(change).unwrap();
+    assert_eq!(found["sets"], 2, "{found}");
+    assert!(!s.marked("dump/b.mov"));
+    m.like_apply(change).unwrap();
+    assert!(s.marked("dump/b.mov") && s.marked("dump/c.mov") && !s.marked("keep/b.mov") && !s.marked("dump/own.mov"));
+}
+
+#[test]
+fn a_folder_mostly_elsewhere_is_shown_and_never_thrown_out() {
+    let mut files = Vec::new();
+    for n in 0..20 {
+        let text = format!("clip number {n:02} {}", "x".repeat(200 + n));
+        files.push((format!("Library/card/A{n:02}.mov"), text.clone()));
+        files.push((format!("Dump/A{n:02}.mov"), text));
+    }
+    files.push(("Dump/only.txt".into(), "just here".into()));
+    files.push(("Library/card/more.mov".into(), "library has more".into()));
+    let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let s = site("partial", &files);
+    let found = s.model().folder_sets(0, b"", false, 0, false).unwrap();
+    let set = &found["sets"][0];
+    assert_eq!((set["kind"].as_str(), set["camera"].as_bool()), (Some("partial"), Some(true)), "{found}");
+    assert!(set["share"].as_i64().unwrap() >= 90 && set["share"].as_i64().unwrap() < 100);
+    let only = s.model().only_here(set["id"].as_i64().unwrap()).unwrap();
+    assert!(only.to_string().contains("only.txt"), "{only}");
+    assert!(s.keep("Dump", "Library/card").unwrap_err().contains("nowhere else"));
+    s.model().apply_suggestions().unwrap();
+    assert!(!s.marked("Dump"));
+}
+
+#[test]
+fn leftovers_and_what_is_new() {
+    let s = site("left", &[
+        ("job/clip.mov", "footage-1234"), ("job/clip (1).mov", "footage-1234"), ("job/clip copy 2.mov", "footage-1234"),
+        ("job/notes (final).txt", "not a twin"), ("job/empty.txt", ""), ("job/.DS_Store", "x"),
+    ]);
+    fs::create_dir_all(s.root.join("nothing/deeper")).unwrap();
+    s.index();
+    let m = s.model();
+    assert_eq!(m.new_files().unwrap()["total"], 0, "everything at the first scan is old");
+    let paths = |part: &str| -> Vec<String> {
+        s.model().leftovers(part).unwrap()["rows"].as_array().unwrap().iter().map(|r| r["path"].as_str().unwrap().into()).collect()
+    };
+    assert_eq!(paths("folders"), list(&["nothing"]));
+    assert_eq!(paths("files"), list(&["job/empty.txt"]));
+    assert_eq!(paths("twins").len(), 2, "{:?}", paths("twins"));
+    m.mark_leftovers("twins").unwrap();
+    assert!(s.marked("job/clip (1).mov") && !s.marked("job/clip.mov"));
+    fs::write(s.root.join("job/again.mov"), "footage-1234").unwrap();
+    s.index();
+    let new = s.model().new_files().unwrap();
+    assert_eq!((new["total"].as_i64(), new["known"].as_i64()), (Some(1), Some(1)), "{new}");
+}
+
+#[test]
+fn an_empty_folder_marked_is_moved_by_apply() {
+    let s = site("empty-apply", &[("job/clip.mov", "footage-1234")]);
+    fs::create_dir_all(s.root.join("nothing")).unwrap();
+    s.index();
+    s.model().mark_leftovers("folders").unwrap();
+    let plan = sortwhale::executor::operations(&s.model()).unwrap();
+    assert!(plan.0.iter().any(|m| m.src == b"nothing" && m.dir && m.trash), "{plan:?}");
+}
+
+#[test]
+fn one_choice_covers_the_other_contained_folders() {
+    let mut files = Vec::new();
+    for (day, text) in [("d1", "alpha"), ("d2", "bravo"), ("d3", "charlie")] {
+        for n in ["a", "b"] {
+            files.push((format!("dump/{day}/{n}.mov"), format!("{text}-{n}-{day}{day}")));
+            files.push((format!("lib/{day}x/{n}.mov"), format!("{text}-{n}-{day}{day}")));
+        }
+        files.push((format!("lib/{day}x/extra.mov"), format!("library only {text}")));
+    }
+    files.push(("dump/note.txt".into(), "x".repeat(400)));
+    let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let s = site("contained-like", &files);
+    let m = s.model();
+    let edits = m.keep_set(s.set_of("dump/d1"), s.node("lib/d1x")).unwrap();
+    let change = m.apply("user", "keep", &edits).unwrap().change_set.unwrap();
+    assert_eq!(m.like_preview(change).unwrap()["sets"], 2);
+    m.like_apply(change).unwrap();
+    assert!(s.marked("dump/d2") && s.marked("dump/d3") && !s.marked("lib/d2x"));
+}

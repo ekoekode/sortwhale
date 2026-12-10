@@ -58,7 +58,7 @@ impl Rules {
             switch("backup_downloads", "backups", "candidates", "Downloads folders in a backup"),
             list("installer_ext", "backups", "candidates", "Installers", &[".dmg", ".pkg", ".msi", ".exe", ".iso"]),
             switch("backup_caches", "backups", "candidates", "Cache folders in a backup"),
-            switch("backup_system", "backups", "candidates", "System and applications in a backup"),
+            switch("backup_system", "backups", "candidates", "System, applications and app data in a backup"),
             switch("dup_candidates", "duplicates", "candidates", "Identical copies"),
             switch("unused", "duplicates", "candidates", "Footage no project uses"),
             kind("type_premiere", "Premiere", Some("premiere"), &[".prproj"]),

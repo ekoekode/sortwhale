@@ -310,8 +310,75 @@ impl Tree {
     }
 }
 
+const MOST_MISSING: i64 = 10; // percent: a part match is at least 90% found elsewhere
+
+/// The folder elsewhere that holds nearly all of this one: (folder, percent, same file names).
+fn part(tree: &Tree, folder: u32) -> Option<(u32, i64, bool)> {
+    let d = tree.node(folder);
+    let allowed = d.bytes / 100 * MOST_MISSING;
+    let mut files: Vec<&Node> = tree.within(folder).filter(|f| f.kind != 0 && !f.ignored && f.size > 0).collect();
+    let away = |f: &Node| {
+        f.key != UNIQUE && f.key != 0 && tree.places[f.key as usize].iter().any(|&p| p < d.pre || p >= d.end)
+    };
+    let mut missing = 0;
+    files.retain(|f| {
+        let found = away(f);
+        if !found {
+            missing += f.size;
+        }
+        found
+    });
+    if missing > allowed || files.is_empty() {
+        return None;
+    }
+    files.sort_by_key(|f| std::cmp::Reverse(f.size));
+    let mut tried: HashSet<u32> = HashSet::new();
+    for f in files.iter().take(8) {
+        for &place in tree.places[f.key as usize].iter().filter(|&&p| p < d.pre || p >= d.end).take(4) {
+            let mut up = tree.node(tree.order[place as usize]).parent;
+            while up != NONE {
+                let a = tree.node(up);
+                if a.parent == NONE || (a.pre <= d.pre && d.pre < a.end) || !tried.insert(up) {
+                    break;
+                }
+                up = a.parent;
+            }
+        }
+    }
+    let mut candidates: Vec<u32> = tried.into_iter().filter(|&c| !tree.node(c).boxed && !tree.node(c).ignored).collect();
+    // smallest first, and of equals the one deepest in
+    candidates.sort_by_key(|&c| (tree.node(c).files, std::cmp::Reverse(tree.node(c).pre)));
+    'next: for other in candidates {
+        let mut lost = missing;
+        for f in &files {
+            if !tree.has(other, f.key) {
+                lost += f.size;
+                if lost > allowed {
+                    continue 'next;
+                }
+            }
+        }
+        // are they there under the same names, as a card imported twice would be?
+        let a = tree.node(other);
+        let (mut named, mut found) = (0, 0);
+        for f in files.iter().filter(|f| tree.has(other, f.key)).take(200) {
+            found += 1;
+            let places = &tree.places[f.key as usize];
+            let from = places.partition_point(|&p| p < a.pre);
+            named += usize::from(
+                places[from..].iter().take_while(|&&p| p < a.end).any(|&p| tree.node(tree.order[p as usize]).name == f.name),
+            );
+        }
+        let share = ((d.bytes - lost) * 100 / d.bytes.max(1)).min(if lost > 0 { 99 } else { 100 });
+        return Some((other, share, found > 1 && named * 10 >= found * 9));
+    }
+    None
+}
+
 struct Found {
     kind: &'static str,
+    share: i64,
+    camera: bool,
     bytes: i64,
     members: Vec<(u32, &'static str)>,
 }
@@ -362,7 +429,7 @@ fn search(tree: &Tree) -> Vec<Found> {
         claimed.extend(&live);
         shadowed.extend(&live[1..]);
         let bytes = tree.node(live[0]).bytes * (live.len() as i64 - 1);
-        found.push(Found { kind: "identical", bytes, members: live.into_iter().map(|i| (i, "copy")).collect() });
+        found.push(Found { kind: "identical", share: 100, camera: false, bytes, members: live.into_iter().map(|i| (i, "copy")).collect() });
     }
     // folders that hold nothing but a folder already listed
     let mut wraps: HashSet<u32> = HashSet::new();
@@ -407,15 +474,48 @@ fn search(tree: &Tree) -> Vec<Found> {
         let mine: HashSet<u32> = keys.iter().copied().collect();
         if a.complete && theirs.iter().all(|k| mine.contains(k)) && tree.unit(other) {
             claimed.insert(other);
-            found.push(Found { kind: "same", bytes: n.bytes.min(a.bytes), members: vec![(i, "copy"), (other, "copy")] });
+            found.push(Found { kind: "same", share: 100, camera: false, bytes: n.bytes.min(a.bytes), members: vec![(i, "copy"), (other, "copy")] });
         } else {
-            found.push(Found { kind: "contained", bytes: n.bytes, members: vec![(i, "inside"), (other, "holder")] });
+            found.push(Found { kind: "contained", share: 100, camera: false, bytes: n.bytes, members: vec![(i, "inside"), (other, "holder")] });
         }
         claimed.insert(i);
         place = n.end as usize;
     }
-    // projects with the same originals
+    // nearly all of a folder somewhere else: shown, never thrown out whole
     let listed: HashSet<u32> = found.iter().flat_map(|f| f.members.iter().filter(|m| m.1 != "holder").map(|m| m.0)).collect();
+    let mut near: Vec<(u32, u32)> = Vec::new(); // (folder, where nearly all of it is)
+    let around = |outer: u32, inner: u32| {
+        let (o, i) = (tree.node(outer), tree.node(inner));
+        o.pre <= i.pre && i.pre < o.end
+    };
+    let mut place = 0;
+    while place < tree.order.len() {
+        let i = tree.order[place];
+        let n = tree.node(i);
+        if listed.contains(&i) {
+            place = n.end as usize;
+            continue;
+        }
+        place += 1;
+        if !tree.unit(i) || n.files < 5 || wraps.contains(&i) {
+            continue;
+        }
+        let Some((other, share, camera)) = part(tree, i) else { continue };
+        // the same pair, seen from the other side
+        if near.iter().any(|&(a, b)| (around(other, a) || around(a, other)) && (around(i, b) || around(b, i))) {
+            continue;
+        }
+        near.push((i, other));
+        let bytes = n.bytes / 100 * share;
+        found.push(Found { kind: "partial", share, camera, bytes, members: vec![(i, "inside"), (other, "holder")] });
+        place = n.end as usize;
+    }
+    // projects with the same originals
+    let listed: HashSet<u32> = found
+        .iter()
+        .filter(|f| f.kind != "partial")
+        .flat_map(|f| f.members.iter().filter(|m| m.1 != "holder").map(|m| m.0))
+        .collect();
     let mut media: HashMap<Vec<u32>, Vec<u32>> = HashMap::new();
     for &i in &tree.order {
         let n = tree.node(i);
@@ -457,7 +557,7 @@ fn search(tree: &Tree) -> Vec<Found> {
     for group in media {
         let total: i64 = group.iter().map(|&i| tree.node(i).bytes).sum();
         let largest = group.iter().map(|&i| tree.node(i).bytes).max().unwrap_or(0);
-        found.push(Found { kind: "media", bytes: total - largest, members: group.into_iter().map(|i| (i, "copy")).collect() });
+        found.push(Found { kind: "media", share: 100, camera: false, bytes: total - largest, members: group.into_iter().map(|i| (i, "copy")).collect() });
     }
     found
 }
@@ -491,7 +591,10 @@ pub fn find(con: &Connection, root: &Path) -> Result<()> {
                     .sum();
                 bytes = (bytes - shared).max(0);
             }
-            t.execute("INSERT INTO folder_sets(kind,bytes) VALUES (?1,?2)", params![set.kind, bytes])?;
+            t.execute(
+                "INSERT INTO folder_sets(kind,bytes,share,camera) VALUES (?1,?2,?3,?4)",
+                params![set.kind, bytes, set.share, set.camera],
+            )?;
             let id = t.last_insert_rowid();
             for &(member, role) in &set.members {
                 let n = tree.node(member);
@@ -499,7 +602,7 @@ pub fn find(con: &Connection, root: &Path) -> Result<()> {
                     "INSERT OR IGNORE INTO folder_members VALUES (?1,?2,?3,?4,?5,?6,?7)",
                     params![id, n.id, role, n.files, n.bytes, n.newest as f64 / 1e9, n.blocked],
                 )?;
-                if set.kind != "media" {
+                if set.kind != "media" && set.kind != "partial" {
                     for file in tree.within(member).filter(|f| f.kind != 0 && !f.boxed) {
                         cover.execute(params![file.id, id])?;
                     }
@@ -541,7 +644,7 @@ impl Model<'_> {
     fn members(&self, set: i64) -> Result<Vec<Member>> {
         let mut q = self.con.prepare_cached(
             "SELECT n.id,n.path,m.role,m.files,m.size,m.newest,m.blocked FROM folder_members m
-             JOIN nodes n ON n.id=m.node_id AND n.present=1 WHERE m.set_id=?1 ORDER BY m.role DESC, n.path",
+             CROSS JOIN nodes n ON n.id=m.node_id AND n.present=1 WHERE m.set_id=?1 ORDER BY m.role DESC, n.path",
         )?;
         let rows = q.query_map([set], |r| {
             Ok(Member { id: r.get(0)?, path: r.get(1)?, role: r.get(2)?, files: r.get(3)?, size: r.get(4)?,
@@ -560,13 +663,13 @@ impl Model<'_> {
         Ok(self
             .con
             .prepare_cached(
-                "SELECT 1 FROM nodes f JOIN refs r ON r.node_id=f.id JOIN nodes p ON p.id=r.project_id
+                "SELECT 1 FROM nodes f CROSS JOIN refs r ON r.node_id=f.id CROSS JOIN nodes p ON p.id=r.project_id
                  WHERE f.path>=?1 AND f.path<?2 AND NOT (p.path>=?1 AND p.path<?2) LIMIT 1",
             )?
             .exists(params![low, high])?)
     }
 
-    fn regen_paths(&self) -> Result<HashSet<Vec<u8>>> {
+    pub(crate) fn regen_paths(&self) -> Result<HashSet<Vec<u8>>> {
         Ok(self
             .con
             .prepare("SELECT n.path FROM regen r JOIN nodes n ON n.id=r.node_id")?
@@ -577,7 +680,7 @@ impl Model<'_> {
     /// Why this folder must not be thrown out, or None. Everything in it has to stay somewhere
     /// that is neither being thrown out now nor already marked. `spared` is a folder whose own
     /// delete mark is being lifted. For projects with the same media only originals must stay.
-    fn refusal(&self, node: i64, folder: &[u8], thrown: &[Vec<u8>], spared: Option<&[u8]>, media: bool,
+    pub(crate) fn refusal(&self, node: i64, folder: &[u8], thrown: &[Vec<u8>], spared: Option<&[u8]>, media: bool,
         regen: &HashSet<Vec<u8>>) -> Result<Option<String>> {
         let shown = name(folder);
         let blocked: Option<String> = self
@@ -595,7 +698,7 @@ impl Model<'_> {
         let held = self
             .con
             .prepare_cached(
-                "SELECT 1 FROM nodes n JOIN eff e ON e.id=n.id WHERE (n.id=?5 OR (n.path>=?1 AND n.path<?2))
+                "SELECT 1 FROM nodes n CROSS JOIN eff e ON e.id=n.id WHERE (n.id=?5 OR (n.path>=?1 AND n.path<?2))
                  AND (e.ver=1 OR e.priv=1 OR EXISTS (SELECT 1 FROM decisions d WHERE d.node_id=n.id
                  AND d.field='delete' AND d.value='0' AND d.author='user' AND d.line IN (?3,?4))) LIMIT 1",
             )?
@@ -659,6 +762,9 @@ impl Model<'_> {
             .ok_or("This list is out of date; reload it")?;
         let members = self.members(set)?;
         let keeper = members.iter().find(|m| m.id == keep).ok_or("Not part of this set")?;
+        if kind == "partial" {
+            return Err("Some of it is nowhere else, so it is not thrown out whole".into());
+        }
         if kind == "contained" && keeper.role != "holder" {
             return Err("Keep the folder that holds everything".into());
         }
@@ -713,7 +819,7 @@ impl Model<'_> {
         let regen = self.regen_paths()?;
         let sets: Vec<i64> = self
             .con
-            .prepare("SELECT id FROM folder_sets WHERE kind<>'media' ORDER BY bytes DESC, id")?
+            .prepare("SELECT id FROM folder_sets WHERE kind NOT IN ('media','partial') ORDER BY bytes DESC, id")?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for set in sets {
@@ -747,13 +853,34 @@ impl Model<'_> {
         Ok(out)
     }
 
+    /// For a part match: the files of the smaller folder that the other one does not hold.
+    pub fn only_here(&self, set: i64) -> Result<Value> {
+        let members = self.members(set)?;
+        let (Some(this), Some(other)) = (members.iter().find(|m| m.role == "inside"), members.iter().find(|m| m.role == "holder"))
+        else {
+            return Err("This list is out of date; reload it".into());
+        };
+        let (low, high) = below(&this.path);
+        let (a, b) = below(&other.path);
+        let mut q = self.con.prepare(
+            "SELECT n.path,n.size FROM nodes n WHERE n.path>=?1 AND n.path<?2 AND n.present=1 AND n.kind='file'
+             AND n.size>0 AND n.name<>CAST('.DS_Store' AS BLOB) AND substr(n.name,1,2)<>CAST('._' AS BLOB)
+             AND NOT EXISTS (SELECT 1 FROM nodes o WHERE o.sample_hash=n.sample_hash AND o.present=1 AND o.path>=?3 AND o.path<?4)
+             ORDER BY n.size DESC LIMIT 200",
+        )?;
+        let rows = q.query_map(params![low, high, a, b], |r| {
+            Ok(json!({ "path": name(&r.get::<_, Vec<u8>>(0)?), "size": r.get::<_, i64>(1)? }))
+        })?;
+        Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
+    }
+
     /// A page of folder sets, biggest saving first within each kind.
     pub fn folder_sets(&self, offset: usize, under: &[u8], todo: bool, min: i64, by_space: bool) -> Result<Value> {
         let (low, high) = if under.is_empty() { (Vec::new(), vec![0xff; 8]) } else { below(under) };
         let mut where_ = String::from(
-            "FROM folder_sets s WHERE EXISTS (SELECT 1 FROM folder_members m JOIN nodes n ON n.id=m.node_id
+            "FROM folder_sets s WHERE EXISTS (SELECT 1 FROM folder_members m CROSS JOIN nodes n ON n.id=m.node_id
              AND n.present=1 WHERE m.set_id=s.id AND n.path>=?1 AND n.path<?2)
-             AND (SELECT COUNT(*) FROM folder_members m JOIN nodes n ON n.id=m.node_id AND n.present=1 WHERE m.set_id=s.id)>1",
+             AND (SELECT COUNT(*) FROM folder_members m CROSS JOIN nodes n ON n.id=m.node_id AND n.present=1 WHERE m.set_id=s.id)>1",
         );
         if todo {
             // still to decide: nothing in it has been marked
@@ -761,27 +888,27 @@ impl Model<'_> {
         }
         where_ += &format!(" AND s.bytes>={}", min.max(0));
         let kinds = if by_space { "" } else {
-            "CASE s.kind WHEN 'identical' THEN 0 WHEN 'same' THEN 1 WHEN 'contained' THEN 2 ELSE 3 END, "
+            "CASE s.kind WHEN 'identical' THEN 0 WHEN 'same' THEN 1 WHEN 'contained' THEN 2 WHEN 'partial' THEN 3 ELSE 4 END, "
         };
         let (total, bytes): (i64, i64) = self.con.query_row(
-            &format!("SELECT COUNT(*), COALESCE(SUM(bytes),0) {where_}"),
+            &format!("SELECT COUNT(*), COALESCE(SUM(CASE WHEN s.kind IN ('partial','media') THEN 0 ELSE s.bytes END),0) {where_}"),
             params![low, high],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let page: Vec<(i64, String, i64)> = self
+        let page: Vec<(i64, String, i64, i64, bool)> = self
             .con
             .prepare(&format!(
-                "SELECT s.id,s.kind,s.bytes {where_} ORDER BY {kinds}s.bytes DESC, s.id LIMIT 20 OFFSET ?3"
+                "SELECT s.id,s.kind,s.bytes,COALESCE(s.share,100),COALESCE(s.camera,0) {where_} ORDER BY {kinds}s.bytes DESC, s.id LIMIT 20 OFFSET ?3"
             ))?
-            .query_map(params![low, high, offset as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map(params![low, high, offset as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let sorted = db::folders(self.con)?.0;
         let line = self.open_line()?;
         let mut sets = Vec::new();
-        for (id, kind, saving) in page {
+        for (id, kind, saving, share, camera) in page {
             let members = self.members(id)?;
             let best = self.best(&members, &sorted)?;
-            let mut verified = kind != "media";
+            let mut verified = kind != "media" && kind != "partial";
             let mut listed = Vec::new();
             for m in members.iter().take(20) {
                 if verified {
@@ -791,7 +918,7 @@ impl Model<'_> {
                             .con
                             .prepare_cached(
                                 "SELECT 1 FROM nodes WHERE path>=?1 AND path<?2 AND present=1 AND size>0
-                                 AND sample_hash IS NOT NULL AND full_hash IS NULL LIMIT 1",
+                                 AND +sample_hash IS NOT NULL AND full_hash IS NULL LIMIT 1",
                             )?
                             .exists(params![low, high])?;
                     verified = !unread;
@@ -801,7 +928,7 @@ impl Model<'_> {
                     "kept": self.said(line, m.id, "delete")?.is_some_and(|s| s.0 == "0"),
                     "used": self.used_outside(&m.path)?, "protected": self.is_protected(m.id)?, "best": best == Some(m.id) }));
             }
-            sets.push(json!({ "id": id, "kind": kind, "bytes": saving, "verified": verified,
+            sets.push(json!({ "id": id, "kind": kind, "bytes": saving, "share": share, "camera": camera, "verified": verified,
                 "more": members.len().saturating_sub(20), "members": listed }));
         }
         Ok(json!({ "total": total, "bytes": bytes, "sets": sets }))

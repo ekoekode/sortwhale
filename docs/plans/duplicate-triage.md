@@ -1,6 +1,6 @@
 # Faster duplicate decisions
 
-Status: phases 0 and 1 built, not yet run on a real archive; phases 2 to 4 not built. Follows [folder-duplicates.md](folder-duplicates.md).
+Status: phases 0 to 4 built and tested on generated data, not yet run on a real archive. Follows [folder-duplicates.md](folder-duplicates.md).
 
 Goal: decide far more space with far fewer clicks, on a NAS with little memory and millions of
 files. Prefer work that is cheap to run and useful at once.

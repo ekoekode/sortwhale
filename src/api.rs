@@ -247,6 +247,14 @@ fn answer(model: &Model, route: &str, a: &Value) -> Result<Value> {
             out
         }
         "protected" => model.protected_list()?,
+        "keeper_rules" => model.keeper_rules()?,
+        "rules_preview" => model.preview_rules(&a["rules"])?,
+        "like_preview" => model.like_preview(number(&a["id"]).ok_or("No such change")?)?,
+        "only_here" => model.only_here(number(&a["id"]).ok_or("Unknown id")?)?,
+        "leftovers" => match text(a, "part") {
+            "new" => model.new_files()?,
+            part => model.leftovers(part)?,
+        },
         "spare" => model.spare_summary()?,
         "folder_sets" => {
             let offset = number(&a["offset"]).unwrap_or(0).max(0) as usize;

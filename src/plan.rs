@@ -638,7 +638,7 @@ impl<'a> Model<'a> {
         Ok(Some(out))
     }
 
-    fn ids(&self, sql: &str) -> Result<Vec<i64>> {
+    pub(crate) fn ids(&self, sql: &str) -> Result<Vec<i64>> {
         Ok(self.con.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 

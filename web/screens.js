@@ -205,7 +205,87 @@ async function pile() {
 
 // ---------- duplicates ----------
 const SET_KINDS = { identical: "Identical folders", same: "Same files, arranged differently",
-  contained: "Everything in one is also in the other", media: "Same original media, different project" };
+  contained: "Everything in one is also in the other", partial: "Mostly in the other", media: "Same original media, different project" };
+
+// ---------- the same for all like this ----------
+let likeOffer = null;
+async function offerLike(change) {
+  likeOffer = null;
+  if (!change) return;
+  const found = await call("like_preview", { id: change });
+  if (!found.sets) return;
+  likeOffer = { change, ...found };
+  show();
+}
+function likeBar() {
+  if (!likeOffer) return null;
+  const o = likeOffer, pair = o.pairs[0];
+  return h("div", { class: "card likebar" },
+    h("span", {}, `${plural(o.sets, "more set")} like this, ${size(o.bytes)}` + (pair ? ` (remove from ${pair.from || "top level"}, keep in ${pair.to || "top level"})` : "")),
+    btn("Do the same", async () => { const id = o.change; likeOffer = null; finish(await call("like_apply", { id })); }, "pri"),
+    btn("No", () => { likeOffer = null; show(); }));
+}
+
+// ---------- keeper rules ----------
+const RULES = [["protected", "In a protected folder"], ["sorted", "In the sorted folder"], ["folder", "In this folder"], ["avoid", "Not in this folder"],
+  ["oldest", "Oldest"], ["newest", "Newest"], ["shortest", "Shortest path"]];
+async function openRules() {
+  let rules = await call("keeper_rules"), found = null;
+  const d = h("dialog", { class: "profiles" });
+  const close = () => { d.close(); d.remove(); };
+  const changed = () => { found = null; draw(); };
+  const move = (i, by) => { const [r] = rules.splice(i, 1); rules.splice(i + by, 0, r); changed(); };
+  const preview = async () => {
+    try { found = await call("rules_preview", { rules }); await call("rules_save", { rules }); } catch (e) { say(e.message || "Could not preview"); return; }
+    draw();
+  };
+  const draw = () => d.replaceChildren(h("h2", {}, "Keeper rules"),
+    h("p", { class: "meta" }, "Tried in order until one copy is left. Only sets with nothing marked are decided, with the usual safety checks."),
+    ...rules.map((r, i) => h("div", { class: "bar" },
+      h("span", { class: "meta" }, `${i + 1}.`),
+      h("select", { "aria-label": `Rule ${i + 1}`, onchange: ev => { r.kind = ev.target.value; changed(); } },
+        ...RULES.map(([v, t]) => h("option", { value: v, selected: v === r.kind ? "" : null }, t))),
+      r.kind === "folder" || r.kind === "avoid" ? h("input", { type: "text", value: r.folder || "", placeholder: "Folder path", "aria-label": "Folder", spellcheck: "false", onchange: ev => { r.folder = ev.target.value.trim(); found = null; } }) : null,
+      i ? btn("↑", () => move(i, -1)) : null, i < rules.length - 1 ? btn("↓", () => move(i, 1)) : null,
+      btn("Remove", () => { rules.splice(i, 1); changed(); }),
+      found ? h("span", { class: "meta" }, `${plural(found.rules[i].sets, "set")} · ${size(found.rules[i].bytes)}`) : null)),
+    h("div", { class: "bar" }, btn("Add rule", () => { rules.push({ kind: "oldest" }); changed(); })),
+    found ? h("p", { class: "meta" }, `${plural(found.marks, "item")} would be marked. ${plural(found.open, "set")} no rule settles.`) : null,
+    h("div", { class: "acts" }, h("button", { class: "btn", onclick: close }, "Close"),
+      found?.marks ? h("button", { class: "btn pri", onclick: async () => { close(); finish(await call("rules_run")); } }, `Mark ${plural(found.marks, "item")}`)
+        : h("button", { class: "btn pri", onclick: preview }, "Preview")));
+  draw();
+  d.oncancel = close;
+  document.body.append(d);
+  d.showModal();
+}
+
+// ---------- leftovers ----------
+const LEFTOVER_TABS = [["new", "New since last scan"], ["folders", "Empty folders"], ["files", "Empty files"], ["twins", "“Copy” twins"]];
+let leftoverTab = "new";
+async function leftoversPage() {
+  const out = await call("leftovers", { part: leftoverTab });
+  const fresh = leftoverTab === "new";
+  const markAll = async () => {
+    if (await ask(`Mark all ${plural(out.total, "item")} for Trash? This can be undone.`, { input: false, ok: "Mark them" })) finish(await call("mark_leftovers", { part: leftoverTab }));
+  };
+  const summary = fresh
+    ? (out.total ? `${plural(out.total, "file")} · ${size(out.bytes)}. You already have ${out.known.toLocaleString()} of them (${size(out.known_bytes)}).` : "Nothing new in the last scan.")
+    : out.total ? plural(out.total, "item") + (out.bytes ? ` · ${size(out.bytes)}` : "") : "None.";
+  return [reviewTabs(),
+    h("div", { class: "seg" }, ...LEFTOVER_TABS.map(([v, t]) => h("button", { class: v === leftoverTab ? "on" : null, onclick: () => { leftoverTab = v; clearSelection(); show(); } }, t))),
+    h("div", { class: "bar" }, h("span", { class: "meta" }, summary + (out.total > out.rows.length ? ` First ${out.rows.length} shown.` : "")),
+      !fresh && out.total ? btn("Mark all for Trash", markAll) : null),
+    windowed(out.rows.map((r, i) => {
+      const el = line(i, h("div", { class: "why" }, icon(leftoverTab === "folders" ? "folder" : typeOf(r.path)),
+        h("div", {}, r.path,
+          r.had ? h("small", {}, `You already have this: ${r.had}`) : null,
+          r.beside ? h("small", {}, `Same as ${r.beside}`) : null)),
+        h("span", { class: "meta" }, r.size ? size(r.size) : ""));
+      selectable(el, "u" + r.id, { ids: [r.id], size: r.size, dir: leftoverTab === "folders" });
+      return el;
+    }), { "data-list": "leftovers" })];
+}
 
 // Whole folders and projects that repeat each other, above the single files.
 async function folderSets(verify) {
@@ -215,24 +295,30 @@ async function folderSets(verify) {
   const first = await ask_(0);
   if (!first.total) return null;
   const leaf = p => p.slice(p.lastIndexOf("/") + 1);
+  const onlyHere = async (s, row) => {
+    const files = await call("only_here", { id: s.id });
+    row.parentElement.querySelector(".only")?.remove();
+    row.after(h("div", { class: "only" }, ...files.map(f => h("div", { class: "meta" }, `${f.path} · ${size(f.size)}`))));
+  };
   const card = s => {
-    const media = s.kind === "media";
+    const media = s.kind === "media", partial = s.kind === "partial";
     const holder = s.members.find(m => m.role === "holder");
     const keep = async m => {
       const other = s.members.find(x => x.id !== m.id);
       if (media && !await ask(`Keep “${m.path}” and mark the other project${s.members.length > 2 ? "s" : ""} for Trash? Their edits and project files are not in this one. This can be undone.`, { input: false, ok: "Keep this one" })) return;
-      try { finish(await call("keep_set", { set: s.id, keep: m.id })); } catch (e) { say(e.message || `Could not mark ${other.path}`); }
+      try { const out = await call("keep_set", { set: s.id, keep: m.id }); await finish(out); await offerLike(out.change_set); } catch (e) { say(e.message || `Could not mark ${other.path}`); }
     };
     const row = m => {
       const el = h("div", { class: "copy" + (m.delete ? " gone st-del" : m.kept ? " st-ok" : "") },
         h("span", { class: "path" }, m.path,
           m.used ? chip("in a project", COLORS.verified) : null,
           m.blocked ? chip(m.blocked, COLORS.conflict) : null,
-          m.role === "holder" ? chip("holds all of it", COLORS.verified) : null,
+          m.role === "holder" ? chip(partial ? "holds most of it" : "holds all of it", COLORS.verified) : null,
           m.best && !holder && !m.delete ? chip("suggested keeper", COLORS.candidate) : null,
           h("small", { class: "meta born" }, `${plural(m.files, "file")} · ${size(m.size)}${m.newest ? ` · newest ${new Date(m.newest * 1000).toLocaleDateString()}` : ""}`)),
         m.delete ? chip("delete", COLORS.deleted) : h("span"),
-        holder ? (m === holder ? h("span") : btn("Throw out", quiet(() => keep(holder))))
+        partial ? (m === holder ? h("span") : btn("What is only here", quiet(() => onlyHere(s, el))))
+          : holder ? (m === holder ? h("span") : btn("Throw out", quiet(() => keep(holder))))
           : btn("Keep this one", quiet(() => keep(m))));
       selectable(el, "u" + m.id, { ids: [m.id], size: m.size, dir: true });
       return el;
@@ -244,9 +330,10 @@ async function folderSets(verify) {
     const decided = s.members.some(m => m.delete);
     const full = h("div", { class: "card group" },
       h("div", { class: "ghead" }, icon("folder", COLORS.duplicate), h("h2", {}, SET_KINDS[s.kind]),
-        h("span", { class: "meta" }, `${size(s.bytes)} ${media ? "in the others" : "to save"}`),
-        media ? null : chip(s.verified ? "Verified identical (full hash)" : "Likely identical (sampled)", s.verified ? COLORS.verified : COLORS.candidate),
-        media || s.verified ? null : btn("Verify full hash", quiet(() => verify({ folder: (s.members.find(m => m !== holder) || s.members[0]).path })))),
+        h("span", { class: "meta" }, partial ? `${s.share}% of the first is in the second` : `${size(s.bytes)} ${media ? "in the others" : "to save"}`),
+        s.camera ? chip("same file names", COLORS.candidate) : null,
+        media || partial ? null : chip(s.verified ? "Verified identical (full hash)" : "Likely identical (sampled)", s.verified ? COLORS.verified : COLORS.candidate),
+        media || partial || s.verified ? null : btn("Verify full hash", quiet(() => verify({ folder: (s.members.find(m => m !== holder) || s.members[0]).path })))),
       ...s.members.map(row),
       s.more ? h("p", { class: "meta" }, `${s.more} more not shown.`) : null);
     if (!plain) return full;
@@ -278,7 +365,11 @@ async function duplicates() {
   const ask_ = offset => call("duplicates", { offset, todo: todoOnly, under: reviewUnder, filter: criteria("duplicates"), sort: (filters.duplicates || {}).sort });
   const first = await ask_(0);
   const { total, extra } = first;
-  const done = async (route, args) => finish(await call(route, args));
+  const done = async (route, args) => {
+    const out = await call(route, args);
+    await finish(out);
+    await offerLike(out.change_set);
+  };
   // Reading whole files runs as a job, with progress and pause on the Index page.
   const verify = async args => {
     const out = await call("verify_hashes", args);
@@ -362,6 +453,8 @@ async function duplicates() {
     btn("Verify all marked for deletion", async () => {
       if (await ask("Read every byte of the duplicates marked for deletion? On large files this can take hours. You can pause it.", { input: false, ok: "Verify" })) verify({ marked: true });
     })) : null,
+  likeBar(),
+  h("div", { class: "bar" }, btn("Keeper rules…", openRules)),
   await folderSets(verify),
   total ? h("h2", {}, "Files") : null,
   filterBar("duplicates", show, { sorts: [["extra", "Most space to save"], ["size", "Largest file"], ["copies", "Most copies"], ["name", "Name"]] }),
