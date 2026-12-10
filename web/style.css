@@ -347,7 +347,6 @@ main{container-type:inline-size}
   .tools,.head,.list{padding-left:10px;padding-right:10px}
 }
 @container (max-width:520px){
-  .toolbar>.chip{display:none}
   .seg button{padding:3px 8px}
   .cols,.panes.two .cols{grid-template-columns:minmax(0,1fr) 64px}
   .cols>:nth-child(n+3){display:none}

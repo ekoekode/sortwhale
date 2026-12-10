@@ -23,7 +23,6 @@ function toolbar() {
       ...[1, 2, 3, 4, 5, 6].map(n => h("option", { value: n, selected: n === levels ? "" : null }, String(n)))));
   const fold = (which, label, title) => h("button", { class: "btn", title, "aria-label": title, onclick: () => collapse(which) }, label);
   $("toolbar").replaceChildren(
-    h("span", { class: "chip", style: `--c:${COLORS.verified}`, title: "Nothing on disk changes" }, "Rehearsal"),
     h("div", { class: "right" }, ...(browsing || view === "diff" ? [
       seg([["planned", "Files"], ["both", "Side by side"]], view === "diff" ? "both" : view, go),
       // One choice of how to look: the two charts, or the list of what changes.
