@@ -57,7 +57,7 @@ nav .tag{display:block;margin:16px 8px 6px}
 #pile.drop{border-color:#ff5d52;background:rgba(255,93,82,.18);transform:scale(1.05);box-shadow:0 0 30px rgba(255,93,82,.5)}
 #pile.bump{animation:bump .6s var(--ease)}
 @keyframes bump{40%{transform:scale(1.08)}}
-main{display:flex;flex-direction:column;min-width:0;min-height:0}
+main{position:relative;display:flex;flex-direction:column;min-width:0;min-height:0}
 .toolbar{display:flex;align-items:center;gap:10px;padding:12px 18px 0;flex-wrap:wrap}
 .toolbar .btn{padding:5px 13px}
 .toolbar .btn:disabled{opacity:.3;transform:none;cursor:default}
@@ -88,6 +88,7 @@ h1{font:600 28px/1.2 var(--serif);letter-spacing:-.4px;overflow-wrap:anywhere;ba
 .ic.folder,.ic.open{fill:color-mix(in srgb,currentColor 28%,transparent)}
 svg .shape{touch-action:none;stroke:#161618;stroke-width:1.5;cursor:pointer;transition:fill .4s,filter .2s,opacity .3s}
 svg .shape:hover{filter:brightness(1.22) drop-shadow(0 0 8px rgba(182,161,255,.8))}
+svg .shape.thin{stroke:none}
 svg .shape.sel{stroke:#fff;stroke-width:3}
 svg text{font:600 11px var(--sans);fill:#1a1a1c;pointer-events:none}
 svg .hub{cursor:pointer;fill:transparent;transition:fill .25s}
@@ -187,8 +188,11 @@ input.inplace{width:min(520px,100%);padding:1px 8px;border-radius:6px;font-size:
 .copy.gone .path{color:var(--faint);text-decoration:line-through}
 .copy .btn{padding:2px 12px;font-size:12px}
 .note{white-space:normal;margin-bottom:12px}
-#actions{display:flex;align-items:center;gap:4px;flex:none;align-self:center;max-width:calc(100% - 24px);max-height:0;padding:0 8px 0 16px;overflow-x:auto;scrollbar-width:none;border-radius:999px;background:rgba(38,38,43,.9);border:1px solid transparent;opacity:0;visibility:hidden;white-space:nowrap;transition:max-height .3s var(--ease),padding .3s var(--ease),margin .3s var(--ease),opacity .25s,visibility .3s}
-#actions.up{max-height:52px;padding:6px 8px 6px 16px;margin:6px 0 10px;border-color:var(--line);opacity:1;visibility:visible}
+/* floats over the foot of the window, so selecting something never resizes what is above it */
+#actions{position:absolute;left:50%;bottom:10px;z-index:30;transform:translate(-50%,10px);display:flex;align-items:center;gap:4px;width:max-content;max-width:calc(100% - 24px);padding:6px 8px 6px 16px;overflow-x:auto;scrollbar-width:none;border-radius:999px;background:rgba(38,38,43,.96);border:1px solid var(--line);box-shadow:0 10px 30px rgba(0,0,0,.45);opacity:0;visibility:hidden;white-space:nowrap;transition:transform .3s var(--ease),opacity .25s,visibility .3s}
+#actions.up{transform:translate(-50%,0);opacity:1;visibility:visible}
+/* room to scroll the last rows clear of it */
+main:has(#actions.up) :is(.list,.scroll)::after{content:"";display:block;flex:none;height:64px}
 #actions>*{flex:none}
 #actions strong{font-size:13px;margin-right:4px}
 #actions .meta{margin-right:10px}

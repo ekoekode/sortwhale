@@ -54,16 +54,29 @@ function nested(items, x, y, w, ht, depth, out) {
 }
 function sunburstLayout(folder) {
   const out = [], inner = 62, thick = 108 / levels; // rings share the same outer radius
-  const ring = (items, total, from, span, depth) => {
+  // Wedges too thin to see or click are gathered into one, with whatever the server did not list.
+  const ring = (items, of, from, span, depth) => {
+    const r0 = inner + depth * thick, r1 = r0 + thick - 2, thinnest = 2.5 / r1;
+    const angle = e => Math.min(span * e.size / of.size, Math.PI * 1.9999);
+    const shown = items.filter(e => angle(e) >= thinnest), small = items.filter(e => angle(e) < thinnest);
+    if (small.length === 1) shown.push(small.pop());
+    const sum = (list, key) => list.reduce((a, e) => a + e[key], 0);
+    const unlisted = Math.max(0, of.size - sum(items, "size"));
+    const rest = sum(small, "size") + unlisted;
+    if (rest > 0) {
+      const count = sum(small, "count") + (unlisted ? Math.max(0, (of.count || 0) - sum(items, "count")) : 0);
+      shown.push({ small: true, name: count ? `${count.toLocaleString()} files in small items` : "small items", kind: "dir",
+        path: `${of.path || ""}\u0000small`, of: depth ? of.path : null, ids: [], size: rest, count, flags: {} });
+    }
     let a = from;
-    for (const e of items) {
-      const da = Math.min(span * e.size / total, Math.PI * 1.9999);
-      out.push({ e, g: [a, a + da, inner + depth * thick, inner + (depth + 1) * thick - 2], depth });
-      if (depth < levels - 1 && e.children && da > .03) ring(e.children.filter(c => c.size), e.size, a, da, depth + 1);
+    for (const e of shown) {
+      const da = angle(e);
+      out.push({ e, g: [a, a + da, r0, r1], depth });
+      if (depth < levels - 1 && e.children && da > .03) ring(e.children.filter(c => c.size), e, a, da, depth + 1);
       a += da;
     }
   };
-  if (folder.size) ring(folder.children.filter(c => c.size), folder.size, -Math.PI / 2, Math.PI * 2, 0);
+  if (folder.size) ring(folder.children.filter(c => c.size), folder, -Math.PI / 2, Math.PI * 2, 0);
   return out;
 }
 function arc([a, b, r0, r1]) {
@@ -144,16 +157,23 @@ function drawChart(side, whole) {
     p.layer.append(it.el, it.mark, it.label); // parents first, so children sit on top
     // Folders are containers, so they sit back; files carry the space and stay bright.
     const folderTile = e.kind === "dir";
-    it.el.style.fill = folderTile ? `color-mix(in srgb, ${COLORS[state(e)]} ${Math.min(52, 34 + depth * 6)}%, #161618)` : COLORS[state(e)];
+    it.el.style.fill = e.small ? "#55555f" : folderTile ? `color-mix(in srgb, ${COLORS[state(e)]} ${Math.min(52, 34 + depth * 6)}%, #161618)` : COLORS[state(e)];
+    // an outline wider than the wedge would hide its colour
+    it.el.classList.toggle("thin", !flat && (g[1] - g[0]) * g[3] < 5);
     it.mark.classList.toggle("light", folderTile);
     it.label.classList.toggle("light", folderTile);
     const roomy = flat && g[2] > 24 && g[3] > 20;
     it.mark.setAttribute("d", roomy ? ICONS[e.kind === "dir" ? "folder" : typeOf(e.name)] : "");
     it.label.textContent = roomy && g[2] > 52 ? e.name.slice(0, Math.floor((g[2] - 30) / 7)) : "";
     if (e.virtual) { it.el.onclick = () => { $("tip").style.opacity = 0; go("pile"); }; it.el.oncontextmenu = it.el.onpointerdown = null; delete it.el.dataset.key; }
+    else if (e.small) {
+      it.el.onclick = e.of ? () => { $("tip").style.opacity = 0; open(side, e.of); } : null;
+      it.el.oncontextmenu = it.el.onpointerdown = null;
+      delete it.el.dataset.key;
+    }
     else if (readOnly(side)) { it.el.onclick = it.el.oncontextmenu = it.el.onpointerdown = null; delete it.el.dataset.key; }
     else { selectable(it.el, key, itemOf(side, e)); chartDrag(it.el, side, e); }
-    it.el.ondblclick = e.virtual ? null : () => { $("tip").style.opacity = 0; if (e.kind === "dir") open(side, e.path, flat ? it.g : null); else preview(e.ids[0]); };
+    it.el.ondblclick = e.virtual || e.small ? null : () => { $("tip").style.opacity = 0; if (e.kind === "dir") open(side, e.path, flat ? it.g : null); else preview(e.ids[0]); };
     tipFor(it.el, e, folder);
     next.set(key, it);
     const from = it.g.slice(), run = it.run = (it.run || 0) + 1;
