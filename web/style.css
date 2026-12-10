@@ -258,7 +258,7 @@ svg.flow text.cap{fill:var(--mute)}
 /* in the icon rail the stages are yellow and the items white */
 .app.no-side .nav .ic{color:#fff!important}
 /* one pill per stage, number included, with a line between its sections */
-.app.no-side .phase{width:42px;margin:8px auto 0;padding:3px;border:1px solid rgba(255,255,255,.12);border-radius:999px;background:rgba(255,255,255,.05)}
+.app.no-side nav .phase{width:42px;margin:8px auto 0;padding:3px;border:1px solid rgba(255,255,255,.12);border-radius:999px;background:rgba(255,255,255,.05)}
 .app.no-side .phead-nav{width:34px;height:34px;padding:0;border-radius:50%}
 .app.no-side .drop-body>div{padding-left:0}
 .app.no-side .railpill~.railpill{position:relative;margin-top:7px}
