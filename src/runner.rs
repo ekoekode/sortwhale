@@ -281,8 +281,11 @@ impl Runner {
         }
         self.shared = Arc::default();
         let (shared, db_path, pace) = (self.shared.clone(), self.db.clone(), self.pace);
+        let full = jobs::settings(con)?["fullspeed"] == true;
         self.thread = Some(std::thread::spawn(move || {
-            load::background();
+            if !full {
+                load::background();
+            }
             // whatever happens here, the run must not stay "running" with nothing working on it
             let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
                 let con = db::connect(&db_path)?;
@@ -377,8 +380,8 @@ fn work(con: &Connection, root: &Path, run: i64, shared: &Shared, pace: f64) -> 
     let mut next = con.prepare(&format!(
         "SELECT seq,src,dst,isdir,bytes,mtime FROM steps WHERE run=?1 AND done=?2 ORDER BY seq {order} LIMIT 1"
     ))?;
-    let autopause = jobs::settings(con)?["autopause"].as_bool().unwrap_or(true);
-    let mut governor = Governor::new(autopause, Machine::default());
+    let chosen = jobs::settings(con)?;
+    let mut governor = Governor::new(chosen["autopause"].as_bool().unwrap_or(true), Machine::default()).full_speed(chosen["fullspeed"] == true);
     let wanted = || shared.want.load(Ordering::SeqCst);
     let mut mark = Instant::now();
     loop {

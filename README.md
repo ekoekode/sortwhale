@@ -16,7 +16,7 @@ renames you can undo. A single Rust program in a Docker container, with a web pa
   break media links
 - Plans and branches: try layouts side by side without touching a file
 - Apply: dry run, pause, resume, verify, undo. Renames only; nothing is deleted or overwritten
-- Eases off when the machine is busy
+- Eases off when the machine is busy (or turn on **Full speed** in Setup)
 
 ## Quick start
 Needs Docker with Compose, and `openssl`.

@@ -467,8 +467,10 @@ fn run_ffmpeg(ffmpeg: &Path, args: &[std::ffi::OsString], length: f64, shared: &
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Could not start ffmpeg: {e}"))?;
-    // SAFETY: lower priority for our own child, so the NAS stays usable.
-    unsafe { libc::setpriority(libc::PRIO_PROCESS, child.id() as libc::id_t, 10) };
+    if !gov.as_ref().is_some_and(|g| g.is_full_speed()) {
+        // SAFETY: lower priority for our own child, so the NAS stays usable.
+        unsafe { libc::setpriority(libc::PRIO_PROCESS, child.id() as libc::id_t, 10) };
+    }
     let stdout = child.stdout.take().ok_or("No output")?;
     let mut stderr = child.stderr.take().ok_or("No output")?;
     let errors = std::thread::spawn(move || {
@@ -690,7 +692,8 @@ impl Encoder {
         self.spawn("Re-encoding", move |shared, db| {
             let con = db::connect(db)?;
             let profiles = profiles(&con)?;
-            let mut governor = Governor::new(crate::jobs::settings(&con)?["autopause"].as_bool().unwrap_or(true), Machine::default());
+            let chosen = crate::jobs::settings(&con)?;
+            let mut governor = Governor::new(chosen["autopause"].as_bool().unwrap_or(true), Machine::default()).full_speed(chosen["fullspeed"] == true);
             let total: i64 = con.query_row("SELECT COUNT(*) FROM reencodes WHERE status='waiting'", [], |r| r.get(0))?;
             let mut done = 0;
             loop {

@@ -37,3 +37,13 @@ fn with_autopause_off_it_only_slows() {
     assert_eq!((g.level, g.why), ("slow", "Server overloaded"));
     assert!(g.world.at < 5.0);
 }
+
+#[test]
+fn full_speed_ignores_load_but_not_memory() {
+    let mut g = Governor::new(true, Fake { readings: vec![(9.0, 0.5)], at: 0.0 }).full_speed(true);
+    g.step(&|| Ok(()), &|_, _| ()).unwrap();
+    assert_eq!((g.level, g.world.at), ("full", 0.0));
+    let mut g = Governor::new(true, Fake { readings: vec![(0.1, 0.01), (0.1, 0.5)], at: 0.0 }).full_speed(true);
+    g.step(&|| Ok(()), &|_, _| ()).unwrap();
+    assert!(g.world.at >= 60.0, "low memory still pauses");
+}

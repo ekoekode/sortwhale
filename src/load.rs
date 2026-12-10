@@ -76,6 +76,7 @@ impl World for Machine {
 pub struct Governor<W: World = Machine> {
     pub world: W,
     autopause: bool,
+    full_speed: bool,
     pub level: &'static str,
     pub why: &'static str,
     factor: u32,
@@ -88,15 +89,28 @@ pub struct Governor<W: World = Machine> {
 impl<W: World> Governor<W> {
     pub fn new(autopause: bool, world: W) -> Self {
         Governor {
-            world, autopause, level: "full", why: "", factor: 0,
+            world, autopause, full_speed: false, level: "full", why: "", factor: 0,
             checked: None, usual: f64::MAX, recent: None, mark: None,
         }
+    }
+
+    /// Full speed: take no notice of a busy server. Running out of memory still counts.
+    pub fn full_speed(mut self, on: bool) -> Self {
+        self.full_speed = on;
+        self
+    }
+
+    pub fn is_full_speed(&self) -> bool {
+        self.full_speed
     }
 
     /// What is wrong now: (0 fine, 1 busy, 2 overloaded), the reason, and whether calm.
     pub fn look(&mut self) -> (u8, &'static str, bool) {
         let (load, free) = self.world.read();
         let (load, free) = (load.unwrap_or(0.0), free.unwrap_or(1.0));
+        if self.full_speed {
+            return if free < OUT_FREE { (2, "Server memory low", false) } else { (0, "", free > CALM_FREE) };
+        }
         let calm = load < CALM_LOAD && free > CALM_FREE;
         let slow_disks = self.recent.is_some_and(|r| r > LAG.max(5.0 * self.usual));
         let (level, why) = if free < OUT_FREE {

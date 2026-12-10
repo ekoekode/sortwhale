@@ -41,7 +41,7 @@ fn saved(con: &Connection, key: &str) -> Result<Option<Value>> {
 }
 
 pub fn settings(con: &Connection) -> Result<Value> {
-    let mut out = json!({ "root": "", "hash": true, "skip": [], "autopause": true });
+    let mut out = json!({ "root": "", "hash": true, "skip": [], "autopause": true, "fullspeed": false });
     if let Some(Value::Object(kept)) = saved(con, "settings")? {
         for (k, v) in kept {
             out[k] = v;
@@ -101,7 +101,8 @@ fn save(con: &Connection, db_path: &Path, a: &Value) -> Result<()> {
         .filter(|s| !s.is_empty() && !s.contains('/'))
         .collect();
     let value = json!({ "root": root, "skip": skip,
-        "hash": a["hash"].as_bool().unwrap_or(false), "autopause": a["autopause"].as_bool().unwrap_or(true) });
+        "hash": a["hash"].as_bool().unwrap_or(false), "autopause": a["autopause"].as_bool().unwrap_or(true),
+        "fullspeed": a["fullspeed"].as_bool().unwrap_or(false) });
     con.execute("INSERT OR REPLACE INTO meta VALUES ('settings',?1)", [value.to_string()])?;
     Ok(())
 }
@@ -411,7 +412,9 @@ impl Job {
             "plan": run, "tasks": tasks::list(&con)?, "totals": totals(&con)? });
         let (shared, db_path, mode) = (self.shared.clone(), self.db_path.clone(), mode.to_string());
         self.thread = Some(std::thread::spawn(move || {
-            load::background();
+            if chosen["fullspeed"] != true {
+                load::background();
+            }
             let outcome = work(&shared, &db_path, &root, &mode, &chosen, &sets, &run, force);
             let mut s = shared.state();
             s["load"] = Value::Null;
@@ -577,7 +580,7 @@ fn work(shared: &Shared, db_path: &Path, root: &Path, mode: &str, chosen: &Value
         // read every file again
         con.execute("UPDATE nodes SET partial_hash=NULL, sample_hash=NULL, full_hash=NULL", [])?;
     }
-    let mut governor = Governor::new(chosen["autopause"].as_bool().unwrap_or(true), Machine::default());
+    let mut governor = Governor::new(chosen["autopause"].as_bool().unwrap_or(true), Machine::default()).full_speed(chosen["fullspeed"] == true);
     // eases off or waits while the server is busy; nothing is left uncommitted when this is called
     let mut breathe = || {
         governor.step(&|| shared.check(), &|level, why| {

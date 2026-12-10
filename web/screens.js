@@ -1067,6 +1067,7 @@ function settingsCard(state) {
   const root = h("input", { type: "text", value: s_.root, placeholder: "/data/archive", disabled: s_.fixed ? "" : null, spellcheck: "false" });
   const dup = h("input", { type: "checkbox", checked: s_.hash ? "" : null });
   const auto = h("input", { type: "checkbox", checked: s_.autopause ? "" : null });
+  const fast = h("input", { type: "checkbox", checked: s_.fullspeed ? "" : null });
   const skip = h("input", { type: "text", value: s_.skip.join(", "), placeholder: "Folder names, comma separated" });
   const into = h("input", { type: "text", value: s_.sorted, spellcheck: "false" });
   const bin = h("input", { type: "text", value: s_.deleted, spellcheck: "false" });
@@ -1075,7 +1076,7 @@ function settingsCard(state) {
   const base = h("input", { type: "text", value: s_.link.base, placeholder: "/archive", spellcheck: "false" });
   const save = async ev => {
     ev.preventDefault();
-    await call("index_settings", { link: link.value, base: base.value, sorted: into.value, deleted: bin.value, recode: again.value, root: root.value, hash: dup.checked, skip: skip.value.split(","), autopause: auto.checked });
+    await call("index_settings", { link: link.value, base: base.value, sorted: into.value, deleted: bin.value, recode: again.value, root: root.value, hash: dup.checked, skip: skip.value.split(","), autopause: auto.checked, fullspeed: fast.checked });
     const saved = (await call("index")).settings;
     useFolder(saved.sorted);
     LINK = saved.link;
@@ -1096,6 +1097,8 @@ function settingsCard(state) {
     h("label", { class: "check" }, dup, "Find duplicates"),
     h("label", { class: "check" }, auto, "Auto-pause when the server is overloaded"),
     h("small", {}, "Resumes by itself once things are calm. Work still slows down when the server is busy, even with this off."),
+    h("label", { class: "check" }, fast, "Full speed"),
+    h("small", {}, "Indexing, moving and re-encoding run at normal priority and do not slow down for a busy server. Other things on the server may feel it. Takes effect at the next start or resume."),
     h("label", {}, "Skip", skip), h("small", {}, "System, recycle-bin and snapshot folders are always skipped."),
     h("div", {}, h("button", { class: "btn" }, "Save")));
   return [manager, main];
