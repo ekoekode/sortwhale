@@ -1,6 +1,6 @@
 //! The Tools panel on the Files page: one clean-up job at a time, limited to the folder you picked.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{json, Value};
 
@@ -12,6 +12,10 @@ use crate::Result;
 
 /// Rows on one page. "Keep all" and "Remove all" still cover every page.
 const PAGE: usize = 100;
+
+/// A folder with fewer files than this is worth reading on its own. Larger, it is quicker to go
+/// through the whole table in order than to jump around it folder by path (hours, on a NAS).
+const SMALL: i64 = 50_000;
 
 /// What the page is narrowed to, on top of the folder: the search box (`q`) and whether to
 /// bring back what is already decided (`all`).
@@ -80,12 +84,25 @@ impl Model<'_> {
                 }
                 Ok(out)
             }
-            "duplicates" => within(self.ids(
-                "SELECT n.id FROM nodes n WHERE n.present=1 AND n.kind='file' AND n.sample_hash IN
-                   (SELECT sample_hash FROM nodes WHERE present=1 AND kind='file' AND sample_hash IS NOT NULL
-                    GROUP BY sample_hash HAVING COUNT(*)>1)
-                 ORDER BY n.size DESC, n.sample_hash, n.path",
-            )?),
+            "duplicates" if self.is_small(under)? => {
+                let mut q = self.con.prepare(
+                    "SELECT n.id FROM nodes n INDEXED BY sqlite_autoindex_nodes_1 WHERE n.path>=?1 AND n.path<?2
+                       AND n.present=1 AND n.kind='file' AND n.sample_hash IS NOT NULL
+                       AND EXISTS(SELECT 1 FROM nodes o WHERE o.sample_hash=n.sample_hash AND o.id!=n.id AND o.present=1 AND o.kind='file')
+                     ORDER BY n.size DESC, n.sample_hash, n.path",
+                )?;
+                let ids = q.query_map([&low, &high], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                Ok(ids)
+            }
+            "duplicates" => {
+                let ids = self.ids(
+                    "SELECT n.id FROM nodes n NOT INDEXED WHERE n.present=1 AND n.kind='file' AND n.sample_hash IN
+                       (SELECT sample_hash FROM nodes NOT INDEXED WHERE present=1 AND kind='file' AND sample_hash IS NOT NULL
+                        GROUP BY sample_hash HAVING COUNT(*)>1)
+                     ORDER BY n.size DESC, n.sample_hash, n.path",
+                )?;
+                if under.is_empty() { Ok(ids) } else { within(ids) }
+            }
             "junk" => {
                 let mut q = self.con.prepare("SELECT id,cats FROM eff WHERE isdir=0 AND (cats!='' OR score IS NOT NULL) ORDER BY size DESC")?;
                 let mut rows = q.query([])?;
@@ -128,15 +145,36 @@ impl Model<'_> {
         let tool = text(a, "tool");
         let mine = self.mine(&["delete"])?;
         let mut one = self.con.prepare("SELECT n.path,n.sample_hash,e.dele FROM nodes n JOIN eff e ON e.id=n.id WHERE n.id=?1")?;
-        let mut others = self.con.prepare("SELECT COUNT(*),COALESCE(SUM(NOT e.dele),0) FROM nodes n JOIN eff e ON e.id=n.id WHERE n.sample_hash=?1 AND n.present=1 AND n.id!=?2")?;
+        // copies with only one left staying, counted once: asking file by file is slow in big sets
+        let mut last: HashSet<String> = HashSet::new();
+        let near = tool == "duplicates" && self.is_small(under)?; // then ask only about the copies met
+        if tool == "duplicates" && !near {
+            let mut q = self.con.prepare(
+                "SELECT n.sample_hash FROM nodes n NOT INDEXED CROSS JOIN eff e ON e.id=n.id
+                 WHERE n.present=1 AND n.sample_hash IS NOT NULL GROUP BY n.sample_hash HAVING COUNT(*)>1 AND SUM(NOT e.dele)=1",
+            )?;
+            last = q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        }
+        let mut staying = self.con.prepare("SELECT SUM(NOT e.dele)=1 FROM nodes n JOIN eff e ON e.id=n.id WHERE n.sample_hash=?1 AND n.present=1")?;
+        let mut asked: HashMap<String, bool> = HashMap::new();
         let (mut rows, mut hidden) = (Vec::new(), 0);
         for id in self.tool_ids(tool, under, a)? {
             let (path, digest, gone): (Vec<u8>, Option<String>, bool) = one.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             let mut state = if gone { "remove" } else if self.nearest(&mine, id)?.is_some() { "keep" } else { "" };
             // the one copy left after the others were removed is settled too
-            if let (true, "duplicates", Some(digest)) = (state.is_empty(), tool, digest) {
-                let (n, staying): (i64, i64) = others.query_row(rusqlite::params![digest, id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                if n > 0 && staying == 0 {
+            if let (true, Some(d)) = (state.is_empty(), digest) {
+                let only = match near {
+                    false => last.contains(&d),
+                    true => match asked.get(&d) {
+                        Some(&known) => known,
+                        None => {
+                            let found: bool = staying.query_row([&d], |r| r.get(0))?;
+                            asked.insert(d, found);
+                            found
+                        }
+                    },
+                };
+                if only {
                     state = "keep";
                 }
             }
@@ -152,6 +190,49 @@ impl Model<'_> {
             _ => {}
         }
         Ok((rows, hidden))
+    }
+
+    /// The left side of the Tools page: folders under `at`, `depth` levels down, each with how
+    /// much of it the tool is about. Reads only the saved folder totals, never the files.
+    pub fn tool_tree(&self, a: &Value) -> Result<Value> {
+        self.refresh()?;
+        if text(a, "tool") != "duplicates" {
+            return Err("Unknown tool".into());
+        }
+        let at = raw(text(a, "at"));
+        let depth = number(&a["depth"]).unwrap_or(2).clamp(1, 6) as usize;
+        const COLUMNS: &str = "id,path,name,n,size,duplicate,dupsize";
+        type Row = (i64, Vec<u8>, Vec<u8>, i64, i64, i64, i64);
+        let read = |r: &rusqlite::Row| -> rusqlite::Result<Row> {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+        };
+        let top = self
+            .con
+            .query_row(&format!("SELECT {COLUMNS} FROM vd WHERE side=0 AND path=?1"), [&at], read)
+            .map_err(|_| "No such folder")?;
+        let mut kids = self
+            .con
+            .prepare(&format!("SELECT {COLUMNS} FROM vd WHERE parent=?1 AND n>0 ORDER BY size DESC LIMIT ?2"))?;
+        // every folder directly here is listed; deeper, only what is big enough to be seen
+        fn node(kids: &mut rusqlite::Statement, read: &dyn Fn(&rusqlite::Row) -> rusqlite::Result<Row>, r: &Row, level: usize, depth: usize, seen: i64) -> Result<Value> {
+            let (id, path, leaf, n, size, hit, hitsize) = r;
+            let mut children = Vec::new();
+            if level < depth && (level == 0 || *size >= seen) {
+                let found: Vec<Row> = kids.query_map(rusqlite::params![id, if level == 0 { 1000 } else { 60 }], read)?.collect::<rusqlite::Result<_>>()?;
+                for child in &found {
+                    children.push(node(kids, read, child, level + 1, depth, seen)?);
+                }
+            }
+            Ok(json!({ "name": name(leaf), "path": name(path), "kind": "dir", "count": n, "size": size, "hit": hit,
+                "hitsize": hitsize, "ids": [], "children": children }))
+        }
+        node(&mut kids, &read, &top, 0, depth, top.4 / 300)
+    }
+
+    /// Does `under` name a folder small enough to read on its own? ("" never is.)
+    fn is_small(&self, under: &[u8]) -> Result<bool> {
+        let files: Option<i64> = self.con.query_row("SELECT n FROM vd WHERE side=0 AND path=?1", [under], |r| r.get(0)).ok();
+        Ok(!under.is_empty() && files.is_some_and(|n| n < SMALL))
     }
 
     pub fn tool_list(&self, a: &Value) -> Result<Value> {

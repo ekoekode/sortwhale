@@ -32,6 +32,8 @@ CREATE TABLE IF NOT EXISTS steps (run INTEGER, seq INTEGER, src BLOB, dst BLOB, 
   files INTEGER, bytes INTEGER, trash INTEGER, done INTEGER NOT NULL DEFAULT 0,
   mtime INTEGER,                      -- of a file, as indexed when the run began
   PRIMARY KEY (run, seq));
+-- what a run left where it was, and why
+CREATE TABLE IF NOT EXISTS skips (run INTEGER, src BLOB, dst BLOB, reason TEXT);
 ";
 
 const GO: u8 = 0;
@@ -165,7 +167,7 @@ impl Runner {
         if !snapshot {
             return Err("Take a snapshot or backup first".into());
         }
-        let (moves, mut problems) = executor::operations(model)?;
+        let (moves, mut problems, skipped) = executor::planned(model)?;
         let broken = model.broken()?.len();
         if broken > 0 && links_ok != broken {
             return Err(format!("Confirm the {broken} project links this plan would break").into());
@@ -177,7 +179,10 @@ impl Runner {
             return Err(first.into());
         }
         if moves.is_empty() {
-            return Err("Nothing to move".into());
+            return Err(match skipped.len() {
+                0 => "Nothing to move".into(),
+                n => format!("Nothing to move: all {n} would collide. See the skipped list.").into(),
+            });
         }
         if !writable(&executor::root(con)?) {
             return Err("The folder is mounted read-only".into());
@@ -195,6 +200,9 @@ impl Runner {
                  (SELECT mtime_ns FROM nodes WHERE path=?3 AND present=1 AND kind='file'))")?;
             for (i, m) in moves.iter().enumerate() {
                 add.execute(params![number, i as i64, m.src, m.dst, m.dir, m.files, m.bytes, m.trash])?;
+            }
+            for s in &skipped {
+                t.execute("INSERT INTO skips VALUES (?1,?2,?3,?4)", params![number, s.item.src, s.item.dst, s.reason])?;
             }
             // files sent to be re-encoded wait in a queue of their own, with the profile chosen now
             crate::reencode::prepare(&t)?;
@@ -424,7 +432,12 @@ fn work(con: &Connection, root: &Path, run: i64, shared: &Shared, pace: f64) -> 
         t.execute("UPDATE runs SET seconds=?1 WHERE id=?2", params![spent, run])?;
         t.commit()?;
     }
-    let message = if back { "Everything is back where it was" } else { "All moves made" };
+    let left: i64 = con.query_row("SELECT COUNT(*) FROM skips WHERE run=?1", [run], |r| r.get(0))?;
+    let message = match (back, left) {
+        (true, _) => "Everything is back where it was".to_string(),
+        (false, 0) => "All moves made".to_string(),
+        (false, n) => format!("All moves made. {n} skipped: see the list below."),
+    };
     con.execute(
         "UPDATE runs SET state='done', finished=?1, message=?2 WHERE id=?3",
         params![db::now(), message, run],

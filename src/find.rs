@@ -40,6 +40,22 @@ pub struct Filter {
     pub born: (String, String),
 }
 
+/// Where a suggested move stands, from what is said about the item.
+fn answered(nomove: bool, delete: Option<&(String, String)>, planned: Option<&(String, String)>, dest: &[u8]) -> &'static str {
+    if nomove {
+        "rejected"
+    } else if delete.is_some_and(|v| v.0 == "1") {
+        "deleted"
+    } else {
+        match planned {
+            None => "pending",
+            Some(d) if d.0 != enc(dest) => "changed",
+            Some(d) if d.1 == "index" => "applied",
+            Some(_) => "accepted",
+        }
+    }
+}
+
 impl Filter {
     fn media(&self) -> bool {
         !self.codec.is_empty() || self.rate.0.is_some() || self.rate.1.is_some() || self.depth.0.is_some() || self.depth.1.is_some() || self.height > 0
@@ -557,6 +573,24 @@ impl Model<'_> {
         Ok(out)
     }
 
+    /// How many suggested moves are still unanswered, without building the list.
+    pub fn moves_waiting(&self) -> Result<i64> {
+        let mut said: HashMap<i64, HashMap<String, (String, String)>> = HashMap::new();
+        for ((node, field), row) in self.rows(self.open_line()?)? {
+            said.entry(node).or_default().insert(field, row);
+        }
+        let mut q = self.con.prepare("SELECT n.id,p.dest FROM proposals p JOIN nodes n ON n.id=p.node_id WHERE n.present=1")?;
+        let mut rows = q.query([])?;
+        let mut waiting = 0;
+        while let Some(r) = rows.next()? {
+            let (id, dest): (i64, Vec<u8>) = (r.get(0)?, r.get(1)?);
+            let get = |f: &str| said.get(&id).and_then(|m| m.get(f));
+            let now = answered(get("nomove").is_some(), get("delete"), get("dest"), &dest);
+            waiting += i64::from(now == "pending" || now == "applied");
+        }
+        Ok(waiting)
+    }
+
     /// Suggested moves and what you have decided about each.
     /// `public` leaves out private items.
     pub fn moves(&self, needle: &str, state: &str, reason: &str, sort: &str, under: &[u8], public: bool) -> Result<Value> {
@@ -583,18 +617,7 @@ impl Model<'_> {
             reasons.insert(why.clone());
             let mine = said.get(&id);
             let get = |f: &str| mine.and_then(|m| m.get(f));
-            let now = if get("nomove").is_some() {
-                "rejected"
-            } else if get("delete").is_some_and(|v| v.0 == "1") {
-                "deleted"
-            } else {
-                match get("dest") {
-                    None => "pending",
-                    Some(d) if d.0 != enc(&dest) => "changed",
-                    Some(d) if d.1 == "index" => "applied",
-                    Some(_) => "accepted",
-                }
-            };
+            let now = answered(get("nomove").is_some(), get("delete"), get("dest"), &dest);
             let both = if words.is_empty() { String::new() } else { format!("{}\n{}", lossy(&path), lossy(&dest)) };
             let right = match state {
                 "" => true,

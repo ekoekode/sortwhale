@@ -180,7 +180,7 @@ fn totals(con: &Connection) -> Result<Value> {
     // each set keeps one copy; hard links share their space, so they are one copy
     let (sets, extra, freed): (i64, i64, i64) = con.query_row(
         "SELECT COUNT(*), COALESCE(SUM(c-1),0), COALESCE(SUM((c-1)*size),0) FROM
-           (SELECT size, COUNT(DISTINCT dev||':'||inode) c FROM nodes
+           (SELECT size, COUNT(DISTINCT dev||':'||inode) c FROM nodes NOT INDEXED
             WHERE present=1 AND sample_hash IS NOT NULL GROUP BY sample_hash HAVING c>1)",
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),

@@ -108,6 +108,13 @@ impl<'a> Model<'a> {
         if !has {
             con.execute("ALTER TABLE eff ADD COLUMN rec TEXT", [])?;
         }
+        let counted: bool = con.prepare("SELECT 1 FROM pragma_table_info('vd') WHERE name='dupsize'")?.exists([])?;
+        if !counted {
+            let t = con.unchecked_transaction()?;
+            con.execute("ALTER TABLE vd ADD COLUMN dupsize INTEGER DEFAULT 0", [])?;
+            Model { con, view: None }.fill_dupsize()?;
+            t.commit()?;
+        }
         // the date range on the media page: without it, min and max read every file row
         con.execute("CREATE INDEX IF NOT EXISTS nodes_born ON nodes(born) WHERE kind='file' AND present=1 AND born>0", [])?;
         // folder sizes by path (one lookup per suggested folder move), and the issue count per scan
@@ -115,6 +122,8 @@ impl<'a> Model<'a> {
         let _ = con.execute("CREATE INDEX IF NOT EXISTS issues_scan ON issues(scan_id)", []);
         // the rules page counts every file name: from this narrow copy, not from the wide file rows
         con.execute("CREATE INDEX IF NOT EXISTS nodes_name_size ON nodes(name, size) WHERE present=1", [])?;
+        // the few colliding files, found before and after each change
+        con.execute("CREATE INDEX IF NOT EXISTS eff_conflict ON eff(conflict) WHERE conflict=1", [])?;
         // without it every sidebar refresh scanned the whole tree to count a few marked files
         con.execute("CREATE INDEX IF NOT EXISTS eff_rec ON eff(rec) WHERE rec IS NOT NULL", [])?;
         con.execute(
@@ -450,30 +459,68 @@ impl<'a> Model<'a> {
         if todo.is_empty() || dry_run {
             return Ok(out);
         }
-        let t = self.con.unchecked_transaction()?;
-        t.execute(
-            "INSERT INTO change_sets(author,label,created,line) VALUES (?1,?2,?3,?4)",
-            params![author, label, db::now(), line],
-        )?;
-        let set = t.last_insert_rowid();
-        let mut changed = Vec::new();
-        for (key, old, new) in todo {
-            t.prepare_cached("INSERT INTO changes VALUES (?1,?2,?3,?4,?5,?6,?7)")?.execute(params![
-                set,
-                key.0,
-                key.1,
-                old.as_ref().map(|s| &s.0),
-                old.as_ref().map(|s| &s.1),
-                new.as_ref().map(|s| &s.0),
-                new.as_ref().map(|s| &s.1)
-            ])?;
-            self.write(line, key.0, &key.1, new.as_ref())?;
-            changed.push(key);
+        let mut todo = todo;
+        let asked = crate::clash::choice() != crate::clash::OnClash::Allow;
+        // a second and third round only after renaming or skipping what clashed
+        for round in 0.. {
+            let before: HashSet<i64> = if asked { self.clashing()?.iter().map(|h| h.0).collect() } else { HashSet::new() };
+            let mut old = HashMap::new();
+            let t = self.con.unchecked_transaction()?;
+            t.execute(
+                "INSERT INTO change_sets(author,label,created,line) VALUES (?1,?2,?3,?4)",
+                params![author, label, db::now(), line],
+            )?;
+            let set = t.last_insert_rowid();
+            let mut changed = Vec::new();
+            for (key, was, new) in &todo {
+                t.prepare_cached("INSERT INTO changes VALUES (?1,?2,?3,?4,?5,?6,?7)")?.execute(params![
+                    set,
+                    key.0,
+                    key.1,
+                    was.as_ref().map(|s| &s.0),
+                    was.as_ref().map(|s| &s.1),
+                    new.as_ref().map(|s| &s.0),
+                    new.as_ref().map(|s| &s.1)
+                ])?;
+                self.write(line, key.0, &key.1, new.as_ref())?;
+                changed.push(key.clone());
+            }
+            self.after(&changed)?;
+            let new: Vec<crate::clash::Hit> =
+                if asked { self.clashing()?.into_iter().filter(|h| !before.contains(&h.0)).collect() } else { Vec::new() };
+            if new.is_empty() {
+                t.commit()?;
+                out.change_set = Some(set);
+                out.changes = todo.len();
+                return Ok(out);
+            }
+            let found = {
+                // where they were, read with the attempt undone, then the attempt again to name them
+                t.rollback()?;
+                for hit in &new {
+                    if let Some(was) = self.con.query_row("SELECT vpath,dele FROM eff WHERE id=?1", [hit.0], |r| Ok((r.get(0)?, r.get(1)?))).optional()? {
+                        old.insert(hit.0, was);
+                    }
+                }
+                let again = self.con.unchecked_transaction()?;
+                for (key, _, new) in &todo {
+                    self.write(line, key.0, &key.1, new.as_ref())?;
+                }
+                self.after(&changed)?;
+                let found = self.weigh_clash(&new, &old)?;
+                again.rollback()?;
+                found
+            };
+            if round == 3 {
+                return Err("Nothing changed: those files keep colliding".into());
+            }
+            self.settle(line, author, &mut todo, found)?;
+            if todo.is_empty() {
+                out.changes = 0;
+                return Ok(out);
+            }
         }
-        self.after(&changed)?;
-        t.commit()?;
-        out.change_set = Some(set);
-        Ok(out)
+        unreachable!()
     }
 
     /// Undo a change set, or redo an undone one. Later edits are left alone.
@@ -494,6 +541,8 @@ impl<'a> Model<'a> {
             .prepare("SELECT node_id,field,old,old_author,new,new_author FROM changes WHERE set_id=?1")?
             .query_map([set], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
             .collect::<rusqlite::Result<_>>()?;
+        let asked = crate::clash::choice() != crate::clash::OnClash::Allow;
+        let before: HashSet<i64> = if asked { self.clashing()?.iter().map(|h| h.0).collect() } else { HashSet::new() };
         let t = self.con.unchecked_transaction()?;
         let (mut skipped, mut changed) = (0, Vec::new());
         for (node, field, old, old_a, new, new_a) in rows {
@@ -509,6 +558,14 @@ impl<'a> Model<'a> {
         }
         t.execute("UPDATE change_sets SET undone=?1 WHERE id=?2", params![!undone, set])?;
         self.after(&changed)?;
+        if asked {
+            let new: Vec<_> = self.clashing()?.into_iter().filter(|h| !before.contains(&h.0)).collect();
+            if !new.is_empty() {
+                // undo has nothing to rename or skip: it is all or nothing
+                let paths = new.iter().take(20).map(|h| crate::browse::name(&h.1)).collect();
+                return Err(crate::clash::Clash { count: new.len(), paths, ..Default::default() }.into());
+            }
+        }
         t.commit()?;
         Ok((!undone, skipped))
     }

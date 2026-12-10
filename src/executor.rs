@@ -102,15 +102,32 @@ fn above(path: &[u8]) -> impl Iterator<Item = &[u8]> {
     path.iter().enumerate().filter(|(_, &b)| b == b'/').map(move |(i, _)| &path[..i])
 }
 
-/// The renames the open plan asks for, and what stands in the way.
+/// A move left out of the run because of what is in its way.
+#[derive(Debug, Clone)]
+pub struct Skip {
+    pub item: Move,
+    pub reason: String,
+    /// a different name would get it there
+    pub renamable: bool,
+}
+
+/// The renames the open plan asks for, and what stands in the way. Moves that would collide are
+/// left out (see `planned`): nothing is ever overwritten, and the rest can still be moved.
 pub fn operations(model: &Model) -> Result<(Vec<Move>, Vec<String>)> {
+    let (moves, problems, _) = planned(model)?;
+    Ok((moves, problems))
+}
+
+/// `operations`, and what was left out and why.
+pub fn planned(model: &Model) -> Result<(Vec<Move>, Vec<String>, Vec<Skip>)> {
     let line = model.open_line()?;
     if model.plan_of(line)? != line {
         return Err("Merge or leave the branch first: only a plan can be applied".into());
     }
     let (moves, _) = changes(model)?;
-    let problems = blockers(model, line, &moves)?;
-    Ok((moves, problems))
+    let problems = blockers(model, line)?;
+    let (moves, skipped) = apart(model.con, moves)?;
+    Ok((moves, problems, skipped))
 }
 
 /// Everything the open version, plan or branch, would change on disk.
@@ -248,15 +265,12 @@ pub fn changes(model: &Model) -> Result<(Vec<Move>, Vec<String>)> {
     Ok((moves, Vec::new()))
 }
 
-fn blockers(model: &Model, line: i64, moves: &[Move]) -> Result<Vec<String>> {
+/// What stops the whole run.
+fn blockers(model: &Model, line: i64) -> Result<Vec<String>> {
     let con = model.con;
     let mut out = Vec::new();
     if con.prepare("SELECT 1 FROM scans WHERE finished IS NULL")?.exists([])? {
         out.push("The index is incomplete. Resume it first.".to_string());
-    }
-    let clashes: i64 = con.query_row("SELECT COUNT(*) FROM eff WHERE conflict=1", [], |r| r.get(0))?;
-    if clashes > 0 {
-        out.push(format!("{clashes} files would collide. Fix them under Conflicts."));
     }
     let unreviewed: i64 = con.query_row(
         "SELECT COUNT(*) FROM decisions d JOIN nodes n ON n.id=d.node_id JOIN eff e ON e.id=n.id
@@ -270,45 +284,57 @@ fn blockers(model: &Model, line: i64, moves: &[Move]) -> Result<Vec<String>> {
             "{unreviewed} suggested deletes are not reviewed. Open Deletes to keep or confirm them."
         ));
     }
+    Ok(out)
+}
+
+/// Separate the moves that can be made from those with something in the way, by the index and by
+/// what is on disk now.
+fn apart(con: &Connection, moves: Vec<Move>) -> Result<(Vec<Move>, Vec<Skip>)> {
     let targets: HashSet<Vec<u8>> = moves.iter().map(|m| lower(&m.dst)).collect();
     let mut taken: HashSet<Vec<u8>> = HashSet::new();
-    let mut blocked: Vec<Vec<u8>> = Vec::new();
+    let mut files_there: HashSet<Vec<u8>> = HashSet::new();
     let needed: HashSet<Vec<u8>> = targets.iter().flat_map(|t| above(t).map(<[u8]>::to_vec)).collect();
     let mut q = con.prepare("SELECT path,kind FROM nodes WHERE present=1")?;
     let mut rows = q.query([])?;
     while let Some(r) = rows.next()? {
         let path = lower(&r.get::<_, Vec<u8>>(0)?);
-        // a file already sitting where a destination folder has to go blocks it too
         if targets.contains(&path) {
             taken.insert(path.clone());
         }
+        // a file already sitting where a destination folder has to go blocks it too
         if needed.contains(&path) && r.get::<_, String>(1)? != "dir" {
-            blocked.push(path);
+            files_there.insert(path);
         }
     }
-    blocked.sort();
-    for file in blocked.iter().take(MOST_PROBLEMS) {
-        out.push(format!("A file is where a folder has to go: {}", name(file)));
-    }
+    let disk = root(con).ok();
+    let bin = below(&db::folders(con)?.1).0;
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    let (mut go, mut skipped) = (Vec::new(), Vec::new());
     for m in moves {
-        if out.len() >= MOST_PROBLEMS {
-            break;
-        }
         let key = lower(&m.dst);
-        if seen.contains(&key) {
-            out.push(format!("Two items go to {}", name(&m.dst)));
-        } else if taken.contains(&key) {
-            out.push(format!("Something is already at {}", name(&m.dst)));
-        } else if needed.contains(&key) {
-            out.push(format!("Target conflicts with a folder needed by another move: {}", name(&m.dst)));
+        let blocked = above(&key).find(|f| files_there.contains(*f)).map(name);
+        let (reason, renamable) = if let Some(file) = blocked {
+            (format!("A file is where a folder has to go: {file}"), false)
         } else if key.starts_with(&below(&lower(&m.src)).0) {
-            out.push(format!("A folder would move into itself: {}", name(&m.src)));
-        }
-        seen.insert(key);
+            ("A folder would move into itself".to_string(), false)
+        } else if seen.contains(&key) {
+            ("Another item is going to that name".to_string(), true)
+        } else if taken.contains(&key) {
+            ("Something is already at that name".to_string(), true)
+        } else if needed.contains(&key) {
+            ("Another move needs a folder with that name".to_string(), true)
+        } else if disk.as_ref().is_some_and(|r| present(&join(r, &m.dst)) && present(&join(r, &m.src))) {
+            ("Something not in the index is already at that name".to_string(), true)
+        } else {
+            seen.insert(key);
+            go.push(m);
+            continue;
+        };
+        // what is thrown out keeps its own path under the deleted folder, so a new name cannot help
+        let renamable = renamable && !m.dst.starts_with(&bin) && crate::organize::package_of(&m.dst).is_none_or(|p| p.len() == m.dst.len());
+        skipped.push(Skip { item: m, reason, renamable });
     }
-    out.truncate(MOST_PROBLEMS);
-    Ok(out)
+    Ok((go, skipped))
 }
 
 /// (size, mtime in nanoseconds), as the index stores them.
@@ -469,4 +495,50 @@ pub fn listed(out: &mut Value, moves: &[Move], needle: &str, kind: &str, sort: &
     }
     out["matching"] = found.len().into();
     out["sample"] = shown(found.into_iter()).into();
+}
+
+fn skip_json(src: &[u8], dst: &[u8], reason: &str, renamable: bool) -> Value {
+    json!({ "from": name(src), "to": name(dst), "reason": reason, "renamable": renamable })
+}
+
+/// What the Apply screen lists as left out.
+pub fn skips_shown(skipped: &[Skip]) -> Value {
+    json!({ "count": skipped.len(), "renamable": skipped.iter().filter(|s| s.renamable).count(),
+        "items": skipped.iter().take(200).map(|s| skip_json(&s.item.src, &s.item.dst, &s.reason, s.renamable)).collect::<Vec<_>>() })
+}
+
+/// Give every skipped item that can take one a new name in the plan, "clip (2).mov", so the next
+/// run moves it with the rest. One change, undone in one step.
+pub fn rename_skipped(model: &Model) -> Result<Value> {
+    let (moves, _, skipped) = planned(model)?;
+    let con = model.con;
+    let disk = root(con).ok();
+    let sorted_into_waiting = below(&db::recode_folder(con)?).0;
+    let mut used: HashSet<Vec<u8>> = moves.iter().map(|m| lower(&m.dst)).collect();
+    let mut q = con.prepare("SELECT path FROM nodes WHERE present=1")?;
+    for path in q.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
+        used.insert(lower(&path?));
+    }
+    let mut node = con.prepare("SELECT id FROM nodes WHERE present=1 AND path=?1")?;
+    let mut edits = Vec::new();
+    for s in skipped.iter().filter(|s| s.renamable) {
+        let m = &s.item;
+        let at = m.dst.iter().rposition(|&c| c == b'/').map_or(0, |i| i + 1);
+        let (folder, leaf) = m.dst.split_at(at);
+        let dot = leaf.iter().rposition(|&c| c == b'.').filter(|&i| i > 0 && !m.dir).unwrap_or(leaf.len());
+        for n in 2.. {
+            let fresh = [folder, &leaf[..dot], format!(" ({n})").as_bytes(), &leaf[dot..]].concat();
+            if used.contains(&lower(&fresh)) || disk.as_ref().is_some_and(|r| present(&join(r, &fresh))) {
+                continue;
+            }
+            used.insert(lower(&fresh));
+            let id: i64 = node.query_row([&m.src], |r| r.get(0))?;
+            // a file waiting to be re-encoded is planned where it will be sorted
+            let planned = fresh.strip_prefix(&sorted_into_waiting[..]).filter(|_| m.recode).unwrap_or(&fresh);
+            edits.push(crate::plan::edit(id, "dest", Some(&crate::plan::enc(planned))));
+            break;
+        }
+    }
+    let done = model.apply("user", &format!("Rename skipped ({})", edits.len()), &edits)?;
+    Ok(json!({ "changes": done.changes, "locked": done.locked, "change_set": done.change_set }))
 }

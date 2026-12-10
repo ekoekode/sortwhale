@@ -116,8 +116,8 @@ const quiet = run => ev => { ev.stopPropagation(); run(); };
 const STATE_COLORS = { deleted: COLORS.deleted, pending: COLORS.candidate, applied: COLORS.candidate, accepted: COLORS.verified, changed: COLORS.moved, rejected: COLORS.private };
 async function moves() {
   const f = filters.moves ||= {};
-  const out = await call("moves", { q: f.q, state: todoOnly ? "undecided" : f.state, reason: f.reason, sort: f.sort, under: reviewUnder });
-  const decidedMoves = todoOnly ? (await call("moves", { q: f.q, reason: f.reason, under: reviewUnder })).total - out.total : 0;
+  const out = await call("moves", { q: f.q, state: todoOnly ? "undecided" : f.state, both: todoOnly, reason: f.reason, sort: f.sort, under: reviewUnder });
+  const decidedMoves = todoOnly ? out.all - out.total : 0;
   return [reviewTabs(decidedMoves), filterBar("moves", redrawReview, { files: false, placeholder: "Search path or destination",
     more: [["state", [["", "Any state"], ["undecided", "Not reviewed"], ["applied", "In plan, not reviewed"], ["pending", "Not in plan"], ["accepted", "Accepted"], ["changed", "Moved elsewhere"], ["rejected", "Rejected"], ["deleted", "Marked delete"]]],
       ["reason", [["", "All reasons"], ...out.reasons.map(r => [r, r])]]],
@@ -146,8 +146,8 @@ const GROUP_STATUS = { read: "", check: "Not fully read, so some clips are unkno
 let projectLimit = 50;
 async function projects() {
   const f = filters.projects ||= {};
-  const out = await call("projects", { filter: criteria("projects"), sort: f.sort || "unused", under: reviewUnder, review: todoOnly ? "todo" : "", limit: projectLimit });
-  const decidedProjects = todoOnly ? (await call("projects", { filter: criteria("projects"), under: reviewUnder, review: "", limit: 1 })).total - out.total : 0;
+  const out = await call("projects", { filter: criteria("projects"), sort: f.sort || "unused", under: reviewUnder, review: todoOnly ? "todo" : "", both: todoOnly, limit: projectLimit });
+  const decidedProjects = todoOnly ? out.all - out.total : 0;
   let have = out.groups.length;
   // Where the project is and where it should go, with a way to type somewhere else.
   const places = g => {

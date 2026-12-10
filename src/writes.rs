@@ -9,8 +9,13 @@ use crate::plan::{check_dest_in, edit, enc, Applied, Edit, Model};
 use crate::{db, Result};
 
 pub fn changes(route: &str, a: &Value) -> bool {
-    matches!(route, "edit" | "flip" | "keep_only" | "keep_folder" | "keep_set" | "protect" | "mark_spare" | "mark_leftovers" | "keep_all" | "keep_set_all" | "apply_page" | "tool_apply" | "tool_recode" | "put_back" | "buckets" | "rules_save" | "rules_run" | "like_apply" | "file_projects" | "suggest_all" | "confirm_deletes")
+    matches!(route, "edit" | "flip" | "keep_only" | "keep_folder" | "keep_set" | "protect" | "mark_spare" | "mark_leftovers" | "keep_all" | "keep_set_all" | "apply_page" | "tool_apply" | "tool_recode" | "put_back" | "buckets" | "rules_save" | "rules_run" | "like_apply" | "file_projects" | "suggest_all" | "confirm_deletes" | "rename_skipped")
         || (route == "branches" && !text(a, "action").is_empty())
+}
+
+/// A write request that was only asked what it would do.
+pub fn preview(route: &str, a: &Value) -> bool {
+    matches!(route, "apply_page" | "confirm_deletes") && flag(&a["dry"])
 }
 
 fn numbers(v: &Value) -> Result<Vec<i64>> {

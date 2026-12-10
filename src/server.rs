@@ -1,28 +1,35 @@
 //! The web server. On this machine it listens on 127.0.0.1 and needs the launch token. To
 //! serve other machines (a container) it insists on a password and HTTPS.
 //!
-//! Deliberately small: one request per connection, no chunked bodies, strict limits, and
-//! nothing is read beyond the headers until the sender has been checked.
+//! hyper speaks HTTP and keeps connections open; everything that decides is here. Strict limits,
+//! no chunked request bodies, nothing is read beyond the headers until the sender has been
+//! checked, and a refused request ends its connection.
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use rusqlite::Connection;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use rustls::ServerConfig;
 use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::api::Reader;
 use crate::jobs::Job;
 use crate::plan::Model;
 use crate::runner::Runner;
-use crate::{claude, db, executor, jobs, media, reencode, writes, Result};
+use crate::{api, claude, db, executor, jobs, media, reencode, writes, Result};
 
 macro_rules! page {
     ($name:literal, $kind:literal) => {
@@ -31,7 +38,7 @@ macro_rules! page {
 }
 
 const HTML: &str = include_str!("../web/index.html");
-const PAGES: [(&str, &str, &str); 11] = [
+const PAGES: [(&str, &str, &str); 12] = [
     page!("style.css", "text/css"),
     page!("core.js", "text/javascript"),
     page!("selection.js", "text/javascript"),
@@ -42,8 +49,19 @@ const PAGES: [(&str, &str, &str); 11] = [
     page!("reencode.js", "text/javascript"),
     page!("run.js", "text/javascript"),
     page!("home.js", "text/javascript"),
+    page!("tools.js", "text/javascript"),
     page!("app.js", "text/javascript"),
 ];
+
+/// The page and its files, compressed once.
+static ZIPPED: std::sync::LazyLock<HashMap<&'static str, Vec<u8>>> = std::sync::LazyLock::new(|| {
+    let zip = |text: &str| {
+        let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let _ = out.write_all(text.as_bytes());
+        out.finish().unwrap_or_default()
+    };
+    PAGES.iter().map(|p| (p.0, zip(p.2))).chain([("/", zip(HTML))]).collect()
+});
 
 /// Changes whenever any file of the page does, so a tab left open through an update reloads.
 static BUILD: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -56,7 +74,9 @@ const BODY_MOST: usize = 5_000_000;
 const UPLOAD_MOST: usize = 250_000_000; // a snapshot sent back
 const UPLOAD_PATIENCE: Duration = Duration::from_secs(600);
 const PATIENCE: Duration = Duration::from_secs(30); // for a whole request to arrive
-const CONNECTIONS: usize = 64;
+const CONNECTIONS: usize = 128;
+const KEEP_MOST: usize = 96; // past this many, each connection is closed after its answer
+const IDLE: Duration = Duration::from_secs(10); // for the next request's headers to arrive
 
 pub struct Options {
     pub db: PathBuf,
@@ -177,7 +197,7 @@ pub(crate) fn backup_is_current(db: &Path) -> bool {
 
 const LANES: usize = 3;
 /// Requests that only read, and may be answered beside each other.
-const SIDE_BY_SIDE: [&str; 29] = ["project_dates", "keeper_rules", "rules_preview", "like_preview", "only_here", "leftovers", "protected", "spare", "folder_sets", "list", "search", "info", "tags", "moves", "years", "media_summary", "recode_list", "projects", "folders",
+const SIDE_BY_SIDE: [&str; 38] = ["summary", "branches", "sides", "stats", "tool_tree", "tool", "tool_media", "tool_moves", "tool_projects", "project_dates", "keeper_rules", "rules_preview", "like_preview", "only_here", "leftovers", "protected", "spare", "folder_sets", "list", "search", "info", "tags", "moves", "years", "media_summary", "recode_list", "projects", "folders",
     "deletions", "duplicates", "diff", "tiers", "pile", "conflicts", "history", "changes", "branch_changes", "compare"];
 
 struct Lane {
@@ -348,22 +368,31 @@ impl Running {
     }
 
     pub fn serve(self) {
-        let open = Arc::new(AtomicUsize::new(0));
-        for stream in self.listener.incoming() {
-            let Ok(stream) = stream else {
-                std::thread::sleep(Duration::from_millis(100));
-                continue;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2) // they only move bytes; the work is on the blocking threads
+            .max_blocking_threads(CONNECTIONS)
+            .enable_all()
+            .build()
+            .expect("could not start the web server");
+        runtime.block_on(async move {
+            let listener = match self.listener.set_nonblocking(true).and_then(|()| tokio::net::TcpListener::from_std(self.listener)) {
+                Ok(listener) => listener,
+                Err(e) => return eprintln!("Could not listen: {e}"),
             };
-            if open.fetch_add(1, Ordering::SeqCst) >= CONNECTIONS {
-                open.fetch_sub(1, Ordering::SeqCst);
-                continue; // dropped
+            let open = Arc::new(AtomicUsize::new(0));
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
+                if open.fetch_add(1, Ordering::SeqCst) >= CONNECTIONS {
+                    open.fetch_sub(1, Ordering::SeqCst);
+                    continue; // dropped
+                }
+                let (server, slot) = (self.server.clone(), Slot(open.clone()));
+                tokio::spawn(server.connection(Patient { inner: stream, stuck: None }, slot));
             }
-            let (server, slot) = (self.server.clone(), Slot(open.clone()));
-            std::thread::spawn(move || {
-                let _slot = slot; // given back however the request ends, a panic included
-                let _ = server.connection(stream);
-            });
-        }
+        });
     }
 }
 
@@ -375,30 +404,45 @@ impl Drop for Slot {
     }
 }
 
-/// All reading must finish by one deadline, so a client that dribbles bytes (even during the
-/// TLS handshake) cannot hold a place for ever.
-struct Timed {
-    stream: TcpStream,
-    until: Arc<Mutex<Instant>>,
+/// A connection that gives up on a client which stops taking what it is sent, so it cannot hold
+/// a place for ever.
+struct Patient {
+    inner: tokio::net::TcpStream,
+    stuck: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
-impl Read for Timed {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let left = locked(&self.until).saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(std::io::ErrorKind::TimedOut.into());
+impl Patient {
+    fn wait<T>(&mut self, cx: &mut Context<'_>, got: Poll<std::io::Result<T>>) -> Poll<std::io::Result<T>> {
+        if got.is_ready() {
+            self.stuck = None;
+            return got;
         }
-        self.stream.set_read_timeout(Some(left))?;
-        self.stream.read(buffer)
+        let timer = self.stuck.get_or_insert_with(|| Box::pin(tokio::time::sleep(PATIENCE)));
+        match timer.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(Err(std::io::ErrorKind::TimedOut.into())),
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
-impl Write for Timed {
-    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        self.stream.write(buffer)
+impl AsyncRead for Patient {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffer: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buffer)
     }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.stream.flush()
+}
+
+impl AsyncWrite for Patient {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<std::io::Result<usize>> {
+        let got = Pin::new(&mut self.inner).poll_write(cx, data);
+        self.wait(cx, got)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let got = Pin::new(&mut self.inner).poll_flush(cx);
+        self.wait(cx, got)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let got = Pin::new(&mut self.inner).poll_shutdown(cx);
+        self.wait(cx, got)
     }
 }
 
@@ -406,11 +450,40 @@ struct Request {
     method: String,
     target: String,
     headers: HashMap<String, String>,
-    /// bytes already received after the headers
-    rest: Vec<u8>,
+    /// not read until whoever sent it has been checked
+    body: Option<Incoming>,
+    runtime: tokio::runtime::Handle,
+    since: Instant,
 }
 
 impl Request {
+    /// What was sent, or None for a request this server does not take: another form of address,
+    /// a body sent in pieces, or two answers to the same question (how requests get smuggled).
+    fn from(incoming: hyper::Request<Incoming>) -> Option<Request> {
+        let (head, body) = incoming.into_parts();
+        let target = head.uri.path_and_query()?.as_str();
+        if head.uri.scheme().is_some() || head.uri.authority().is_some() || !target.starts_with('/') {
+            return None;
+        }
+        if head.headers.contains_key("transfer-encoding")
+            || ["host", "content-length"].iter().any(|&n| head.headers.get_all(n).iter().count() > 1)
+        {
+            return None;
+        }
+        let mut headers = HashMap::new();
+        for (name, value) in &head.headers {
+            headers.insert(name.as_str().to_string(), std::str::from_utf8(value.as_bytes()).ok()?.trim().to_string());
+        }
+        Some(Request {
+            method: head.method.as_str().to_string(),
+            target: target.to_string(),
+            headers,
+            body: Some(body),
+            runtime: tokio::runtime::Handle::current(),
+            since: Instant::now(),
+        })
+    }
+
     fn header(&self, name: &str) -> &str {
         self.headers.get(name).map_or("", String::as_str)
     }
@@ -422,200 +495,306 @@ impl Request {
             _ => None,
         }
     }
+
+    /// The body: no more than `most` bytes, all in within `patience` of the request arriving.
+    fn body(&mut self, most: usize, patience: Duration) -> Result<Vec<u8>> {
+        let length = self.length().filter(|&n| n <= most).ok_or("Request too large")?;
+        let mut incoming = self.body.take().ok_or("Request cut short")?;
+        let left = patience.saturating_sub(self.since.elapsed());
+        let out = self.runtime.block_on(async move {
+            tokio::time::timeout(left, async {
+                let mut out = Vec::new();
+                while let Some(frame) = std::future::poll_fn(|cx| Pin::new(&mut incoming).poll_frame(cx)).await {
+                    if let Ok(data) = frame.map_err(|_| ())?.into_data() {
+                        if out.len() + data.len() > length {
+                            return Err(());
+                        }
+                        out.extend_from_slice(&data);
+                    }
+                }
+                Ok(out)
+            })
+            .await
+        });
+        match out {
+            Ok(Ok(out)) if out.len() == length => Ok(out),
+            _ => Err("Request cut short".into()),
+        }
+    }
 }
 
-fn receive(stream: &mut impl Read, buffer: &mut Vec<u8>, since: Instant) -> std::io::Result<usize> {
-    if since.elapsed() > PATIENCE {
-        return Err(std::io::ErrorKind::TimedOut.into());
-    }
-    let mut piece = [0; 4096];
-    let n = stream.read(&mut piece)?;
-    buffer.extend_from_slice(&piece[..n]);
-    Ok(n)
+struct Reply {
+    code: u16,
+    headers: Vec<(&'static str, String)>,
+    body: Content,
 }
 
-fn head(stream: &mut impl Read, since: Instant) -> Option<Request> {
-    let mut buffer = Vec::new();
-    let end = loop {
-        if let Some(at) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
-            break at;
-        }
-        if buffer.len() > HEAD_MOST || receive(stream, &mut buffer, since).ok()? == 0 {
-            return None;
-        }
-    };
-    let rest = buffer.split_off(end + 4);
-    let text = std::str::from_utf8(&buffer[..end]).ok()?;
-    let mut lines = text.split("\r\n");
-    let mut first = lines.next()?.split(' ');
-    let (method, target, version) = (first.next()?, first.next()?, first.next()?);
-    if first.next().is_some() || !version.starts_with("HTTP/1.") || !target.starts_with('/') {
-        return None;
-    }
-    let mut headers = HashMap::new();
-    for line in lines {
-        let (name, value) = line.split_once(':')?;
-        if name.is_empty() || name.contains(char::is_whitespace) {
-            return None;
-        }
-        let name = name.to_ascii_lowercase();
-        let value = value.trim().to_string();
-        // two answers to the same question is how requests get smuggled
-        if headers.insert(name.clone(), value).is_some() && (name == "host" || name == "content-length") {
-            return None;
-        }
-    }
-    if headers.contains_key("transfer-encoding") {
-        return None;
-    }
-    Some(Request { method: method.into(), target: target.into(), headers, rest })
+enum Content {
+    Bytes(Vec<u8>),
+    /// a file, already at the first byte wanted, and how many to send
+    File(File, u64),
 }
 
-fn body(stream: &mut impl Read, request: &mut Request, most: usize, since: Instant) -> Result<Vec<u8>> {
-    let length = request.length().filter(|&n| n <= most).ok_or("Request too large")?;
-    let mut out = std::mem::take(&mut request.rest);
-    while out.len() < length {
-        if receive(stream, &mut out, since)? == 0 {
-            return Err("Request cut short".into());
+/// A reply's body on its way out. A file is read on a thread of its own as the client takes it.
+enum Outgoing {
+    Whole(Option<Bytes>),
+    Pieces(tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>, u64),
+}
+
+impl Outgoing {
+    fn from(content: Content) -> Outgoing {
+        match content {
+            Content::Bytes(b) => Outgoing::Whole((!b.is_empty()).then(|| b.into())),
+            Content::File(mut file, length) => {
+                let (send, receive) = tokio::sync::mpsc::channel(2);
+                std::thread::spawn(move || {
+                    let mut left = length;
+                    while left > 0 {
+                        let mut block = vec![0; (1u64 << 18).min(left) as usize];
+                        let piece = match file.read(&mut block) {
+                            Ok(0) => Err(std::io::ErrorKind::UnexpectedEof.into()), // it shrank
+                            Ok(n) => {
+                                block.truncate(n);
+                                left -= n as u64;
+                                Ok(Bytes::from(block))
+                            }
+                            Err(e) => Err(e),
+                        };
+                        let failed = piece.is_err();
+                        if send.blocking_send(piece).is_err() || failed {
+                            break; // the client left, or the file could not be read
+                        }
+                    }
+                });
+                Outgoing::Pieces(receive, length)
+            }
         }
     }
-    out.truncate(length);
-    Ok(out)
+}
+
+impl Body for Outgoing {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<std::io::Result<Frame<Bytes>>>> {
+        match self.get_mut() {
+            Outgoing::Whole(b) => Poll::Ready(b.take().map(|b| Ok(Frame::data(b)))),
+            Outgoing::Pieces(receive, left) => receive.poll_recv(cx).map(|piece| {
+                piece.map(|p| {
+                    p.map(|b| {
+                        *left = left.saturating_sub(b.len() as u64);
+                        Frame::data(b)
+                    })
+                })
+            }),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(match self {
+            Outgoing::Whole(b) => b.as_ref().map_or(0, |b| b.len() as u64),
+            Outgoing::Pieces(_, left) => *left,
+        })
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Outgoing::Whole(b) => b.is_none(),
+            Outgoing::Pieces(_, left) => *left == 0,
+        }
+    }
 }
 
 impl Server {
-    fn connection(&self, stream: TcpStream) -> std::io::Result<()> {
-        stream.set_write_timeout(Some(PATIENCE))?;
-        let until = Arc::new(Mutex::new(Instant::now() + PATIENCE));
-        let stream = Timed { stream, until: until.clone() };
-        match &self.tls {
+    async fn connection(self: Arc<Self>, stream: Patient, slot: Slot) {
+        match self.tls.clone() {
             Some(config) => {
-                let session = ServerConnection::new(config.clone()).map_err(std::io::Error::other)?;
-                let mut secure = StreamOwned::new(session, stream);
-                self.request(&mut secure, &until)?;
-                secure.conn.send_close_notify();
-                secure.flush()
+                let handshake = tokio_rustls::TlsAcceptor::from(config).accept(stream);
+                if let Ok(Ok(secure)) = tokio::time::timeout(IDLE, handshake).await {
+                    self.talk(secure, slot).await;
+                }
             }
-            None => {
-                let mut stream = stream;
-                self.request(&mut stream, &until)
-            }
+            None => self.talk(stream, slot).await,
         }
     }
 
-    fn start_reply(&self, out: &mut impl Write, code: u16, headers: &[(&str, String)]) -> std::io::Result<()> {
-        let reason = match code {
-            200 => "OK",
-            206 => "Partial Content",
-            400 => "Bad Request",
-            401 => "Unauthorized",
-            403 => "Forbidden",
-            404 => "Not Found",
-            416 => "Range Not Satisfiable",
-            _ => "Too Many Requests",
+    /// One request after another on the same connection, until either side is done with it.
+    async fn talk(self: Arc<Self>, stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static, slot: Slot) {
+        let open = slot.0.clone();
+        let service = hyper::service::service_fn(move |incoming| {
+            let (server, crowded) = (self.clone(), open.load(Ordering::SeqCst) > KEEP_MOST);
+            async move { Ok::<_, std::convert::Infallible>(server.handle(incoming, crowded).await) }
+        });
+        let _ = hyper::server::conn::http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(IDLE)
+            .max_buf_size(HEAD_MOST)
+            .max_headers(64)
+            .title_case_headers(true)
+            .serve_connection(TokioIo::new(stream), service)
+            .await;
+    }
+
+    async fn handle(self: Arc<Self>, incoming: hyper::Request<Incoming>, crowded: bool) -> hyper::Response<Outgoing> {
+        let server = self.clone();
+        let reply = match Request::from(incoming) {
+            Some(mut request) => tokio::task::spawn_blocking(move || server.respond(&mut request)).await.ok(),
+            None => None,
         };
-        let mut head = format!("HTTP/1.1 {code} {reason}\r\nConnection: close\r\n");
-        for (name, value) in headers {
-            head += &format!("{name}: {value}\r\n");
+        let reply = reply.unwrap_or_else(|| self.reply(400, "text/plain", b""));
+        let mut out = hyper::Response::builder().status(reply.code);
+        let cached = reply.headers.iter().any(|h| h.0 == "Cache-Control");
+        for (name, value) in reply.headers {
+            out = out.header(name, value);
         }
         if self.tls.is_some() {
-            head += "Strict-Transport-Security: max-age=31536000\r\n";
+            out = out.header("Strict-Transport-Security", "max-age=31536000");
         }
-        head += "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\r\n";
-        out.write_all(head.as_bytes())
+        if !cached {
+            out = out.header("Cache-Control", "no-store"); // nothing about your files is left in a browser's cache
+        }
+        out = out.header("X-Content-Type-Options", "nosniff").header("Referrer-Policy", "no-referrer");
+        // what was refused may have more behind it that must not be read as the next request
+        if crowded || reply.code >= 400 {
+            out = out.header("Connection", "close");
+        }
+        out.body(Outgoing::from(reply.body)).unwrap_or_else(|_| hyper::Response::new(Outgoing::Whole(None)))
     }
 
-    fn reply(&self, out: &mut impl Write, code: u16, kind: &str, body: &[u8]) -> std::io::Result<()> {
+    fn reply(&self, code: u16, kind: &str, body: &[u8]) -> Reply {
         let policy = "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; \
                       base-uri 'none'; form-action 'self'";
-        let headers = [
+        let headers = vec![
             ("Content-Type", format!("{kind}; charset=utf-8")),
-            ("Content-Length", body.len().to_string()),
             ("Content-Security-Policy", policy.to_string()),
             ("X-Build", BUILD.clone()),
         ];
-        self.start_reply(out, code, &headers)?;
-        out.write_all(body)?;
-        out.flush()
+        Reply { code, headers, body: Content::Bytes(body.to_vec()) }
     }
 
-    fn json(&self, out: &mut impl Write, code: u16, value: &Value) -> std::io::Result<()> {
-        self.reply(out, code, "application/json", value.to_string().as_bytes())
+    /// The page's own files hold nothing of yours, so a browser may keep them: it asks each time
+    /// whether its copy is still this build, and gets a short "yes" or the new one.
+    fn page(&self, request: &Request, path: &str, kind: &str, content: &str) -> Reply {
+        let tag = format!("W/\"{}\"", *BUILD);
+        let same = request.header("if-none-match") == tag;
+        let zipped = ZIPPED.get(path).filter(|_| request.header("accept-encoding").contains("gzip"));
+        let body: &[u8] = match (same, zipped) {
+            (true, _) => b"",
+            (false, Some(small)) => small,
+            (false, None) => content.as_bytes(),
+        };
+        let policy = "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; \
+                      base-uri 'none'; form-action 'self'";
+        let mut headers = vec![
+            ("Content-Type", format!("{kind}; charset=utf-8")),
+            ("Content-Security-Policy", policy.to_string()),
+            ("X-Build", BUILD.clone()),
+            ("Cache-Control", "no-cache".to_string()),
+            ("ETag", tag),
+            ("Vary", "Accept-Encoding".to_string()),
+        ];
+        if !same && zipped.is_some() {
+            headers.push(("Content-Encoding", "gzip".to_string()));
+        }
+        Reply { code: if same { 304 } else { 200 }, headers, body: Content::Bytes(body.to_vec()) }
     }
 
-    fn request<S: Read + Write>(&self, stream: &mut S, until: &Mutex<Instant>) -> std::io::Result<()> {
-        let since = Instant::now();
-        let Some(mut request) = head(stream, since) else { return Ok(()) };
+    /// An answer the page may hold in memory, or (`same`) word that the one it holds still stands.
+    fn versioned(&self, body: &[u8], version: &Option<String>, same: bool) -> Reply {
+        let mut headers = vec![
+            ("Content-Type", "application/json; charset=utf-8".to_string()),
+            ("X-Build", BUILD.clone()),
+            ("X-Version", version.clone().unwrap_or_default()),
+        ];
+        if same {
+            headers.push(("X-Same", "1".to_string()));
+        }
+        Reply { code: 200, headers, body: Content::Bytes(body.to_vec()) }
+    }
+
+    fn json(&self, code: u16, value: &Value) -> Reply {
+        self.reply(code, "application/json", value.to_string().as_bytes())
+    }
+
+    fn respond(&self, request: &mut Request) -> Reply {
         // Rejecting other host names blocks DNS rebinding.
         let known = self.allowed.contains(&request.header("host").to_lowercase());
-        let (path, query) = request.target.split_once('?').unwrap_or((&request.target, ""));
+        let target = request.target.clone();
+        let (path, query) = target.split_once('?').unwrap_or((&target, ""));
         match request.method.as_str() {
             "GET" if known && path.starts_with("/file/") => {
-                // the request is in; a long download must not be cut by the time allowed for headers
-                *locked(until) = Instant::now() + Duration::from_secs(24 * 3600);
-                self.file(stream, &request, &path[6..], query)
+                self.file(request, &path[6..], query)
             }
             "GET" => {
                 let page = if path == "/" && query.is_empty() {
                     Some(("text/html", HTML))
                 } else {
-                    PAGES.iter().find(|p| p.0 == request.target).map(|p| (p.1, p.2))
+                    PAGES.iter().find(|p| p.0 == target).map(|p| (p.1, p.2))
                 };
                 match page.filter(|_| known) {
-                    Some((kind, content)) => self.reply(stream, 200, kind, content.as_bytes()),
-                    None => self.reply(stream, 404, "text/plain", b""),
+                    Some((kind, content)) => self.page(request, &target, kind, content),
+                    None => self.reply(404, "text/plain", b""),
                 }
             }
             "POST" => {
                 let route = path.strip_prefix("/api/").unwrap_or("").to_string();
                 if let Some(route) = route.strip_prefix("claude/") {
-                    if route == "upload" {
-                        *locked(until) = Instant::now() + UPLOAD_PATIENCE;
-                    }
                     let query = query.to_string();
-                    return self.claude(stream, &mut request, route, &query, since);
+                    return self.claude(request, route, &query);
                 }
                 if known && route == "login" {
-                    return self.login(stream, &mut request, since);
+                    return self.login(request);
                 }
                 let given = request.header("x-token").to_string();
                 if !known || !self.authorized(&given) {
                     let code = if self.password.is_some() { 401 } else { 403 };
-                    return self.json(stream, code, &json!({ "error": "Not authorized" }));
+                    return self.json(code, &json!({ "error": "Not authorized" }));
                 }
                 if route == "logout" {
                     locked(&self.logins).sessions.remove(&given);
-                    return self.json(stream, 200, &json!({}));
+                    return self.json(200, &json!({}));
                 }
                 if route == "export" {
-                    let made = body(stream, &mut request, BODY_MOST, since).and_then(|b| {
+                    let made = request.body(BODY_MOST, PATIENCE).and_then(|b| {
                         let args: Value = serde_json::from_slice(&b)?;
                         self.snapshot(args["plan"].as_str().unwrap_or(""))
                     });
                     return match made {
-                        Ok(file) => self.reply(stream, 200, "application/gzip", &file),
-                        Err(e) => self.json(stream, 400, &json!({ "error": e.to_string() })),
+                        Ok(file) => self.reply(200, "application/gzip", &file),
+                        Err(e) => self.json(400, &json!({ "error": e.to_string() })),
                     };
                 }
                 if route == "import" {
-                    *locked(until) = Instant::now() + UPLOAD_PATIENCE;
                     let query = query.to_string();
-                    let made = body(stream, &mut request, UPLOAD_MOST, since + UPLOAD_PATIENCE).and_then(|b| self.upload(&b, &query));
+                    let made = request.body(UPLOAD_MOST, UPLOAD_PATIENCE).and_then(|b| self.upload(&b, &query));
                     return match made {
-                        Ok(out) => self.json(stream, 200, &out),
-                        Err(e) => self.json(stream, 400, &json!({ "error": e.to_string() })),
+                        Ok(out) => self.json(200, &out),
+                        Err(e) => self.json(400, &json!({ "error": e.to_string() })),
                     };
                 }
-                let answer = body(stream, &mut request, BODY_MOST, since).and_then(|b| {
-                    let args = if b.is_empty() { json!({}) } else { serde_json::from_slice(&b)? };
-                    self.api(&route, &args)
+                let args = request.body(BODY_MOST, PATIENCE).and_then(|b| {
+                    Ok(if b.is_empty() { json!({}) } else { serde_json::from_slice(&b)? })
                 });
+                // read before answering: a write in between only means the page asks again
+                // never for a request that changes something (a branch action): it must always run
+                let reading = args.as_ref().is_ok_and(|a| !writes::changes(&route, a));
+                let version = self.app.get().filter(|_| reading).and_then(|_| api::version(&locked(&self.db), &route));
+                if version.is_some() && version.as_deref() == Some(request.header("x-have")) {
+                    return self.versioned(b"{}", &version, true);
+                }
+                let answer = args.and_then(|args| self.api(&route, &args));
                 match answer {
-                    Ok(out) => self.json(stream, 200, &out),
-                    Err(e) => self.json(stream, 400, &json!({ "error": e.to_string() })),
+                    Ok(out) if version.is_some() => self.versioned(out.to_string().as_bytes(), &version, false),
+                    Ok(out) => self.json(200, &out),
+                    Err(e) => match e.downcast_ref::<crate::clash::Clash>() {
+                        // nothing was saved: the page asks what to do and sends it again
+                        Some(c) => self.json(409, &json!({ "error": c.to_string(), "clash": { "count": c.count, "paths": c.paths,
+                            "renames": c.renames, "rename": c.can_rename, "skip": c.can_skip } })),
+                        None => self.json(400, &json!({ "error": e.to_string() })),
+                    },
                 }
             }
-            _ => self.reply(stream, 404, "text/plain", b""),
+            _ => self.reply(404, "text/plain", b""),
         }
     }
 
@@ -649,7 +828,7 @@ impl Server {
     }
 
     /// Claude's requests carry its own key, which opens nothing else.
-    fn claude<S: Read + Write>(&self, stream: &mut S, request: &mut Request, route: &str, query: &str, since: Instant) -> std::io::Result<()> {
+    fn claude(&self, request: &mut Request, route: &str, query: &str) -> Reply {
         let known = self.allowed.contains(&request.header("host").to_lowercase());
         let right = locked(&self.claude_key).as_ref().is_some_and(|k| same(request.header("x-claude-key"), k));
         if !known || !right {
@@ -661,28 +840,28 @@ impl Server {
                 failures.len() > 20
             };
             if blocked {
-                return self.json(stream, 429, &json!({ "error": "Too many tries. Wait five minutes." }));
+                return self.json(429, &json!({ "error": "Too many tries. Wait five minutes." }));
             }
             std::thread::sleep(Duration::from_secs(1));
-            return self.json(stream, 403, &json!({ "error": "Not authorized" }));
+            return self.json(403, &json!({ "error": "Not authorized" }));
         }
         if route == "snapshot" {
-            let made = body(stream, request, 100_000, since).and_then(|b| {
+            let made = request.body(100_000, PATIENCE).and_then(|b| {
                 let a: Value = serde_json::from_slice(&b)?;
                 self.snapshot(a["plan"].as_str().unwrap_or(""))
             });
             return match made {
-                Ok(file) => self.reply(stream, 200, "application/gzip", &file),
-                Err(e) => self.json(stream, 400, &json!({ "error": e.to_string() })),
+                Ok(file) => self.reply(200, "application/gzip", &file),
+                Err(e) => self.json(400, &json!({ "error": e.to_string() })),
             };
         }
         if route == "upload" {
-            return match body(stream, request, UPLOAD_MOST, since + UPLOAD_PATIENCE).and_then(|b| self.upload(&b, query)) {
-                Ok(out) => self.json(stream, 200, &out),
-                Err(e) => self.json(stream, 400, &json!({ "error": e.to_string() })),
+            return match request.body(UPLOAD_MOST, UPLOAD_PATIENCE).and_then(|b| self.upload(&b, query)) {
+                Ok(out) => self.json(200, &out),
+                Err(e) => self.json(400, &json!({ "error": e.to_string() })),
             };
         }
-        let answer = body(stream, request, 100_000, since).and_then(|b| {
+        let answer = request.body(100_000, PATIENCE).and_then(|b| {
             let a: Value = serde_json::from_slice(&b)?;
             if route == "query" {
                 {
@@ -723,26 +902,27 @@ impl Server {
             if app.runner.busy() && route == "change" {
                 return Err("A run is in progress".into());
             }
+            let _choice = crate::clash::choose(""); // the agent is told what clashes, and nothing is saved
             claude::answer(&locked(&self.db).clone(), &Model::over(&app.con), route, &a)
         });
         match answer {
-            Ok(out) => self.json(stream, 200, &out),
-            Err(e) => self.json(stream, 400, &json!({ "error": e.to_string() })),
+            Ok(out) => self.json(200, &out),
+            Err(e) => self.json(400, &json!({ "error": e.to_string() })),
         }
     }
 
-    fn login<S: Read + Write>(&self, stream: &mut S, request: &mut Request, since: Instant) -> std::io::Result<()> {
+    fn login(&self, request: &mut Request) -> Reply {
         let now = db::now();
         {
             let mut logins = locked(&self.logins);
             logins.failures.retain(|t| now - t < 300.0);
             if logins.failures.len() >= 10 {
                 drop(logins);
-                return self.json(stream, 429, &json!({ "error": "Too many tries. Wait five minutes." }));
+                return self.json(429, &json!({ "error": "Too many tries. Wait five minutes." }));
             }
             logins.failures.push(now); // counted before checking, so tries cannot race past the limit
         }
-        let given = body(stream, request, 2000, since)
+        let given = request.body(2000, PATIENCE)
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .and_then(|v| v["password"].as_str().map(String::from))
@@ -751,7 +931,7 @@ impl Server {
         let token = if right { secret().ok() } else { None };
         let Some(token) = token else {
             std::thread::sleep(Duration::from_secs(1));
-            return self.json(stream, 403, &json!({ "error": "Wrong password" }));
+            return self.json(403, &json!({ "error": "Wrong password" }));
         };
         {
             let mut logins = locked(&self.logins);
@@ -761,7 +941,7 @@ impl Server {
             logins.sessions.retain(|_, until| *until > now);
             logins.sessions.insert(token.clone(), now + 12.0 * 3600.0);
         }
-        self.json(stream, 200, &json!({ "token": token }))
+        self.json(200, &json!({ "token": token }))
     }
 
     /// A step that cannot be undone asks again: your password, or on this machine alone (no
@@ -971,12 +1151,12 @@ impl Server {
     /// the page, previews and progress stay responsive meanwhile.
     fn dry_run(&self, a: &Value) -> Result<Value> {
         let _ = a;
-        let (moves, mut problems) = {
+        let (moves, mut problems, skipped) = {
             let app = self.app()?;
             if app.job.running() {
                 return Err("Indexing is running".into());
             }
-            executor::operations(&Model::over(&app.con))?
+            executor::planned(&Model::over(&app.con))?
         };
         if problems.is_empty() {
             let path = locked(&self.db).clone();
@@ -984,7 +1164,9 @@ impl Server {
             problems = executor::check(&con, &moves)?;
         }
         let app = self.app()?;
-        executor::summary(&Model::over(&app.con), &moves, &problems)
+        let mut out = executor::summary(&Model::over(&app.con), &moves, &problems)?;
+        out["skipped"] = executor::skips_shown(&skipped);
+        Ok(out)
     }
 
     /// The app, or an error while start-up is still going on.
@@ -997,6 +1179,7 @@ impl Server {
 
     fn api(&self, route: &str, a: &Value) -> Result<Value> {
         let began = Instant::now();
+        let _choice = crate::clash::choose(a["on_clash"].as_str().unwrap_or(""));
         let answer = self.api_timed(route, a);
         // shows in `docker logs`: which request was slow, and how long it took (waiting for the lock included)
         if began.elapsed() >= Duration::from_secs(1) && self.app.get().is_some() {
@@ -1033,7 +1216,8 @@ impl Server {
     /// Answer a read on a connection of its own, without the shared lock. None when it has to
     /// take its turn instead: something is writing, or the folder tree needs rebuilding.
     fn beside(&self, route: &str, a: &Value) -> Result<Option<Value>> {
-        if self.working.load(Ordering::SeqCst) || !SIDE_BY_SIDE.contains(&route) {
+        // a branch question with an action changes things, and takes its turn
+        if self.working.load(Ordering::SeqCst) || !SIDE_BY_SIDE.contains(&route) || writes::changes(route, a) {
             return Ok(None);
         }
         // a free lane, or else wait for the first
@@ -1079,14 +1263,16 @@ impl Server {
         let App { con, reader, job, runner, encoder, .. } = &mut *app;
         let model = Model::over(con);
         // nothing may change under a run's feet
-        let changes = writes::changes(route, a)
+        let changes = (writes::changes(route, a) && !writes::preview(route, a))
             || ["index_start", "index_settings", "index_rule", "index_run", "index_enable", "verify_hashes"].contains(&route);
         if runner.busy() && changes {
             return Err("A run is in progress".into());
         }
         // answers kept for repeat page loads are wrong after any write, run or re-index
         // (looking at the Index or Setup page changes nothing, and must not throw them away)
-        if changes || route == "run" || (route.starts_with("index") && !matches!(route, "index" | "index_rules")) {
+        // asking to see the run page, or what an Apply would do, changes nothing either
+        let acting = route == "run" && !a["action"].as_str().unwrap_or("").is_empty();
+        if changes || acting || (route.starts_with("index") && !matches!(route, "index" | "index_rules")) {
             reader.forget();
         }
         if route == "verify_hashes" {
@@ -1149,9 +1335,11 @@ impl Server {
                 self.working.store(job.running() || runner.busy(), Ordering::SeqCst);
                 runner.status(&model, depth)
             }
+            "rename_skipped" => executor::rename_skipped(&model),
             "apply" => {
-                let (moves, problems) = executor::operations(&model)?;
+                let (moves, problems, skipped) = executor::planned(&model)?;
                 let mut out = executor::summary(&model, &moves, &problems)?;
+                out["skipped"] = executor::skips_shown(&skipped);
                 // search and sort only change the moves listed, never what is applied
                 let text = |k: &str| a[k].as_str().unwrap_or("").to_string();
                 executor::listed(&mut out, &moves, &text("q"), &text("kind"), &text("sort"));
@@ -1164,12 +1352,6 @@ impl Server {
                 executor::listed(&mut out, &moves, &text("q"), &text("kind"), &text("sort"));
                 Ok(out)
             }
-            "stats" => model.stats(),
-            "tool" => model.tool_list(&a),
-            "tool_media" => model.tool_media(&a),
-            "tool_moves" => model.tool_moves(&a),
-            "tool_projects" => model.tool_projects(&a),
-            "sides" => model.side_list(a["side"].as_str().unwrap_or(""), a["at"].as_str().unwrap_or(""), a["depth"].as_u64().unwrap_or(0).min(6) as usize, a["hide"].as_bool().unwrap_or(false)),
             "arrange" => {
                 let text = |k: &str| a[k].as_str().unwrap_or("").to_string();
                 model.arrange(&text("to"), &text("into"), &a["items"], a["sure"].as_bool().unwrap_or(false), a["skip_stays"].as_bool().unwrap_or(false))
@@ -1180,16 +1362,16 @@ impl Server {
     }
 
     /// Stream a file, or the requested part of it, to whoever holds a link we signed.
-    fn file(&self, out: &mut impl Write, request: &Request, id: &str, query: &str) -> std::io::Result<()> {
+    fn file(&self, request: &Request, id: &str, query: &str) -> Reply {
         let args: HashMap<&str, &str> = query.split('&').filter_map(|p| p.split_once('=')).collect();
         let sample = id.strip_prefix('t');
         let node: Option<i64> = sample.unwrap_or(id).parse::<i64>().ok().map(|n| n + if sample.is_some() { media::TEST_BASE } else { 0 });
         let expires: Option<u64> = args.get("e").and_then(|e| e.parse().ok());
         let (Some(node), Some(expires), Some(k)) = (node, expires, args.get("k")) else {
-            return self.reply(out, 404, "text/plain", b"");
+            return self.reply(404, "text/plain", b"");
         };
         if !media::signed(&self.key, node, expires, k) {
-            return self.reply(out, 403, "text/plain", b"");
+            return self.reply(403, "text/plain", b"");
         }
         let found = if sample.is_some() {
             let db = locked(&self.db).clone();
@@ -1197,21 +1379,20 @@ impl Server {
         } else {
             self.app().map_err(|e| e.to_string().into()).and_then(|app| media::locate(&app.con, node))
         };
-        let Ok((full, name)) = found else { return self.reply(out, 404, "text/plain", b"") };
-        let Ok((mut file, size)) = media::open(&full) else { return self.reply(out, 404, "text/plain", b"") };
+        let Ok((full, name)) = found else { return self.reply(404, "text/plain", b"") };
+        let Ok((mut file, size)) = media::open(&full) else { return self.reply(404, "text/plain", b"") };
         let (group, mime) = media::kind(&name);
         let range = Some(request.header("range")).filter(|r| !r.is_empty());
         let Ok(part) = media::byte_range(range, size) else {
-            let headers = [("Content-Range", format!("bytes */{size}")), ("Content-Length", "0".into())];
-            return self.start_reply(out, 416, &headers);
+            let headers = vec![("Content-Range", format!("bytes */{size}"))];
+            return Reply { code: 416, headers, body: Content::Bytes(Vec::new()) };
         };
-        let (start, mut length) = match part {
+        let (start, length) = match part {
             Some((a, b)) => (a, b - a + 1),
             None => (0, size),
         };
         let mut headers = vec![
             ("Content-Type", mime.to_string()),
-            ("Content-Length", length.to_string()),
             ("Accept-Ranges", "bytes".to_string()),
             ("Content-Security-Policy", "default-src 'none'; frame-ancestors 'self'".to_string()),
         ];
@@ -1225,19 +1406,10 @@ impl Server {
                 .collect();
             headers.push(("Content-Disposition", format!("attachment; filename*=UTF-8''{safe}")));
         }
-        self.start_reply(out, if part.is_some() { 206 } else { 200 }, &headers)?;
-        file.seek(SeekFrom::Start(start))?;
-        let mut block = vec![0; 1 << 18];
-        while length > 0 {
-            let want = block.len().min(length as usize);
-            let n = file.read(&mut block[..want])?;
-            if n == 0 {
-                break;
-            }
-            out.write_all(&block[..n])?;
-            length -= n as u64;
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return self.reply(404, "text/plain", b"");
         }
-        out.flush()
+        Reply { code: if part.is_some() { 206 } else { 200 }, headers, body: Content::File(file, length) }
     }
 }
 
@@ -1265,6 +1437,14 @@ mod tests {
         let other = running.server.clone();
         std::thread::spawn(move || tell.send(other.api("list", &json!({ "side": "planned", "path": "" })).is_ok()));
         assert_eq!(hear.recv_timeout(Duration::from_secs(10)), Ok(true), "list waited for the shared lock");
+        let (tell, plain) = std::sync::mpsc::channel();
+        let other = running.server.clone();
+        std::thread::spawn(move || tell.send(other.api("branches", &json!({})).is_ok()));
+        assert_eq!(plain.recv_timeout(Duration::from_secs(10)), Ok(true), "branches waited for the shared lock");
+        let (tell, change) = std::sync::mpsc::channel();
+        let other = running.server.clone();
+        std::thread::spawn(move || tell.send(other.api("branches", &json!({ "action": "create", "name": "try" })).is_ok()));
+        assert!(change.recv_timeout(Duration::from_millis(500)).is_err(), "a change must take its turn");
         drop(held);
         let _ = std::fs::remove_dir_all(&dir);
     }

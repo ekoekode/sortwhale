@@ -128,7 +128,13 @@ impl Model<'_> {
     /// Every file a side holds at `at` or under it ("" is everything).
     fn files_of(&self, side: Side, at: &[u8], places: &Folders, f: &mut dyn FnMut(File)) -> Result<()> {
         let column = if side.planned() { "e.vpath" } else { "n.path" };
-        let from = if side.planned() { "eff e CROSS JOIN nodes n ON n.id=e.id" } else { "nodes n CROSS JOIN eff e ON e.id=n.id" };
+        // Reading everything goes through the table in its own order (NOT INDEXED). Left to itself
+        // SQLite walks the index on file size, which is one disk seek per file: hours on a NAS.
+        let from = match (side.planned(), at.is_empty()) {
+            (true, _) => "eff e CROSS JOIN nodes n ON n.id=e.id",
+            (false, true) => "nodes n NOT INDEXED CROSS JOIN eff e ON e.id=n.id",
+            (false, false) => "nodes n CROSS JOIN eff e ON e.id=n.id",
+        };
         let base = format!("SELECT {COLUMNS} FROM {from} WHERE n.present=1 AND n.kind='file'");
         let mut take = |q: &mut rusqlite::Statement, args: &[&dyn rusqlite::ToSql]| -> Result<()> {
             let mut rows = q.query(args)?;
@@ -183,7 +189,7 @@ impl Model<'_> {
         }
         let [mut total, mut sorted, mut saved, mut deleted, mut unsorted, mut marked, mut unmeasured, mut later] = [Sum::default(); 8];
         let mut q = self.con.prepare(&format!(
-            "SELECT {COLUMNS} FROM nodes n JOIN eff e ON e.id=n.id WHERE n.present=1 AND n.kind='file'"
+            "SELECT {COLUMNS} FROM nodes n NOT INDEXED CROSS JOIN eff e ON e.id=n.id WHERE n.present=1 AND n.kind='file'"
         ))?;
         let mut rows = q.query([])?;
         while let Some(r) = rows.next()? {

@@ -4,6 +4,7 @@ pub mod applying;
 pub mod bridge;
 pub mod browse;
 pub mod claude;
+pub mod clash;
 pub mod databases;
 pub mod dupes;
 pub mod executor;

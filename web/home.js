@@ -84,8 +84,8 @@ function homeRow(from, r) {
   const badge = r.marked ? h("span", { class: "chip", style: `--c:${COLORS.recode}` }, r.dir ? `${r.marked} to re-encode` : `re-encode ${r.profile}`) : null;
   const staying = r.stays ? h("span", { class: "chip", style: `--c:${COLORS.verified}` }, "leave here") : null;
   el.append(h("span", { class: "name" }, icon(r.dir ? "folder" : typeOf(r.name)), h("span", {}, r.name), badge, staying),
-    h("span", { class: "meta" }, r.dir ? plural(r.files, "file") : ""),
-    h("span", { class: "meta", title: r.unknown ? "Not measured yet: this is the size now" : null }, (r.unknown ? "≤ " : r.ghost && from === "sorted" ? "~ " : "") + size(r.size)));
+    h("span", { class: "meta", title: r.unknown ? "Not measured yet: this is the size now" : null }, (r.unknown ? "≤ " : r.ghost && from === "sorted" ? "~ " : "") + size(r.size)),
+    h("span", { class: "meta" }, r.dir ? r.files.toLocaleString() : ""));
   return el;
 }
 
@@ -132,6 +132,9 @@ function homeChart(from, tree, openAt, up) {
   return box;
 }
 
+// Column sorting, per side; until one is picked the rows stay as the server sends them.
+const homeSort = { source: { key: "", dir: 1 }, right: { key: "", dir: 1 } };
+
 // One window: where you are, then what is there.
 function homeWindow(from, data, title, note, empty, foot) {
   const root = from === "sorted" || from === "recode" ? data.sorted : "";
@@ -144,6 +147,15 @@ function homeWindow(from, data, title, note, empty, foot) {
     const empty_ = data.buckets.filter(b => b.split("/").slice(0, -1).join("/") === here).map(b => b.split("/").pop()).filter(n => !have.has(n));
     rows = [...rows, ...empty_.map(n => ({ name: n, path: `${data.at}/${n}`, dir: true, files: 0, size: 0, marked: 0 }))];
   }
+  const order = homeSort[from === "source" ? "source" : "right"];
+  if (order.key) {
+    const by = { name: (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }), size: (a, b) => a.size - b.size, files: (a, b) => a.files - b.files }[order.key];
+    rows = rows.slice().sort((a, b) => by(a, b) * order.dir);
+  }
+  const column = (key, label) => h("button", { class: order.key === key ? "on" : null, onclick: () => {
+    Object.assign(order, { key, dir: order.key === key ? -order.dir : key === "name" ? 1 : -1 });
+    show();
+  } }, label + (order.key === key ? (order.dir > 0 ? " ↑" : " ↓") : ""));
   const list = h("div", { class: "homelist", "data-list": `home-${from}`, role: "listbox", "aria-multiselectable": "true" }, ...rows.map(r => homeRow(from, r)));
   list.onclick = ev => { if (ev.target === list) clearSelection(); };
   if (!rows.length) list.append(h("p", { class: "meta" }, empty));
@@ -158,6 +170,15 @@ function homeWindow(from, data, title, note, empty, foot) {
   if (from === "sorted") list.oncontextmenu = blank;
   // Source takes things back; it cannot be rearranged, so what is already there stays put
   if (from === "source") dropTarget(list, items_ => arrange("source", "", items_.filter(i => i.from !== "source")));
+  // everything at the top of what is shown, in one click: the charts have no other way to pick it
+  const all = !rows.length ? null : btn("Select all", ev => {
+    ev.stopPropagation();
+    const here = [...list.querySelectorAll("[data-key]")];
+    if (here.every(x => selected.has(x.dataset.key))) return clearSelection();
+    clearSelection();
+    for (const x of here) selected.set(x.dataset.key, x.item);
+    mark();
+  }, "small");
   const kind_ = chartPref(from), side_ = from === "source" ? "source" : "right";
   const choose = h("div", { class: "seg" }, ...["sunburst", "treemap", "off"].map(v =>
     chartButton(v, v === kind_, () => { pref("homechart-" + side_, v); show(); })));
@@ -180,15 +201,16 @@ function homeWindow(from, data, title, note, empty, foot) {
       h("div", { class: "headrow" }, h("div", {}, h("h2", {}, title), h("small", { class: "meta" }, note)),
         h("span", { class: "applypair" }, data.rows.some(r => r.unknown) ? btn("Measure", () => go("recode")) : null, choose))), chart_,
     h("div", { class: "homebar" }, h("div", { class: "crumbs" }, h("button", { onclick: () => go_(root) }, from === "sorted" || from === "recode" ? data.sorted : "All folders"),
-      ...parts.map((p, i) => h("button", { onclick: () => go_([root, ...parts.slice(0, i + 1)].filter(Boolean).join("/")) }, p))), hide,
+      ...parts.map((p, i) => h("button", { onclick: () => go_([root, ...parts.slice(0, i + 1)].filter(Boolean).join("/")) }, p))), all, hide,
       from === "sorted" ? btn("+ Folder", ev => newBucket(ev, data.at), "small") : null),
+    h("div", { class: "homecols head" }, column("name", "Name"), column("size", "Size"), column("files", "Files")),
     list, foot);
 }
 
 async function homePage() {
   const load = side => call("sides", { side, at: home[side], depth: chartPref(side) === "off" ? 0 : levels, hide: todoOnly });
   const stats_ = home.tab === "stats";
-  const source = await load("source"), right = await load(stats_ ? "sorted" : home.tab), numbers = await call("stats");
+  const source = await load("source"), right = await load(stats_ ? "sorted" : home.tab), numbers = stats_ ? await call("stats") : null;
   home.sortedRoot = right.sorted;
   home.buckets = right.buckets;
   home.source = source.at;
@@ -264,7 +286,7 @@ function narrowBar(sorts) {
     sorts ? h("select", { "aria-label": "Order", onchange: ev => { list_.sort = ev.target.value; restart(); redrawTool(); } },
       ...sorts.map(([v, t]) => h("option", { value: v, selected: v === list_.sort ? "" : null }, t))) : null,
     h("label", { class: "todo", title: "Show what is already decided, crossed out" },
-      h("input", { type: "checkbox", checked: list_.all ? "" : null, onchange: ev => { list_.all = ev.target.checked; restart(); redrawTool(); } }), "Show all"));
+      h("input", { type: "checkbox", checked: list_.all ? "" : null, onchange: ev => { list_.all = ev.target.checked; restart(); redrawTool(); } }), view === "tools" ? "Show decided" : "Show all"));
 }
 const SORTS = [["", "Largest"], ["name", "Name"], ["folder", "Folder"]];
 
@@ -285,6 +307,24 @@ function whereOf(path) {
 }
 const nothing = (out, empty) => h("p", { class: "meta" }, out.hidden ? `All decided. Tick “Show all” to see ${out.hidden.toLocaleString()}.` : list_.q ? "No matches." : empty);
 
+// How tight the file tables are. Remembered; compact unless you choose otherwise.
+const SPACINGS = [["compact", "Compact"], ["medium", "Medium"], ["roomy", "Roomy"]];
+const spacing = () => SPACINGS.some(x => x[0] === pref("spacing")) ? pref("spacing") : "compact";
+document.documentElement.dataset.spacing = spacing();
+function viewButton() {
+  const el = h("button", { class: "btn", "aria-haspopup": "menu" }, "View ▾");
+  el.onclick = ev => {
+    ev.stopPropagation();
+    const r = el.getBoundingClientRect();
+    popup(r.right - 200, r.bottom + 6, [h("div", { class: "toolhead" }, "Line spacing"),
+      ...SPACINGS.map(([key, label]) => menuItem([(key === spacing() ? "✓ " : "\u2003 ") + label, () => {
+        pref("spacing", key);
+        document.documentElement.dataset.spacing = key;
+      }]))]);
+  };
+  return el;
+}
+
 function toolsButton() {
   const el = h("button", { class: "toolsbtn", "aria-haspopup": "menu" }, icon("wrench"), "Tools");
   el.onclick = ev => {
@@ -298,17 +338,17 @@ function toolsButton() {
 // A folder highlighted in Source becomes what the open tool looks at.
 function followScope() {
   if (view !== "home" || !home.tool) return;
-  const dir = items().find(i => i.from === "source" && i.dir);
-  if (!dir || dir.path === home.scope) return;
+  const dirs = items().filter(i => i.from === "source" && i.dir), dir = dirs[0];
+  if (dirs.length !== 1 || dir.path === home.scope) return;
   home.scope = dir.path;
   restart();
   redrawTool();
 }
 let toolDraw = 0;
 async function redrawTool() {
-  const old = document.querySelector(".home > .toolpane");
+  const old = document.querySelector(".home > .toolpane, .toolspage > .toolpane");
   if (!old) return;
-  const mine = ++toolDraw, next = await toolWindow(old.querySelector(".homefoot"));
+  const mine = ++toolDraw, next = await (view === "tools" ? toolsDecisions() : toolWindow(old.querySelector(".homefoot")));
   if (mine === toolDraw && old.isConnected) old.replaceWith(next);
 }
 
@@ -325,6 +365,7 @@ async function toolWindow(foot) {
   const where = under ? `in ${under}` : "in all folders";
   const panel = { projects: projectTool, media: mediaTool, moves: movesTool }[key];
   const [bar, list] = panel ? await panel(under) : await listTool(key, under);
+  if (view === "tools") return toolsSide(bar, list);
   return h("section", { class: "homepane toolpane" }, head(where), bar, list, foot);
 }
 

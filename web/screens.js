@@ -11,11 +11,11 @@ const reasonName = c => REASONS.find(r => r[0] === c)?.[1] || c;
 const reasonChip = c => h("span", { class: "chip", style: `--c:${REASON_COLORS[c] || COLORS.candidate}` }, reasonName(c));
 async function deletions() {
   const f = filters.deletions ||= {};
-  const out = await call("deletions", { category: f.category, marked: f.marked, min_score: f.min_score, todo: todoOnly, under: reviewUnder, sort: f.sort, filter: criteria("deletions") });
+  const out = await call("deletions", { category: f.category, marked: f.marked, min_score: f.min_score, todo: todoOnly, both: todoOnly, under: reviewUnder, sort: f.sort, filter: criteria("deletions") });
   const tags = await call("tags", { ids: out.rows.map(r => r.id) });
   const below = await call("folders", { tab: "deletes", under: reviewUnder, todo: todoOnly, filter: criteria("deletions") });
   const waiting = (await call("confirm_deletes", { dry: true })).changes;
-  const decidedDeletes = todoOnly ? (await call("deletions", { category: f.category, marked: f.marked, min_score: f.min_score, under: reviewUnder, filter: criteria("deletions") })).total - out.total : 0;
+  const decidedDeletes = todoOnly ? out.all - out.total : 0;
   const spare = await call("spare");
   const markSpare = async () => {
     if (await ask(`Mark ${plural(spare.files, "file")} (${size(spare.bytes)}) for Trash? These are renders, proxies, caches, previews and peak files. This can be undone.`, { input: false, ok: "Mark them" })) finish(await call("mark_spare"));
@@ -443,10 +443,10 @@ async function duplicates() {
   const kept_ = filters.duplicates ||= { min: pref("dupmin") || "" };
   pref("dupmin", kept_.min || "");
   // one page of 100 groups now, the next when the end of the list is reached
-  const ask_ = offset => call("duplicates", { offset, todo: todoOnly, under: reviewUnder, filter: criteria("duplicates"), sort: (filters.duplicates || {}).sort });
+  const ask_ = offset => call("duplicates", { offset, todo: todoOnly, both: todoOnly && !offset, under: reviewUnder, filter: criteria("duplicates"), sort: (filters.duplicates || {}).sort });
   const first = await ask_(0);
   const { total, extra } = first;
-  const decidedSets = todoOnly ? (await call("duplicates", { offset: 0, under: reviewUnder, filter: criteria("duplicates") })).total - total : 0;
+  const decidedSets = todoOnly ? first.all - total : 0;
   const done = async (route, args) => {
     const out = await call(route, args);
     await finish(out);
@@ -1136,9 +1136,8 @@ const copyBox = (label, text) => h("div", { class: "cmd" },
 
 async function agentPage() {
   const agent = await call("agent_status");
-  const on = agent.enabled, address = location.origin;
+  const on = agent.enabled, shown = on && !agent.flag;
   const reload = () => show();
-  const step = (title, ...kids) => h("li", {}, h("b", {}, title), ...kids);
   const guard = async (word, text, route) => {
     const typed = await ask(agent.password ? `${text} Enter your password.` : `${text} Type ${word} to confirm.`, { ok: "Do it", password: agent.password });
     if (typed == null) return;
@@ -1148,43 +1147,42 @@ async function agentPage() {
   const keyBox = async () => {
     const { key } = await call("agent_key");
     const real = h("span", { class: "real" }, key), mask = h("span", { class: "mask" }, "•".repeat(24));
-    return h("div", { class: "cmd" }, h("small", {}, "Your key. Hover or tap it to see it."),
-      h("div", {}, h("code", { class: "key", tabindex: "0", title: "Hover to show" }, mask, real),
-        h("button", { class: "btn", onclick: async ev => {
-          try { await navigator.clipboard.writeText(key); ev.target.textContent = "Copied"; setTimeout(() => ev.target.textContent = "Copy", 1500); }
-          catch { const r = document.createRange(); r.selectNodeContents(real); getSelection().removeAllRanges(); getSelection().addRange(r); }
-        } }, "Copy")));
+    return h("div", { class: "cmd" }, h("div", {}, h("code", { class: "key", tabindex: "0", title: "Hover or tap to show" }, mask, real),
+      h("button", { class: "btn", onclick: async ev => {
+        try { await navigator.clipboard.writeText(key); ev.target.textContent = "Copied"; setTimeout(() => ev.target.textContent = "Copy", 1500); }
+        catch { const r = document.createRange(); r.selectNodeContents(real); getSelection().removeAllRanges(); getSelection().addRange(r); }
+      } }, "Copy")));
   };
-  const first = on && !agent.flag ? await keyBox() : null;
-  const make = h("div", { class: "acts" }, btn("Create key", async () => { if (await tryCall("agent_enable", {})) reload(); }, "pri"));
-  const manage = on && !agent.flag ? h("div", { class: "acts" },
-    btn("New key", () => guard("regenerate", "Make a new key? The old one stops working, and you must give the new one to your agent.", "agent_regenerate")),
-    btn("Turn off", () => guard("disable", "Turn agent access off? The key is deleted.", "agent_disable"))) : null;
-  return [h("div", { class: "bar" }, h("h1", {}, "Connect Agent"), h("span", { class: "meta" }, "Optional. Lets an AI agent (Claude Code or any MCP client) help you review.")),
-    h("div", { class: "card hero claudehero" + (on ? " on" : "") },
-      h("div", { class: "eyebrow" }, icon("spark"), h("span", {}, on ? "Agent access is on" : "Agent access is off")),
-      h("p", {}, on ? "This server accepts an agent that has the key. Finish steps 2 and 3 on your Mac." : "No agent can see anything until you create a key."),
-      h("div", { class: "chips" },
-        h("span", { class: "chip", style: `--c:${COLORS.verified}` }, "Sees the whole index"),
-        h("span", { class: "chip", style: `--c:${COLORS.candidate}` }, "Changes wait on a branch for you"),
-        h("span", { class: "chip", style: `--c:${COLORS.conflict}` }, "Never touches files"))),
-    h("div", { class: "card wide" }, h("h2", {}, "Set up"),
-      h("ol", { class: "steps big" },
-        step("Create the key here", agent.flag ? h("p", { class: "meta" }, "The key was set by the server's start command, so it is not shown here.") : on ? first : make, manage),
-        step("Keep it in your Mac's Keychain", copyBox("On your Mac. It asks for the key: paste it", "security add-generic-password -s sortwhale-claude -a claude -w")),
-        step("Add SortWhale to your agent", h("p", { class: "meta" }, "Shown for Claude Code. Any MCP client can run the same program (sortwhale mcp ADDRESS --ca CERT) as a local server. Use the https address you open this page with, and the certificate in secrets/."),
-          copyBox("On your Mac", `claude mcp add sortwhale -- /path/to/sortwhale mcp ${address} --ca secrets/cert.pem`)),
-        step("Try it", h("p", { class: "meta" }, "In your agent, ask: “Which SortWhale folders hold the most duplicate files?”")))),
-    h("div", { class: "card wide" }, h("h2", {}, "What an agent can do"),
-      h("ul", { class: "plain" },
-        h("li", {}, "Read everything in the index: every file and folder name, size, date, hashes, plans, duplicates, projects, suggestions, branches and the indexing state, through the same cached requests this app uses. Private items are visible to it, and stay locked."),
-        h("li", {}, "Propose changes to any plan or branch. They wait on a branch of their own until you merge them in Manage plans. Your own decisions stay locked."),
-        h("li", {}, "Save a snapshot (names and marks, as CSV) to your Mac to work on, and upload an edited one as a new branch. That needs the sortwhale program on your Mac to be as new as this server."),
-        h("li", {}, "It gets names only: it cannot read, download or preview file contents, and it has no request that moves, renames or deletes real files. It cannot see this page's password."),
-        h("li", {}, "Turn it off here, any time."))),
-    h("details", { class: "card wide" }, h("summary", {}, "Advanced: set the key from the start command instead"),
-      h("p", { class: "meta" }, "Make a key yourself and start the server with it. It is then not shown or changed in this page."),
-      copyBox("On the server", "openssl rand -hex 32 > secrets/claude.key"), copyBox("Add to the command, then restart", "--claude-key-file /secrets/claude.key"))];
+  const step = (n, title, ...kids) => h("li", {}, h("i", {}, String(n)), h("div", {}, h("b", {}, title), ...kids));
+  const list = (title, cls, ...items) => h("div", { class: cls }, h("h3", {}, title), h("ul", {}, ...items.map(t => h("li", {}, t))));
+
+  const head = h("div", { class: "card agenthead" + (on ? " on" : "") },
+    h("div", {}, h("b", {}, on ? "Agent access is on" : "Agent access is off"),
+      h("small", {}, on ? "Anyone with the key can read your index." : "No agent can see anything until you create a key.")),
+    !on ? btn("Create key", async () => { if (await tryCall("agent_enable", {})) reload(); }, "pri")
+      : shown ? h("div", { class: "acts" },
+        btn("New key", () => guard("regenerate", "Make a new key? The old one stops working, and you must give the new one to your agent.", "agent_regenerate")),
+        btn("Turn off", () => guard("disable", "Turn agent access off? The key is deleted.", "agent_disable"))) : null);
+
+  const can = h("div", { class: "agentcan" },
+    list("It can", "yes", "Read every name, size and date, private items included", "Suggest changes on a branch you approve"),
+    list("It can’t", "no", "Open, preview or download files", "Move, rename or delete anything", "Change your decisions"));
+
+  const setup = !on ? null : h("div", { class: "card" }, h("h2", {}, "Set up on your Mac"),
+    h("ol", { class: "agentsteps" },
+      step(1, "Copy your key", agent.flag ? h("small", {}, "Set by the server’s start command, so it isn’t shown here.") : await keyBox()),
+      step(2, "Save it to your Keychain", copyBox("Paste the key when asked", "security add-generic-password -s sortwhale-claude -a claude -w")),
+      step(3, "Add SortWhale to Claude Code", copyBox("Replace /path/to with where the program is", `claude mcp add sortwhale -- /path/to/sortwhale mcp ${location.origin} --ca secrets/cert.pem`))),
+    h("p", { class: "meta" }, "Then ask it: “Which folders hold the most duplicates?”"));
+
+  const more = h("details", { class: "card agentmore" }, h("summary", {}, "Other options"),
+    h("p", { class: "meta" }, "Other MCP clients: run sortwhale mcp ADDRESS --ca CERT as a local server."),
+    h("p", { class: "meta" }, "Snapshots: an agent can save one (CSV) to your Mac and upload edits as a new branch. The program on your Mac must be as new as this server."),
+    copyBox("Set your own key: make it on the server", "openssl rand -hex 32 > secrets/claude.key"),
+    copyBox("Add to the start command, then restart. The key is then hidden here", "--claude-key-file /secrets/claude.key"));
+
+  return [h("div", { class: "bar" }, h("h1", {}, "Connect Agent"), h("span", { class: "meta" }, "Optional AI help with reviewing")),
+    head, can, setup, more].filter(Boolean);
 }
 
 // ---------- databases: one index per folder, one active at a time ----------
@@ -1344,7 +1342,7 @@ async function watch() {
       const map = liveMap(state.map);
       if (map) $("livemap") ? $("livemap").replaceWith(map) : ($("phasepanel") || $("progress"))?.after(map);
     }
-    polling = setTimeout(watch, 700);
+    if (!document.hidden) polling = setTimeout(watch, 2000); // a hidden tab asks again on return
   } else if (was) {
     YEARS = []; forgetBars();
     await sidebar();
@@ -1354,8 +1352,24 @@ async function watch() {
   return state;
 }
 
+addEventListener("visibilitychange", () => { if (!document.hidden && busy) watch(); });
+
 // ---------- phase 3 ----------
 let checked = null, exported = null; // last disk check and export, until the plan changes
+
+// What the move leaves where it is, and why. One click gives them all new names so they go too.
+function skippedCard(skipped) {
+  if (!skipped?.count) return null;
+  const rename = async () => {
+    if (!await ask(`Give ${plural(skipped.renamable, "item")} a new name, such as “name (2)”? One undo puts the old names back.`, { input: false, ok: "Rename them" })) return;
+    try { await finish(await call("rename_skipped")); checked = null; } catch { /* the reason is on screen */ }
+  };
+  return h("div", { class: "card" }, h("h2", {}, `${plural(skipped.count, "item")} skipped`),
+    h("p", { class: "meta note" }, "These stay where they are; everything else can move."),
+    ...skipped.items.map(x => h("div", { class: "skiprow" }, h("div", {}, h("b", {}, x.from), h("small", {}, `→ ${x.to}`)), h("span", {}, x.reason))),
+    skipped.count > skipped.items.length ? h("p", { class: "meta" }, `${(skipped.count - skipped.items.length).toLocaleString()} more`) : null,
+    skipped.renamable ? h("div", { class: "bar", style: "margin:12px 0 0" }, btn(`Move all ${skipped.renamable.toLocaleString()} with new names`, rename, "pri")) : null);
+}
 
 async function apply() {
   const f = filters.apply ||= {};
@@ -1397,6 +1411,7 @@ async function apply() {
     h("div", { class: "bar", style: "margin:14px 0 0" }, btn("Dry run", dry, "pri"),
       h("span", { class: "meta" }, nothing ? "Nothing to move" : problems.length ? `${problems.length} to fix` : ok ? "Disk matches the index" : "Run a dry run first"))),
     problems.length ? h("div", { class: "card" }, h("h2", {}, "Fix first"), ...problems.map(p => h("div", { class: "kv" }, h("span", {}, p)))) : null,
+    skippedCard(plan_.skipped),
     plan_.unproven ? h("div", { class: "card" }, h("h2", {}, `${plural(plan_.unproven, "file")} matched by samples only`),
       h("p", { class: "meta note" }, "These are marked for deletion because another copy matches on its ends and samples. A false match is very unlikely, and you can go ahead. Verify reads them in full if you want to be sure."),
       h("div", { class: "bar", style: "margin:12px 0 0" }, btn("Open Duplicates", () => go("duplicates")))) : null,

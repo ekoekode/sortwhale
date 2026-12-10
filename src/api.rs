@@ -19,14 +19,45 @@ struct View {
 }
 
 /// Routes whose answers take real work and only change when the data does.
-const CACHED: [&str; 13] = ["project_dates", "protected", "spare", "folder_sets", "duplicates", "folders", "years", "moves", "deletions", "projects", "media_summary", "recode_list", "list"];
+const CACHED: [&str; 22] = ["summary", "branches", "sides", "stats", "tool_tree", "tool", "tool_media", "tool_moves", "tool_projects", "project_dates", "protected", "spare", "folder_sets", "duplicates", "folders", "years", "moves", "deletions", "projects", "media_summary", "recode_list", "list"];
 const CACHE_ENTRIES: usize = 64;
+const CACHE_BYTES: usize = 32_000_000; // the container has little memory, and a few lists are large
 
 /// Answers shared by every connection that reads. Each is filed under the database's change
-/// counter, so anything written by anyone makes the old ones miss.
-static SAVED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Value>>> = std::sync::LazyLock::new(Default::default);
+/// counter, so anything written by anyone makes the old ones miss. The oldest go first.
+#[derive(Default)]
+struct Saved {
+    kept: std::collections::HashMap<String, (Value, usize)>,
+    order: std::collections::VecDeque<String>,
+    bytes: usize,
+}
 
-fn saved() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, Value>> {
+impl Saved {
+    fn get(&self, key: &str) -> Option<Value> {
+        self.kept.get(key).map(|k| k.0.clone())
+    }
+
+    fn put(&mut self, key: String, value: Value, size: usize) {
+        if size > CACHE_BYTES || self.kept.contains_key(&key) {
+            return;
+        }
+        while self.kept.len() >= CACHE_ENTRIES || self.bytes + size > CACHE_BYTES {
+            let Some(old) = self.order.pop_front() else { break };
+            self.bytes -= self.kept.remove(&old).map_or(0, |k| k.1);
+        }
+        self.bytes += size;
+        self.order.push_back(key.clone());
+        self.kept.insert(key, (value, size));
+    }
+
+    fn clear(&mut self) {
+        *self = Saved::default();
+    }
+}
+
+static SAVED: std::sync::LazyLock<std::sync::Mutex<Saved>> = std::sync::LazyLock::new(Default::default);
+
+fn saved() -> std::sync::MutexGuard<'static, Saved> {
     SAVED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -36,6 +67,15 @@ fn changes_made(path: &Path) -> u32 {
     let mut b = [0u8; 4];
     let _ = std::fs::File::open(path).and_then(|f| f.read_exact_at(&mut b, 24));
     u32::from_be_bytes(b)
+}
+
+/// What an answer to this question depends on: this run of the server, which database, and how
+/// many writes it has had. None for questions whose answer is not only the database's.
+pub(crate) fn version(path: &Path, route: &str) -> Option<String> {
+    static RUN: std::sync::LazyLock<(f64, u32)> = std::sync::LazyLock::new(|| (db::now(), std::process::id()));
+    let writes = changes_made(path);
+    (CACHED.contains(&route) && writes != 0)
+        .then(|| blake3::hash(format!("{:?} {path:?} {writes}", *RUN).as_bytes()).to_hex()[..24].to_string())
 }
 
 pub struct Reader {
@@ -100,18 +140,29 @@ impl Reader {
             model.con.execute_batch("DROP TABLE IF EXISTS temp.rankkey")?;
         }
         let key = CACHED.contains(&route).then(|| format!("{version} {route} {a}"));
-        if let Some(found) = key.as_ref().and_then(|k| saved().get(k).cloned()) {
+        if let Some(found) = key.as_ref().and_then(|k| saved().get(k)) {
             return Ok(found);
         }
         let on_view = matches!(route, "list" | "search" | "diff");
         let model = self.of(model, if on_view { text(a, "branch") } else { "" })?;
-        let out = answer(&model, route, a)?;
-        if let Some(key) = key {
-            let mut kept = saved();
-            if kept.len() >= CACHE_ENTRIES {
-                kept.clear();
+        let mut out = answer(&model, route, a)?;
+        if flag(&a["both"]) {
+            // how many there are with the decided ones too, so the page need not ask twice
+            let mut rest = a.clone();
+            if let Some(rest) = rest.as_object_mut() {
+                for key in ["both", "todo", "state", "offset"] {
+                    rest.remove(key);
+                }
+                if route == "projects" {
+                    rest.insert("review".into(), "".into());
+                    rest.insert("limit".into(), 1.into());
+                }
             }
-            kept.insert(key, out.clone());
+            out["all"] = answer(&model, route, &rest)?["total"].clone();
+        }
+        if let Some(key) = key {
+            let size = out.to_string().len();
+            saved().put(key, out.clone(), size);
         }
         Ok(out)
     }
@@ -230,6 +281,20 @@ fn answer(model: &Model, route: &str, a: &Value) -> Result<Value> {
             model.tags(&ids(a, 5000))?.into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect(),
         ),
         "moves" => model.moves(text(a, "q"), text(a, "state"), text(a, "reason"), sort, &under, false)?,
+        // everything the sidebar shows, in one question
+        "summary" => {
+            let sorted = db::folders(model.con)?.0;
+            let root = model.listing("planned", b"", 1, "", "")?;
+            let inside = model.listing("planned", &sorted, 1, "", "")?;
+            let places: Vec<&Value> = [&root, &inside]
+                .iter()
+                .flat_map(|l| l["children"].as_array().into_iter().flatten())
+                .filter(|c| c["kind"] == "dir")
+                .map(|c| &c["path"])
+                .collect();
+            json!({ "branches": branch_list(model)?, "flags": root["flags"], "places": places,
+                "moves": model.moves_waiting()?, "recode": model.recode_list("", 0, 1)?["total"] })
+        }
         "projects" => {
             let limit = number(&a["limit"]).unwrap_or(50).clamp(1, 500) as usize;
             let sort = if sort.is_empty() { "unused" } else { sort };
@@ -247,6 +312,13 @@ fn answer(model: &Model, route: &str, a: &Value) -> Result<Value> {
             out
         }
         "protected" => model.protected_list()?,
+        "stats" => model.stats()?,
+        "tool" => model.tool_list(a)?,
+        "tool_tree" => model.tool_tree(a)?,
+        "tool_media" => model.tool_media(a)?,
+        "tool_moves" => model.tool_moves(a)?,
+        "tool_projects" => model.tool_projects(a)?,
+        "sides" => model.side_list(text(a, "side"), text(a, "at"), a["depth"].as_u64().unwrap_or(0).min(6) as usize, flag(&a["hide"]))?,
         "project_dates" => model.project_dates()?,
         "keeper_rules" => model.keeper_rules()?,
         "rules_preview" => model.preview_rules(&a["rules"])?,
@@ -322,4 +394,22 @@ fn answer(model: &Model, route: &str, a: &Value) -> Result<Value> {
         }
         _ => return Err("Unknown request".into()),
     })
+}
+
+#[cfg(test)]
+mod saved_answers {
+    use super::*;
+
+    #[test]
+    fn the_oldest_go_first_and_size_counts() {
+        let mut s = Saved::default();
+        for i in 0..CACHE_ENTRIES + 1 {
+            s.put(i.to_string(), Value::Null, 1);
+        }
+        assert!(s.get("0").is_none() && s.get("1").is_some());
+        s.put("big".into(), Value::Null, CACHE_BYTES - 1);
+        assert!(s.get("big").is_some() && s.bytes <= CACHE_BYTES && s.kept.len() == 2);
+        s.put("too big".into(), Value::Null, CACHE_BYTES + 1);
+        assert!(s.get("too big").is_none() && s.get("big").is_some());
+    }
 }

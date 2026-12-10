@@ -187,15 +187,31 @@ fn indexing_again_still_lets_a_half_done_run_be_undone() {
 }
 
 #[test]
-fn something_in_the_way_stops_it_before_it_starts() {
+fn something_in_the_way_is_skipped_never_overwritten() {
     let s = site("blocked");
     let (moves, problems) = executor::operations(&s.model()).unwrap();
     assert!(problems.is_empty(), "{problems:?}");
-    let blocked = executor::join(&s.root, &moves[0].dst);
+    let one = moves.iter().find(|m| !m.trash).unwrap().clone();
+    let blocked = executor::join(&s.root, &one.dst);
     fs::create_dir_all(blocked.parent().unwrap()).unwrap();
     fs::write(&blocked, "mine").unwrap();
-    s.refused("Already exists");
+    let (rest, _, skipped) = executor::planned(&s.model()).unwrap();
+    assert_eq!((rest.len(), skipped.len()), (moves.len() - 1, 1));
+    assert!(skipped[0].renamable && skipped[0].reason.contains("already"), "{}", skipped[0].reason);
+    // a new name gets it into the next run, and one undo takes the name back
+    let done = executor::rename_skipped(&s.model()).unwrap();
+    let (renamed, _, left) = executor::planned(&s.model()).unwrap();
+    assert!(left.is_empty() && renamed.len() == moves.len(), "{left:?}");
+    assert!(renamed.iter().any(|m| m.src == one.src && String::from_utf8_lossy(&m.dst).contains(" (2)")));
+    s.model().flip(done["change_set"].as_i64().unwrap()).unwrap();
+    // and run as it is, the rest moves and the one in the way stays
+    let mut r = s.runner(0.0);
+    s.start(&mut r);
+    let out = s.wait(&mut r);
+    assert_eq!(out["run"]["state"], "done", "{}", out["run"]["message"]);
+    assert!(out["run"]["message"].as_str().unwrap().contains("1 skipped"));
     assert_eq!(fs::read_to_string(&blocked).unwrap(), "mine");
+    assert!(executor::join(&s.root, &one.src).exists());
 }
 
 #[test]
@@ -272,7 +288,7 @@ fn a_file_swapped_for_a_link_or_folder_is_not_moved_as_the_file_that_was_indexed
 }
 
 #[test]
-fn a_file_where_a_destination_folder_must_go_blocks_apply() {
+fn a_file_where_a_destination_folder_must_go_is_skipped() {
     let s = site("inway");
     // a plain file named like the folder the plan needs
     let way = s.root.join("sorted");
@@ -285,8 +301,9 @@ fn a_file_where_a_destination_folder_must_go_blocks_apply() {
     let m = Model::new(&con).unwrap();
     m.apply_suggestions().unwrap();
     m.apply("user", "test", &[edit(node(&con, "2019-04-21 Launch"), "dest", Some(&enc(b"sorted/2019/Launch")))]).unwrap();
-    let (_, problems) = executor::operations(&m).unwrap();
-    assert!(problems.iter().any(|p| p.contains("A file is where a folder has to go")), "{problems:?}");
+    let (moves, _, skipped) = executor::planned(&m).unwrap();
+    assert!(skipped.iter().any(|x| x.reason.contains("A file is where a folder has to go") && !x.renamable), "{skipped:?}");
+    assert!(moves.iter().all(|x| !x.dst.starts_with(b"sorted/")), "{moves:?}");
 }
 
 #[test]

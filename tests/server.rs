@@ -41,7 +41,8 @@ impl Site {
     fn send(&self, raw: &str) -> (u16, String, Vec<u8>) {
         let mut s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        s.write_all(raw.as_bytes()).unwrap();
+        // one request, then hang up: the helper reads until the server closes
+        s.write_all(raw.replacen("\r\n", "\r\nConnection: close\r\n", 1).as_bytes()).unwrap();
         let mut got = Vec::new();
         let _ = s.read_to_end(&mut got);
         let Some(at) = got.windows(4).position(|w| w == b"\r\n\r\n") else { return (0, String::new(), got) };
@@ -99,7 +100,8 @@ fn refuses_what_it_should() {
     assert_eq!(site.post("index", "", "{}").0, 403);
     let host = format!("Host: localhost:{}\r\nX-Token: {TOKEN}\r\n", site.port);
     for odd in ["Content-Length: 2\r\nContent-Length: 40\r\n", "Transfer-Encoding: chunked\r\n"] {
-        assert_eq!(site.send(&format!("POST /api/index HTTP/1.1\r\n{host}{odd}\r\n{{}}")).0, 0, "{odd}");
+        let code = site.send(&format!("POST /api/index HTTP/1.1\r\n{host}{odd}\r\n{{}}")).0;
+        assert!(code == 0 || code == 400, "{odd}: {code}"); // refused or hung up on, never run
     }
     let huge = format!("POST /api/index HTTP/1.1\r\n{host}Content-Length: 99999999\r\n\r\n");
     assert_eq!(site.send(&huge).0, 400);
@@ -509,4 +511,206 @@ fn files_are_filtered_by_codec_bit_depth_and_date_and_the_queue_lists_marked_one
     assert_eq!(queue["total"], 1);
     assert_eq!(queue["by"]["low"][0], 1);
     assert_eq!((queue["rows"][0]["v_codec"].as_str(), queue["rows"][0]["planned"].as_str()), (Some("hevc"), Some("re-encode/old/b.mp4")));
+}
+
+#[test]
+fn page_files_may_be_kept_and_answers_may_not() {
+    let s = site("etag", None);
+    let (code, head, plain) = s.get("/core.js", "");
+    assert_eq!(code, 200);
+    assert!(head.contains("Cache-Control: no-cache") && !head.contains("no-store"), "{head}");
+    let tag = head.lines().find_map(|l| l.strip_prefix("Etag: ")).unwrap().to_string();
+    let (code, _, body) = s.get("/core.js", &format!("If-None-Match: {tag}\r\n"));
+    assert_eq!((code, body.len()), (304, 0));
+    let (code, _, body) = s.get("/core.js", "If-None-Match: W/\"old\"\r\n");
+    assert_eq!((code, body.len()), (200, plain.len()));
+    let (_, head, small) = s.get("/core.js", "Accept-Encoding: gzip, br\r\n");
+    assert!(head.contains("Content-Encoding: gzip") && small.len() < plain.len() / 2, "{head}");
+    let mut back = Vec::new();
+    flate2::read::GzDecoder::new(&small[..]).read_to_end(&mut back).unwrap();
+    assert_eq!(back, plain);
+    let raw = format!("POST /api/index HTTP/1.1\r\nHost: localhost:{}\r\nX-Token: {TOKEN}\r\nAccept-Encoding: gzip\r\nContent-Length: 0\r\n\r\n", s.port);
+    let (_, head, _) = s.send(&raw);
+    assert!(head.contains("Cache-Control: no-store") && !head.contains("Content-Encoding"), "{head}");
+}
+
+#[test]
+fn one_question_gives_both_counts() {
+    let s = site("both", None);
+    s.index();
+    for (route, args) in [
+        ("deletions", json!({})),
+        ("duplicates", json!({ "offset": 0 })),
+        ("moves", json!({})),
+        ("projects", json!({ "review": "" })),
+    ] {
+        let every = s.api(route, args.clone())["total"].clone();
+        let mut hiding = args.clone();
+        hiding["todo"] = true.into();
+        hiding["both"] = true.into();
+        if route == "moves" {
+            hiding["state"] = "undecided".into();
+        }
+        if route == "projects" {
+            hiding["review"] = "todo".into();
+        }
+        assert_eq!(s.api(route, hiding)["all"], every, "{route}");
+    }
+}
+
+#[test]
+fn the_page_is_told_when_its_copy_still_stands() {
+    let s = site("same", None);
+    s.index();
+    let ask = |route: &str, have: &str, body: &str| {
+        let extra = if have.is_empty() { String::new() } else { format!("X-Have: {have}\r\n") };
+        let (code, head, body) = s.send(&format!(
+            "POST /api/{route} HTTP/1.1\r\nHost: localhost:{}\r\nX-Token: {TOKEN}\r\n{extra}Content-Length: {}\r\n\r\n{body}",
+            s.port,
+            body.len()
+        ));
+        assert_eq!(code, 200, "{route}: {head}");
+        let version = head.lines().find_map(|l| l.strip_prefix("X-Version: ")).unwrap_or("").to_string();
+        (version, head.contains("X-Same: 1"), serde_json::from_slice::<Value>(&body).unwrap(), head)
+    };
+    let (first, same, summary, head) = ask("summary", "", "{}");
+    assert!(!first.is_empty() && !same && head.contains("no-store"), "{head}");
+    // the one question says what the five used to
+    assert_eq!(summary["branches"], s.api("branches", json!({})));
+    assert_eq!(summary["moves"], s.api("moves", json!({ "state": "undecided" }))["total"]);
+    assert_eq!(summary["recode"], s.api("recode_list", json!({ "limit": 1 }))["total"]);
+    assert_eq!(summary["flags"], s.api("list", json!({ "side": "planned", "path": "" }))["flags"]);
+
+    let (again, same, body, _) = ask("summary", &first, "{}");
+    assert!(same && again == first && body == json!({}));
+    // any change, from anyone, gives a new answer
+    s.api("branches", json!({ "action": "create", "name": "try" }));
+    let (after, same, body, _) = ask("summary", &first, "{}");
+    assert!(!same && after != first && body["branches"]["current"] == "try", "{body}");
+    s.api("branches", json!({ "action": "switch", "name": summary["branches"]["current"] }));
+    let (_, same, body, _) = ask("summary", &after, "{}");
+    assert!(!same && body["branches"]["current"] == summary["branches"]["current"]);
+    // a request that changes something is always carried out, whatever copy the page says it has
+    let switch = json!({ "action": "switch", "name": "try" }).to_string();
+    let (version, same, _, _) = ask("branches", &after, &switch);
+    assert!(version.is_empty() && !same);
+    // progress and the like is never held
+    assert_eq!(ask("index", "", "{}").0, "");
+}
+
+/// Everything the server sends back for these bytes, and how long until it hung up.
+fn conversation(s: &Site, bytes: &[u8]) -> (String, Duration) {
+    let mut line = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
+    line.set_read_timeout(Some(Duration::from_secs(25))).unwrap();
+    let began = std::time::Instant::now();
+    line.write_all(bytes).unwrap();
+    let mut got = Vec::new();
+    let _ = line.read_to_end(&mut got);
+    (String::from_utf8_lossy(&got).into_owned(), began.elapsed())
+}
+
+fn answers(got: &str) -> usize {
+    got.matches("HTTP/1.1 ").count()
+}
+
+#[test]
+fn a_connection_serves_more_than_one_request() {
+    let s = site("keep", None);
+    let host = format!("Host: localhost:{}\r\n", s.port);
+    let post = format!("POST /api/index HTTP/1.1\r\n{host}X-Token: {TOKEN}\r\nContent-Length: 2\r\n\r\n{{}}");
+    let two = format!("GET /core.js HTTP/1.1\r\n{host}\r\n{post}GET /app.js HTTP/1.1\r\n{host}Connection: close\r\n\r\n");
+    let (got, _) = conversation(&s, two.as_bytes());
+    assert_eq!(answers(&got), 3, "{}", &got[..got.len().min(400)]);
+    // and left alone, it is closed
+    let (got, took) = conversation(&s, format!("GET /nothing HTTP/1.1\r\n{host}\r\n").as_bytes());
+    assert!(got.contains("404") && got.contains("Connection: close") && took < Duration::from_secs(5), "{got}");
+    let (got, took) = conversation(&s, format!("GET / HTTP/1.1\r\n{host}\r\n").as_bytes());
+    assert!(answers(&got) == 1 && took >= Duration::from_secs(8) && took < Duration::from_secs(20), "{took:?}");
+    // half a request is not waited for
+    let (got, took) = conversation(&s, b"GET / HTTP/1.1\r\nHost: loc");
+    assert!(!got.contains("200 OK") && took < Duration::from_secs(20), "{took:?}");
+}
+
+#[test]
+fn nothing_hidden_behind_a_refused_request_is_run() {
+    let s = site("smuggle", None);
+    let host = format!("Host: localhost:{}\r\n", s.port);
+    let hidden = format!("GET /core.js HTTP/1.1\r\n{host}\r\n");
+    let long = hidden.len();
+    let cases = [
+        // wrong token: its body, and what follows, must be dropped
+        format!("POST /api/index HTTP/1.1\r\n{host}X-Token: no\r\nContent-Length: {long}\r\n\r\n{hidden}{hidden}"),
+        format!("POST /api/index HTTP/1.1\r\n{host}X-Token: {TOKEN}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n{hidden}"),
+        format!("POST /api/index HTTP/1.1\r\n{host}Content-Length: 0\r\nContent-Length: {long}\r\n\r\n{hidden}"),
+        format!("GET / HTTP/1.1\r\n{host}{host}\r\n{hidden}"),
+        format!("GET / HTTP/1.1\r\nHost: elsewhere\r\n\r\n{hidden}"),
+        format!("GET / HTTP/1.1\r\n{host}X-Big: {}\r\n\r\n{hidden}", "a".repeat(40_000)),
+        format!("GET http://elsewhere/ HTTP/1.1\r\n{host}\r\n{hidden}"),
+        format!("nonsense\r\n\r\n{hidden}"),
+        // promises more than it may send
+        format!("POST /api/index HTTP/1.1\r\n{host}X-Token: {TOKEN}\r\nContent-Length: 999999999\r\n\r\n{hidden}"),
+    ];
+    for case in cases {
+        let (got, took) = conversation(&s, case.as_bytes());
+        let shown = &case[..case.len().min(120)];
+        assert!(answers(&got) <= 1 && !got.contains("200 OK"), "{shown}\n{got}");
+        assert!(took < Duration::from_secs(15), "{shown} {took:?}");
+    }
+}
+
+#[test]
+fn many_open_connections_do_not_shut_you_out() {
+    let s = site("crowd", None);
+    let idle: Vec<TcpStream> = (0..110).map(|_| TcpStream::connect(("127.0.0.1", s.port)).unwrap()).collect();
+    std::thread::sleep(Duration::from_millis(300));
+    let (code, head, _) = s.get("/core.js", "");
+    assert_eq!(code, 200);
+    // past the point of keeping them, each is closed after its answer
+    let (got, took) = conversation(&s, format!("GET / HTTP/1.1\r\nHost: localhost:{}\r\n\r\n", s.port).as_bytes());
+    assert!(got.contains("Connection: close") && took < Duration::from_secs(5), "{head} {took:?}");
+    drop(idle);
+}
+
+#[test]
+fn a_large_file_comes_whole_and_in_parts() {
+    let s = site("big", None);
+    let bytes: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    s.index();
+    std::fs::write(s.base.join("share/big.mp4"), &bytes).unwrap();
+    s.api("index_start", json!({ "mode": "update" }));
+    while s.api("index", json!({}))["running"] == true {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let listing = s.api("list", json!({ "side": "current", "depth": 2 }));
+    let id = listing["children"].as_array().unwrap().iter().find(|c| c["name"] == "big.mp4").unwrap()["ids"][0].clone();
+    let link = s.api("preview", json!({ "id": id }))["url"].as_str().unwrap().to_string();
+    let (code, _, body) = s.get(&link, "");
+    assert_eq!((code, body.len()), (200, bytes.len()));
+    assert!(body == bytes);
+    let (code, head, body) = s.get(&link, "Range: bytes=1000000-1999999\r\n");
+    assert_eq!(code, 206, "{head}");
+    assert!(body == bytes[1_000_000..2_000_000]);
+}
+
+#[test]
+fn the_tools_map_comes_from_saved_folder_totals() {
+    let s = site("toolmap", None);
+    std::fs::create_dir_all(s.base.join("share/other")).unwrap();
+    std::fs::write(s.base.join("share/other/one.txt"), "the very same words").unwrap();
+    std::fs::write(s.base.join("share/other/two.txt"), "alone").unwrap();
+    std::fs::write(s.base.join("share/old/three.txt"), "the very same words").unwrap();
+    s.index();
+    let ask = || s.api("tool_tree", json!({ "tool": "duplicates", "at": "", "depth": 3 }));
+    let folder = |tree: &Value, path: &str| {
+        tree["children"].as_array().unwrap().iter().find(|c| c["path"] == path).cloned().unwrap()
+    };
+    let tree = ask();
+    let other = folder(&tree, "other");
+    assert_eq!((other["count"].as_i64(), other["hit"].as_i64(), other["hitsize"].as_i64()), (Some(2), Some(1), Some(19)), "{tree}");
+    // an index from before duplicated bytes were counted gets them on the next start, without a re-index
+    let con = sortwhale::db::connect(&s.base.join("c.db")).unwrap();
+    con.execute("ALTER TABLE vd DROP COLUMN dupsize", []).unwrap();
+    sortwhale::plan::Model::new(&con).unwrap();
+    drop(con);
+    assert_eq!(folder(&ask(), "other")["hitsize"], 19);
 }

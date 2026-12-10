@@ -211,7 +211,7 @@ function preparing(info) {
 }
 
 // Questions that only read: while one is on its way, asking it again shares the answer.
-const READS = new Set(["index", "list", "moves", "years", "media_summary", "recode_list", "branches", "deletions", "project_dates", "protected", "spare", "keeper_rules", "rules_preview", "like_preview", "only_here", "leftovers", "folder_sets", "duplicates", "conflicts", "folders", "projects", "search", "tags", "info", "history", "changes", "tiers", "pile", "diff", "compare"]);
+const READS = new Set(["summary", "tool_tree", "index", "list", "moves", "years", "media_summary", "recode_list", "branches", "deletions", "project_dates", "protected", "spare", "keeper_rules", "rules_preview", "like_preview", "only_here", "leftovers", "folder_sets", "duplicates", "conflicts", "folders", "projects", "search", "tags", "info", "history", "changes", "tiers", "pile", "diff", "compare"]);
 const flying = new Map();
 function call(route, args = {}) {
   if (!READS.has(route)) return ask1(route, args);
@@ -220,19 +220,59 @@ function call(route, args = {}) {
   return flying.get(key);
 }
 
+// Answers held in memory only (file names are private), each with the version it came from. The
+// server is still asked every time, and says "same" when the one held still stands.
+const held = new Map();
+let heldSize = 0;
+function hold(key, version, text) {
+  heldSize -= held.get(key)?.text.length || 0;
+  held.delete(key);
+  held.set(key, { version, text });
+  heldSize += text.length;
+  for (const [old, was] of held) {
+    if (held.size <= 80 && heldSize <= 20e6) break;
+    held.delete(old);
+    heldSize -= was.text.length;
+  }
+}
+
 let pageBuild = null;
+// Nothing was saved because two files would end up at one path. Resolves to the choice, or null.
+function askClash(clash) {
+  const d = $("ask");
+  return new Promise(done => {
+    const finish = v => { d.close(); done(v); };
+    const first = clash.paths[0] || "";
+    d.replaceChildren(...[h("h2", {}, `${clash.count.toLocaleString()} file${clash.count === 1 ? "" : "s"} would collide`),
+      h("p", { class: "meta clashat" }, `${first}${clash.count > 1 ? ` and ${(clash.count - 1).toLocaleString()} more` : ""} would share a name. Nothing has changed yet.`),
+      clash.rename ? h("ul", { class: "clashlist" }, ...clash.renames.map(([from, to]) => h("li", { title: from }, h("span", {}, from.split("/").pop()), h("b", {}, `→ ${to}`))),
+        clash.count > clash.renames.length ? h("li", { class: "meta" }, `${(clash.count - clash.renames.length).toLocaleString()} more, numbered the same way`) : null)
+        : clash.skip ? h("p", { class: "meta clashat" }, "Files inside an editing project keep their names, so renaming is not offered.") : null,
+      h("div", { class: "acts" }, clash.rename ? h("button", { class: "btn pri", onclick: () => finish("rename") }, "Rename") : null,
+        clash.skip ? h("button", { class: "btn", onclick: () => finish("skip") }, "Skip these") : null,
+        h("button", { class: "btn", onclick: () => finish(null) }, "Undo all"))].filter(Boolean));
+    d.oncancel = () => done(null);
+    d.showModal();
+  });
+}
+
 async function ask1(route, args = {}) {
-  const send = () => fetch("/api/" + route, { method: "POST", headers: { "X-Token": token }, body: JSON.stringify(args) });
+  let body = JSON.stringify(args);
+  const key = route + " " + body;
+  let had = held.get(key);
+  const send = () => fetch("/api/" + route, { method: "POST", headers: { "X-Token": token, ...(had ? { "X-Have": had.version } : {}) }, body });
   busy1(true);
   try {
     for (;;) {
       let r = await send();
-      if (r.status === 401) { await login(); r = await send(); }
+      if (r.status === 401) { held.clear(); heldSize = 0; had = null; await login(); r = await send(); }
       // the server was updated under this tab: its old code would not know the new answers
       const built = r.headers.get("X-Build");
       if (built && pageBuild && built !== pageBuild) { location.reload(); await new Promise(() => {}); }
       pageBuild ||= built;
-      const out = await r.json();
+      const text = r.headers.get("X-Same") && had ? had.text : await r.text();
+      const out = JSON.parse(text); // a fresh copy each time: callers change what they get
+      if (r.ok && r.headers.get("X-Version")) hold(key, r.headers.get("X-Version"), text);
       if (r.ok && out?.preparing) {
         preparing(out);
         if (out.failed) throw new Error(out.stage);
@@ -245,6 +285,12 @@ async function ask1(route, args = {}) {
         continue;
       }
       $("preparing")?.remove();
+      if (r.status === 409 && out.clash) {
+        const choice = await askClash(out.clash);
+        if (!choice) { say("Nothing changed"); throw new Error("Nothing changed"); }
+        body = JSON.stringify({ ...args, on_clash: choice });
+        continue;
+      }
       if (!r.ok) { say(out.error, null, true); throw new Error(out.error); }
       return out;
     }

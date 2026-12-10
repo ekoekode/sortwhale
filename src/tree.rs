@@ -18,9 +18,10 @@ CREATE TABLE IF NOT EXISTS vd (
   lname BLOB, size INTEGER DEFAULT 0, n INTEGER DEFAULT 0, mtime REAL DEFAULT 0,
   moved INTEGER DEFAULT 0, deleted INTEGER DEFAULT 0, duplicate INTEGER DEFAULT 0,
   candidate INTEGER DEFAULT 0, verified INTEGER DEFAULT 0, private INTEGER DEFAULT 0,
-  conflict INTEGER DEFAULT 0, dsize INTEGER DEFAULT 0, UNIQUE (side, path));
+  conflict INTEGER DEFAULT 0, dsize INTEGER DEFAULT 0, dupsize INTEGER DEFAULT 0, UNIQUE (side, path));
 ";
-const INDEXES: [(&str, &str); 9] = [
+const INDEXES: [(&str, &str); 10] = [
+    ("eff_conflict", "eff(conflict) WHERE conflict=1"),
     ("vd_path", "vd(side, path)"),
     ("eff_rec", "eff(rec) WHERE rec IS NOT NULL"), // the sidebar counts re-encodes on every refresh
     ("eff_c", "eff(cdir, isdir, size)"),
@@ -31,8 +32,9 @@ const INDEXES: [(&str, &str); 9] = [
     ("vd_kids", "vd(parent, size)"),
     ("vd_name", "vd(parent, lname)"),
 ];
-/// size, files, moved, deleted, duplicate, candidate, verified, private, conflict, bytes to delete
-type Totals = [i64; 10];
+/// size, files, moved, deleted, duplicate, candidate, verified, private, conflict, bytes to delete,
+/// bytes that have a copy elsewhere
+type Totals = [i64; 11];
 const CONFLICT: usize = 8;
 const NODE: &str = "SELECT n.id,n.parent_id,n.path,n.name,n.kind='dir',n.size,n.mtime_ns,
   (SELECT group_concat(category) FROM candidates c WHERE c.node_id=n.id) FROM nodes n";
@@ -83,8 +85,9 @@ struct Counted {
 }
 
 fn totals(size: i64, moved: bool, dele: bool, cats: &str, ver: bool, private: bool, conflict: bool) -> Totals {
-    [size, 1, moved.into(), dele.into(), cats.contains("duplicate").into(), (!cats.is_empty()).into(),
-     ver.into(), private.into(), conflict.into(), size * i64::from(dele)]
+    let copy = cats.contains("duplicate");
+    [size, 1, moved.into(), dele.into(), copy.into(), (!cats.is_empty()).into(),
+     ver.into(), private.into(), conflict.into(), size * i64::from(dele), size * i64::from(copy)]
 }
 
 fn count(delta: &mut HashMap<i64, Totals>, row: &Counted, sign: i64) {
@@ -216,12 +219,12 @@ impl Model<'_> {
         let mut update = self.con.prepare_cached(
             "UPDATE vd SET size=size+?1,n=n+?2,moved=moved+?3,deleted=deleted+?4,duplicate=duplicate+?5,
              candidate=candidate+?6,verified=verified+?7,private=private+?8,conflict=conflict+?9,
-             dsize=dsize+?10 WHERE id=?11",
+             dsize=dsize+?10,dupsize=dupsize+?11 WHERE id=?12",
         )?;
         while let Some(level) = levels.pop() {
             for (id, v) in level {
                 touched.push(id);
-                update.execute(params![v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], id])?;
+                update.execute(params![v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], id])?;
                 if let (Some(parent), Some(above)) = (look(id)?.0, levels.last_mut()) {
                     for (t, x) in above.entry(parent).or_default().iter_mut().zip(v) {
                         *t += x;
@@ -255,6 +258,22 @@ impl Model<'_> {
                     self.con.prepare_cached("UPDATE eff SET conflict=?1 WHERE id=?2")?.execute(params![now, id])?;
                     delta.entry(folder).or_default()[CONFLICT] += i64::from(now) - i64::from(was);
                 }
+            }
+        }
+        self.roll_up(delta)?;
+        Ok(())
+    }
+
+    /// For a tree built before duplicated bytes were counted: add them from what is already
+    /// there, without building it again.
+    pub(crate) fn fill_dupsize(&self) -> Result<()> {
+        let mut delta: HashMap<i64, Totals> = HashMap::new();
+        let mut q = self.con.prepare("SELECT cdir,pdir,SUM(size) FROM eff WHERE isdir=0 AND instr(cats,'duplicate') GROUP BY cdir,pdir")?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let bytes: i64 = r.get(2)?;
+            for folder in [r.get::<_, i64>(0)?, r.get(1)?] {
+                delta.entry(folder).or_default()[10] += bytes;
             }
         }
         self.roll_up(delta)?;

@@ -10,7 +10,7 @@ async function branch(action, extra = {}) {
   toolbar();
   return out.result;
 }
-const OTHER = { home: homePage, moves, projects, deletions, changes, conflicts, pile, duplicates, leftovers: leftoversPage, organize: organizePage, recode: recodeQueue, review: reviewPage, diff, apply, index: indexPage, setup: setupPage, agent: agentPage };
+const OTHER = { home: homePage, tools: toolsPage, moves, projects, deletions, changes, conflicts, pile, duplicates, leftovers: leftoversPage, organize: organizePage, recode: recodeQueue, review: reviewPage, diff, apply, index: indexPage, setup: setupPage, agent: agentPage };
 
 let sortingRest = false; // Files and "Sort the rest" are one page: light the one you used
 let beforeDiff = "both"; // where Sunburst or Treemap returns to from Diff
@@ -34,7 +34,7 @@ function toolbar() {
     } }, ...branchOptions(BRANCHES.current), ...newOptions()));
   $("toolbar").replaceChildren(...(version ? [version] : []),
     h("div", { class: "right" }, ...(browsing || view === "diff" ? [
-      seg([["planned", "Files"], ["both", "Side by side"]], view === "diff" ? "both" : view, go),
+      seg([["planned", "Files"], ["both", "Compare"]], view === "diff" ? "both" : view, go),
       // One choice of how to look: the two charts, or the list of what changes.
       charts_(view === "diff" ? "diff" : chart, async v => {
         if (v === "diff") { if (view !== "diff") { beforeDiff = view; await go("diff"); } return; }
@@ -43,7 +43,7 @@ function toolbar() {
         toolbar();
         for (const sd of shownSides()) drawChart(sd, panes[sd].folder);
       }),
-      depth] : []), ...(view === "home" ? [toolsButton()] : []), fold("insp", "ⓘ", "Show or hide the inspector ( ] )")));
+      depth] : []), ...(browsing || view === "home" ? [viewButton()] : []), ...(view === "home" ? [toolsButton()] : []), fold("insp", "ⓘ", "Show or hide the inspector ( ] )")));
 }
 const appBox = () => document.querySelector(".app");
 function collapse(which) {
@@ -95,21 +95,20 @@ async function sidebar() {
         item("spark", "Connect Agent", view === "agent", () => go("agent"), "", COLORS.verified)));
     return;
   }
-  BRANCHES = await call("branches");
+  const now = await call("summary");
+  BRANCHES = now.branches;
   toolbar();
-  const root = await call("list", { side: "planned", path: "" });
-  const sorted = await call("list", { side: "planned", path: TOP });
-  const pending = (await call("moves", { state: "undecided" })).total;
-  const recodeCount = (await call("recode_list", { limit: 1 })).total;
+  const flags = now.flags, pending = now.moves, recodeCount = now.recode;
   const nav = (id, label, count, onclick) => item(id, label, view === id, onclick || (() => go(id)), count ? count.toLocaleString() : "");
   const clearing = ["duplicates", "deletions", "leftovers"].includes(view);
   // Built afresh for each section, since one button cannot sit in two places.
   const open_ = (id, sorting) => () => { sortingRest = sorting; go(id); };
-  const planning = () => [
+  const comparing = view === "both" || view === "diff";
+  const planning = all => [
     item("spark", "Connect Agent", view === "agent", () => go("agent"), "", COLORS.verified),
     item("current", "Files", view === "home" && !sortingRest, open_("home", false)),
-    item("both", "Side by side", view === "both" || view === "diff", () => go("both")),
-    nav("conflicts", "Conflicts", root.flags.conflict),
+    item("wrench", "Tools", view === "tools" || (!all && comparing), () => go("tools")),
+    ...(all ? [item("both", "Compare", comparing, () => go("both")), nav("conflicts", "Conflicts", flags.conflict)] : []),
     item("changes", "Manage plans", view === "changes", () => go("changes"))];
   const steps = () => [
     item("candidates", "1. Clear out", clearing, () => go("duplicates")),
@@ -127,20 +126,20 @@ async function sidebar() {
     // hidden until the whale is clicked five times
     ...(pref("alltools") !== "1" ? [] : [
     phase("⋯", "tools", "All tools", "",
-      ...planning(),
+      ...planning(true),
       item("file", "Browse original", view === "planned" && !branchOf("planned"), () => go("planned")),
       h("span", { class: "tag" }, "Steps"),
       ...steps(),
       h("span", { class: "tag" }, "Review tools"),
       nav("moves", "Moves", pending),
-      item("candidates", "Deletes", view === "deletions", () => go("deletions"), String(root.flags.candidate || "")),
-      nav("duplicates", "Duplicates", root.flags.duplicate),
+      item("candidates", "Deletes", view === "deletions", () => go("deletions"), String(flags.candidate || "")),
+      nav("duplicates", "Duplicates", flags.duplicate),
       item("project", "Projects", view === "projects", () => go("projects")),
       item("file", "Leftovers", view === "leftovers", () => go("leftovers")),
       item("video", "Re-encode", view === "recode", () => go("recode"), String(recodeCount || "")))]));
-  places = [...root.children || [], ...sorted?.children || []].filter(c => c.kind === "dir").map(c => c.path);
-  const marked = root.flags.deleted || 0, pile = $("pile");
-  pile.title = marked ? `Trash: ${plural(marked, "file")}, ${size(root.flags.dsize || 0)}` : "Trash";
+  places = now.places;
+  const marked = flags.deleted || 0, pile = $("pile");
+  pile.title = marked ? `Trash: ${plural(marked, "file")}, ${size(flags.dsize || 0)}` : "Trash";
   pile.setAttribute("aria-label", pile.title);
   pile.replaceChildren(icon("trash"), h("span", {}, "Trash"), h("small", {}, marked ? marked.toLocaleString() : ""));
   if (pileCount >= 0 && marked !== pileCount) { pile.classList.remove("bump"); void pile.offsetWidth; pile.classList.add("bump"); }
@@ -153,6 +152,9 @@ async function show() {
   toolbar();
   if (!YEARS.length && !busy && view !== "index" && view !== "setup" && view !== "agent") { YEARS = await call("years"); MEDIA = await call("media_summary"); forgetBars(); }
   const typingIn = document.activeElement?.closest(".filters") && document.activeElement;
+  // Compare is one of the tools, so the tabs stay above it
+  const tabs = view === "both" || view === "diff" ? toolTabs("compare", await duplicatedTotal().catch(() => null)) : null;
+  if (mine !== turn) return;
   if (view in OTHER) {
     const nodes = await OTHER[view]();
     if (mine !== turn) return;
@@ -161,14 +163,14 @@ async function show() {
     const again = box.dataset.view === view;
     box.dataset.view = view;
     const scroll = h("div", { class: "scroll" + (again ? " calm" : "") }, ...nodes);
-    box.replaceChildren(scroll);
+    box.replaceChildren(...(tabs ? [tabs] : []), scroll);
     scroll.scrollTop = top;
     if (typingIn && box.contains(typingIn)) typingIn.focus();
     return;
   }
   const sides = shownSides();
   box.dataset.view = view;
-  box.replaceChildren(h("div", { class: "panes" + (sides.length === 3 ? " two three" : sides.length === 2 ? " two" : "") }, ...sides.map(buildPane)));
+  box.replaceChildren(...(tabs ? [tabs] : []), h("div", { class: "panes" + (sides.length === 3 ? " two three" : sides.length === 2 ? " two" : "") }, ...sides.map(buildPane)));
   await Promise.all(sides.map(drawPane));
 }
 
@@ -180,6 +182,9 @@ async function go(next) {
     panes.current.branch = undefined;
     panes.planned.branch = next === "planned" ? "" : undefined;
   }
+  // the Files page keeps its own folder and tool; the Tools page borrows them
+  if (view === "tools" && next !== "tools") { home.tool = null; home.scope = home.source || ""; }
+  if (next === "tools" && view !== "tools") restart();
   view = next;
   focus = next === "current" ? "current" : "planned";
   selected.clear(); anchor = null; closeMenu(); inspect(); actionBar();
@@ -258,5 +263,5 @@ addEventListener("pointerdown", e => { if (!$("menu").contains(e.target)) closeM
 inspect();
 watch().then(async state => {
   if (state.running || !state.stats.finished) { view = state.running || state.settings?.root ? "index" : "setup"; await show(); sidebar(); }
-  else { view = "home"; await show(); sidebar(); }
+  else { view = "home"; await Promise.all([sidebar(), show()]); } // the menu does not wait for the page
 });
