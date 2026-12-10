@@ -151,7 +151,7 @@ function drawChart(side, whole) {
       it = { el: s(flat ? "rect" : "path", { class: "shape" }), label: s("text"), mark: s("path", { class: "mark" }) };
       if (flat) it.el.setAttribute("rx", 7);
       it.el.dataset.key = key;
-      it.g = flat ? (p.from || [g[0] + g[2] / 2, g[1] + g[3] / 2, 0, 0]) : [-Math.PI / 2, -Math.PI / 2, g[2], g[3]];
+      it.g = flat ? (p.from || [g[0] + g[2] / 2, g[1] + g[3] / 2, 0, 0]) : p.shapes.size ? [g[0], g[1], g[2], g[2]] : [-Math.PI / 2, -Math.PI / 2, g[2], g[3]];
       paint(it, it.g);
     }
     p.layer.append(it.el, it.mark, it.label); // parents first, so children sit on top
@@ -343,16 +343,25 @@ function countTo(el, value, format) {
   tween(800, k => { el.textContent = format(from + (value - from) * k); });
 }
 
-async function drawPane(side) {
+// What is already known of a folder, so it can be shown before the server answers.
+const seenAs = (side, path) => JSON.stringify([kindOf(side), branchOf(side) || null, path, levels]);
+function known(side, path) {
   const p = panes[side];
-  const run = p.run = (p.run || 0) + 1;
-  const from = { side: kindOf(side), branch: branchOf(side) || null };
-  const [folder, table] = await Promise.all([
-    call("list", { ...from, path: p.path, depth: levels }),
-    filtering("pane-" + side) ? call("search", { ...from, path: p.path, filter: criteria("pane-" + side), sort: sort.key })
-      : call("list", { ...from, path: p.path, depth: 2, sort: sort.key })]);
-  if (run !== p.run || !p.list.isConnected) return;
-  p.path = folder.path; p.folder = folder; p.table = table; p.size = folder.size;
+  const within = e => e.path === path && e.kind === "dir" ? e
+    : (e.children || []).reduce((found, c) => found || (c.kind === "dir" && (path === c.path || path.startsWith(c.path + "/")) ? within(c) : null), null);
+  return p.seen?.get(seenAs(side, path)) || (p.folder && within(p.folder));
+}
+// Move to the folder at once; the rings further out arrive with the server's answer.
+function ahead(side, path) {
+  const p = panes[side], have = known(side, path);
+  p.chartBox.classList.add("waiting");
+  p.list.classList.add("waiting");
+  heading(side, have || { path, name: path.split("/").pop(), flags: {} });
+  if (have) { p.folder = have; p.size = have.size; }
+  drawChart(side, have?.children ? have : { path, name: "", size: 0, flags: {}, children: [] });
+}
+function heading(side, folder) {
+  const p = panes[side];
   p.title.textContent = folder.name || (kindOf(side) === "current" ? "Current archive" : "Planned archive");
   const parts = folder.path ? folder.path.split("/") : [];
   p.up.disabled = !parts.length;
@@ -364,6 +373,23 @@ async function drawPane(side) {
   }));
   STATS.forEach(([key], i) => countTo(p.stats[i], key in folder ? folder[key] : folder.flags[key] || 0,
     key === "size" ? size : n => Math.round(n).toLocaleString()));
+}
+async function drawPane(side) {
+  const p = panes[side];
+  const run = p.run = (p.run || 0) + 1;
+  const from = { side: kindOf(side), branch: branchOf(side) || null };
+  const done = () => { p.chartBox.classList.remove("waiting"); p.list.classList.remove("waiting"); };
+  const [folder, table] = await Promise.all([
+    call("list", { ...from, path: p.path, depth: levels }),
+    filtering("pane-" + side) ? call("search", { ...from, path: p.path, filter: criteria("pane-" + side), sort: sort.key })
+      : call("list", { ...from, path: p.path, depth: 2, sort: sort.key })])
+    .catch(error => { if (run === p.run) done(); throw error; });
+  if (run !== p.run || !p.list.isConnected) return;
+  done();
+  p.path = folder.path; p.folder = folder; p.table = table; p.size = folder.size;
+  (p.seen ||= new Map()).set(seenAs(side, folder.path), folder);
+  if (p.seen.size > 40) p.seen.delete(p.seen.keys().next().value);
+  heading(side, folder);
   drawChart(side, folder);
   drawList(side);
 }
@@ -375,7 +401,7 @@ function buildPane(side) {
   p.list.onclick = ev => { if (ev.target === p.list) clearSelection(); };
   p.stats = STATS.map(() => h("strong"));
   const stats = view === "both" ? [0] : [0, 1, 2, 3, 4];
-  const chartBox = h("div", { class: "chart" }); chartBox.append(p.svg);
+  const chartBox = p.chartBox = h("div", { class: "chart" }); chartBox.append(p.svg);
   const column = (key, label) => h("button", { class: sort.key === key ? "on" : null, onclick: () => {
     sort = { key, dir: sort.key === key ? -sort.dir : key === "name" ? 1 : -1 };
     show();
@@ -391,9 +417,11 @@ function buildPane(side) {
 }
 
 function open(side, path, from) {
-  panes[side].path = path;
-  panes[side].from = from;
+  const p = panes[side];
+  p.path = path;
+  p.from = from;
   focus = side;
   clearSelection();
+  ahead(side, path);
   drawPane(side);
 }
