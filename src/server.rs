@@ -31,7 +31,7 @@ macro_rules! page {
 }
 
 const HTML: &str = include_str!("../web/index.html");
-const PAGES: [(&str, &str, &str); 10] = [
+const PAGES: [(&str, &str, &str); 11] = [
     page!("style.css", "text/css"),
     page!("core.js", "text/javascript"),
     page!("selection.js", "text/javascript"),
@@ -41,6 +41,7 @@ const PAGES: [(&str, &str, &str); 10] = [
     page!("screens.js", "text/javascript"),
     page!("reencode.js", "text/javascript"),
     page!("run.js", "text/javascript"),
+    page!("home.js", "text/javascript"),
     page!("app.js", "text/javascript"),
 ];
 
@@ -205,7 +206,7 @@ fn open_app(db: &Path, claude: bool, allow_moves: bool, pace: f64, say: &dyn Fn(
     } else {
         say(2, "Updating the tables");
     }
-    Model::new(&con)?.seed()?; // an index made from the command line
+    Model::new(&con)?; // an index made from the command line
     say(3, "Counting files and sizes");
     let mut job = Job::new(db);
     job.warm(&con)?;
@@ -1155,6 +1156,23 @@ impl Server {
                 let text = |k: &str| a[k].as_str().unwrap_or("").to_string();
                 executor::listed(&mut out, &moves, &text("q"), &text("kind"), &text("sort"));
                 Ok(out)
+            }
+            "review" => {
+                let (moves, _) = executor::changes(&model)?;
+                let text = |k: &str| a[k].as_str().unwrap_or("").to_string();
+                let mut out = json!({ "total": moves.len(), "version": model.name_of(model.open_line()?)? });
+                executor::listed(&mut out, &moves, &text("q"), &text("kind"), &text("sort"));
+                Ok(out)
+            }
+            "stats" => model.stats(),
+            "tool" => model.tool_list(&a),
+            "tool_media" => model.tool_media(&a),
+            "tool_moves" => model.tool_moves(&a),
+            "tool_projects" => model.tool_projects(&a),
+            "sides" => model.side_list(a["side"].as_str().unwrap_or(""), a["at"].as_str().unwrap_or(""), a["depth"].as_u64().unwrap_or(0).min(6) as usize, a["hide"].as_bool().unwrap_or(false)),
+            "arrange" => {
+                let text = |k: &str| a[k].as_str().unwrap_or("").to_string();
+                model.arrange(&text("to"), &text("into"), &a["items"], a["sure"].as_bool().unwrap_or(false), a["skip_stays"].as_bool().unwrap_or(false))
             }
             _ if writes::changes(route, a) => writes::answer(&model, route, a),
             _ => reader.answer(&model, route, a),

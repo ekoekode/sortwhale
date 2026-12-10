@@ -1,5 +1,5 @@
-//! Re-encoding with real ffmpeg: Apply first moves a marked file, then the queue encodes it beside the
-//! original, and the profiles can be tried on short samples. Skipped where ffmpeg is missing.
+//! Re-encoding with real ffmpeg: Apply first moves a sorted, marked file, then the queue writes the new
+//! one into the sorted folder and retires the original, and the profiles can be tried on short samples. Skipped where ffmpeg is missing.
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
@@ -9,7 +9,7 @@ use std::time::Duration;
 use sortwhale::plan::{edit, Model};
 use sortwhale::reencode::{self, Encoder};
 use sortwhale::runner::Runner;
-use sortwhale::{analyze, db, probe, scan};
+use sortwhale::{db, probe, scan};
 
 fn have_ffmpeg() -> bool {
     probe::find("ffmpeg").is_some() && probe::find("ffprobe").is_some() && Command::new("ffmpeg").arg("-version").output().is_ok()
@@ -26,7 +26,7 @@ fn wait(e: &Encoder) {
 }
 
 #[test]
-fn a_marked_file_is_moved_then_encoded_beside_its_original() {
+fn a_sorted_file_is_encoded_into_place_keeping_its_name_and_picture() {
     if !have_ffmpeg() {
         return;
     }
@@ -34,48 +34,61 @@ fn a_marked_file_is_moved_then_encoded_beside_its_original() {
     let _ = fs::remove_dir_all(&base);
     let share = base.join("share");
     fs::create_dir_all(share.join("clips")).unwrap();
-    let ok = Command::new("ffmpeg")
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:duration=3", "-f", "lavfi", "-i", "sine=duration=3",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
-        .arg(share.join("clips/a.mp4"))
-        .status()
-        .unwrap()
-        .success();
-    assert!(ok);
-    fs::write(share.join("clips/notes.txt"), "x").unwrap();
+    let make = |args: &[&str], file: &str| {
+        let ok = Command::new("ffmpeg").args(["-v", "error", "-y"]).args(args).arg(share.join(file)).status().unwrap().success();
+        assert!(ok, "{file}");
+    };
+    let picture = "testsrc=size=1920x1080:rate=30000/1001:duration=2";
+    // 10-bit 4:2:2 with two audio tracks, as a camera might write it; and a container that cannot hold the result
+    make(&["-f", "lavfi", "-i", picture, "-f", "lavfi", "-i", "sine=duration=2", "-f", "lavfi", "-i", "sine=frequency=300:duration=2",
+        "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "libx264", "-pix_fmt", "yuv422p10le", "-c:a", "pcm_s16le"], "clips/A001.MOV");
+    make(&["-f", "lavfi", "-i", "testsrc=size=640x480:rate=25:duration=2", "-c:v", "mpeg4"], "clips/old.avi");
+    make(&["-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:duration=2", "-c:v", "libx264"], "clips/loose.mp4");
     let db_path = base.join("i.db");
     let (con, root) = scan::open(&share, &db_path).unwrap();
     scan::scan(&con, &root, &HashSet::new(), &mut |_| Ok(())).unwrap();
-    analyze::find_candidates(&con).unwrap();
-    analyze::propose(&con).unwrap();
     let m = Model::new(&con).unwrap();
-    let id: i64 = con.query_row("SELECT id FROM nodes WHERE path=?1", [b"clips/a.mp4".as_slice()], |r| r.get(0)).unwrap();
-    m.apply("user", "mark", &[edit(id, "recode", Some("medium"))]).unwrap();
+    let id = |p: &str| -> i64 { con.query_row("SELECT id FROM nodes WHERE path=?1", [p.as_bytes()], |r| r.get(0)).unwrap() };
+    m.apply("user", "mark", &[
+        edit(id("clips/A001.MOV"), "recode", Some("low")),
+        edit(id("clips/old.avi"), "recode", Some("medium")),
+        edit(id("clips/loose.mp4"), "recode", Some("medium")), // marked but never sorted
+        edit(id("clips/A001.MOV"), "dest", Some(&sortwhale::plan::enc(b"sorted/Footage/A001.MOV"))),
+        edit(id("clips/old.avi"), "dest", Some(&sortwhale::plan::enc(b"sorted/Footage/old.avi"))),
+    ]).unwrap();
 
-    // stage A: only a move
+    // stage A: only a move, and only of what has been sorted
     let mut runner = Runner::new(&db_path, true, 0.0).unwrap();
     runner.start(&m, 0, true).unwrap();
     runner.wait();
-    let waiting = root.join("re-encode/clips/a.mp4");
-    assert!(waiting.is_file() && !root.join("clips/a.mp4").exists());
-    assert!(root.join("clips/notes.txt").is_file(), "nothing else moved");
-    let q = reencode::queue(&con, "", 0).unwrap();
-    assert_eq!((q["counts"]["waiting"][0].as_i64(), q["rows"][0]["profile"].as_str()), (Some(1), Some("medium")));
+    let waiting = root.join("re-encode/sorted/Footage/A001.MOV");
+    assert!(waiting.is_file() && !root.join("clips/A001.MOV").exists());
+    assert!(root.join("clips/loose.mp4").is_file(), "not sorted, so not touched");
 
     // stage B: the encode
     let mut encoder = Encoder::new(&db_path);
     encoder.start_queue(root.clone(), false).unwrap();
     wait(&encoder);
     let q = reencode::queue(&con, "", 0).unwrap();
-    assert_eq!(q["counts"]["done"][0], 1, "{q}");
-    let made = root.join("re-encode/clips/a.re-encoded.mp4");
-    assert!(made.is_file(), "{q}");
-    assert!(waiting.is_file(), "the original is kept");
-    let info = probe::probe(&probe::find("ffprobe").unwrap(), &made).unwrap();
-    assert!(matches!(info.v_codec.as_deref(), Some("hevc" | "h264")), "{:?}", info.v_codec);
-    assert!(!fs::read_dir(root.join("re-encode/clips")).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().contains(".encoding.")), "no temporary file left");
-    // nothing waits, so there is nothing to start
+    assert_eq!(q["counts"]["done"][0], 2, "{q}");
+    let ffprobe = probe::find("ffprobe").unwrap();
+    let made = probe::probe(&ffprobe, &root.join("sorted/Footage/A001.MOV")).unwrap();
+    assert_eq!((made.width, made.height, made.bit_depth), (Some(1920), Some(1080), Some(10)), "{made:?}");
+    assert!((made.fps.unwrap() - 29.97).abs() < 0.01, "{made:?}");
+    let tracks = Command::new(&ffprobe).args(["-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_name", "-of", "csv=p=0"])
+        .arg(root.join("sorted/Footage/A001.MOV")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&tracks.stdout).split_whitespace().collect::<Vec<_>>(), ["pcm_s16le", "pcm_s16le"]);
+    assert!(root.join("sorted/Footage/old.mov").is_file(), "avi cannot hold it");
+    assert!(root.join("_deleted/clips/A001.MOV").is_file() && root.join("_deleted/clips/old.avi").is_file());
+    assert!(!waiting.exists(), "the original has been retired");
+    assert!(!fs::read_dir(root.join("sorted/Footage")).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().contains(".encoding.")), "no temporary file left");
     assert!(encoder.start_queue(root.clone(), false).is_err());
+
+    // undoing the move brings the originals home; the new files stay
+    runner.undo(&con).unwrap();
+    runner.wait();
+    assert!(root.join("clips/A001.MOV").is_file() && root.join("clips/old.avi").is_file());
+    assert!(root.join("sorted/Footage/A001.MOV").is_file());
     let _ = fs::remove_dir_all(&base);
 }
 

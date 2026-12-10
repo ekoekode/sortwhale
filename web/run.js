@@ -112,8 +112,8 @@ function runPanel(plan_) {
       button("■ Stop", () => act("stop"), state === "running" || state === "paused"),
       button("✓ Verify", () => act("verify"), !!run && !data.busy && !data.reindexed),
       button("↺ Undo run", undo, data.allowed && !!run && !data.busy && data.files_done > 0),
-      h("div", { class: "seg" }, ...[["sunburst", "◔ Sunburst"], ["treemap", "▦ Treemap"], ["diff", "⇄ Diff"]].map(([v, t]) =>
-        h("button", { class: v === runView ? "on" : null, onclick: () => { runView = v; pref("runview", v); paint(last); } }, t))),
+      h("div", { class: "seg" }, ...["sunburst", "treemap", "diff"].map(v =>
+        chartButton(v, v === runView, () => { runView = v; pref("runview", v); paint(last); }))),
     ].filter(Boolean);
     // Replace the buttons only when the choice changes, or each update would flash them.
     const offer = buttons.map(b => b.textContent).join() + runView + plan_.broken;

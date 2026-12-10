@@ -638,6 +638,10 @@ impl<'a> Model<'a> {
         Ok(Some(out))
     }
 
+    pub(crate) fn ids_of(&self, sql: &str, one: i64) -> Result<Vec<i64>> {
+        Ok(self.con.prepare(sql)?.query_map([one], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(crate) fn ids(&self, sql: &str) -> Result<Vec<i64>> {
         Ok(self.con.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
@@ -684,6 +688,14 @@ impl<'a> Model<'a> {
     /// the index's. A file a project uses is never marked, and one copy of each set of
     /// identical files is always left.
     pub fn apply_suggestions(&self) -> Result<Applied> {
+        let (mut edits, folders) = self.suggestions()?;
+        edits.extend(folders);
+        self.apply("index", "Suggestions from the index", &edits)
+    }
+
+    /// What the index would change in the open version, leaving alone what you have answered:
+    /// moves and single deletes, then whole repeating folders.
+    pub(crate) fn suggestions(&self) -> Result<(Vec<Edit>, Vec<Edit>)> {
         self.refresh()?;
         let off: HashSet<i64> = self.ids("SELECT id FROM eff WHERE priv=1 OR ver=1")?.into_iter().collect();
         let mut mine: HashMap<i64, HashSet<String>> = HashMap::new();
@@ -795,8 +807,7 @@ impl<'a> Model<'a> {
             }
             edits.push(edit(id, "delete", Some("1")));
         }
-        edits.extend(choice.edits);
-        self.apply("index", "Suggestions from the index", &edits)
+        Ok((edits, choice.edits))
     }
 
     /// Make every suggested delete in what is open your own decision, so it can be applied.

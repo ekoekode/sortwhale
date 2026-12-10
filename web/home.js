@@ -1,0 +1,563 @@
+// ---------- the Files page of a plan: Source, and Sorted / Deleted / Re-encode ----------
+const TABS = [["sorted", "Sorted"], ["recode", "To encode"], ["deleted", "Deleted"], ["stats", "Stats"]];
+const home = { tab: "sorted", source: "", sorted: "", deleted: "", recode: "", sortedRoot: "sorted", tool: null, scope: "" };
+
+const picked_home = () => items().filter(i => i.from);
+async function arrange(to, into, list = picked_home(), skip = false) {
+  if (!list.length) return;
+  const args = { to, into: into || "", skip_stays: skip, items: list.map(i => ({ from: i.from, path: i.path })) };
+  try {
+    let out = await call("arrange", args);
+    if (out.protected) {
+      if (!await ask("This is in a protected folder. Delete it anyway?", { input: false, ok: "Delete" })) return;
+      out = await call("arrange", { ...args, sure: true });
+    }
+    await finish(out);
+  } catch (e) { say(e.message || "Could not move that", null, true); }
+}
+
+// What the selection bar offers on this page.
+function homeActions(at) {
+  const list = picked_home(), from = list[0]?.from;
+  const one = list.length === 1 && list[0];
+  const out = [];
+  if (one && !one.dir) out.push(["Preview", () => preview(one.ids[0]), "Space"]);
+  const media = list.every(i => !i.dir && MEDIA_NAME.test(i.e.name));
+  if (from === "source") out.push(["To Sorted", () => arrange("sorted", home.sorted || home.sortedRoot)]);
+  if (from === "source" && list.some(i => !i.stays)) out.push(["Leave here", () => arrange("stay")]);
+  if (from === "source" && list.some(i => i.stays)) out.push(["Decide again", () => arrange("open")]);
+  if (from === "source" || from === "sorted") out.push(["Delete", () => arrange("deleted"), "⌫", "danger"]);
+  if ((from === "source" || from === "sorted") && media) out.push(["Re-encode…", () => recodeSel(at)]);
+  if ((from === "source" || from === "sorted") && list.some(i => i.marked)) out.push(["Don't re-encode", () => edit("recode", { profile: "" }, list.filter(i => i.marked && !i.dir))]);
+  if (from === "sorted" && one) out.push(["Rename", () => isBucket(one) ? renameBucket(at, one) : renameSel(at), "↩"]);
+  if (from !== "source") out.push(["Back to Source", () => arrange("source")]);
+  return out;
+}
+
+const inSorted = path => path.slice(home.sortedRoot.length + 1); // "" for the sorted folder itself
+const isBucket = i => i.dir && home.buckets.includes(inSorted(i.path));
+// A bucket is a name kept for dropping onto, so renaming it renames what is in it too.
+const renameBucket = (at, one) => field(at, "Rename", one.e.name, async v => {
+  try {
+    if (v.includes("/")) throw new Error("Use a plain folder name");
+    const old = inSorted(one.path);
+    await call("buckets", { old, name: [...old.split("/").slice(0, -1), v].join("/") });
+    if (one.files) await edit("rename", { rename: v.trim() });
+    else { clearSelection(); show(); }
+  } catch (e) { say(e.message || "Could not rename that", null, true); }
+});
+const newBucket = (spot, at) => field({ x: spot.clientX ?? spot.x, y: spot.clientY ?? spot.y }, "New folder", "", async v => {
+  try {
+    if (v.includes("/")) throw new Error("Use a plain folder name");
+    await call("buckets", { name: [inSorted(at), v].filter(Boolean).join("/") });
+    show();
+  } catch (e) { say(e.message || "Could not add that", null, true); }
+});
+
+const homeKey = (from, path) => `home|${from}|${path}`;
+// What a row or a chart shape stands for when picked or dragged.
+function homeItem(from, r) {
+  return {
+    from, path: r.path, dir: r.dir, marked: r.marked, stays: r.stays, files: r.files, at: `${from}:${r.path}`,
+    // a sorted folder is a planned folder, so renaming it works on its path
+    ids: r.dir ? [] : [r.id], ...(r.dir && from === "sorted" ? { folder: r.path } : {}),
+    e: { name: r.name, path: r.path, size: r.size, kind: r.dir ? "dir" : "file", ids: r.dir ? [] : [r.id], flags: {} },
+  };
+}
+
+function homeRow(from, r) {
+  const key = homeKey(from, r.path);
+  const el = h("div", { class: "homerow" + (r.ghost ? " phantom" : ""), draggable: "true", role: "option" });
+  const item = homeItem(from, r);
+  selectable(el, key, item);
+  el.ondblclick = () => {
+    if (!r.dir) return preview(r.id);
+    home[from] = r.path; if (from === "source") home.scope = r.path; clearSelection(); show();
+  };
+  el.ondragstart = ev => {
+    if (!selected.has(key)) pick(el);
+    ev.dataTransfer.setData("text/plain", r.name);
+    dragging = picked_home();
+  };
+  el.ondragend = () => { dragging = null; };
+  if (from === "sorted" && r.dir) dropTarget(el, list => arrange("sorted", r.path, list.filter(i => i.path !== r.path)));
+  const badge = r.marked ? h("span", { class: "chip", style: `--c:${COLORS.recode}` }, r.dir ? `${r.marked} to re-encode` : `re-encode ${r.profile}`) : null;
+  const staying = r.stays ? h("span", { class: "chip", style: `--c:${COLORS.verified}` }, "leave here") : null;
+  el.append(h("span", { class: "name" }, icon(r.dir ? "folder" : typeOf(r.name)), h("span", {}, r.name), badge, staying),
+    h("span", { class: "meta" }, r.dir ? plural(r.files, "file") : ""),
+    h("span", { class: "meta", title: r.unknown ? "Not measured yet: this is the size now" : null }, (r.unknown ? "≤ " : r.ghost && from === "sorted" ? "~ " : "") + size(r.size)));
+  return el;
+}
+
+// The chart above a window's list: sunburst, treemap or off, each window choosing for itself.
+const chartPref = from => pref("homechart-" + (from === "source" ? "source" : "right")) || "sunburst";
+function homeChart(from, tree, openAt, up) {
+  const kind_ = chartPref(from), svg = s("svg"), box = h("div", { class: "chart homechart" }, svg);
+  const colour = from === "sorted" ? "moved" : from === "deleted" ? "deleted" : from === "recode" ? "recode" : "";
+  // the chart code colours by flags, so say what this window means
+  const dress = e => ({ ...e, flags: colour ? { [colour]: e.count } : {}, recode: e.marked === e.count ? { profile: "marked" } : null,
+    children: e.children.length ? e.children.map(dress) : undefined });
+  const folder = { ...dress(tree), children: tree.children.map(dress) };
+  const draw = () => {
+    const flat = kind_ === "treemap";
+    const width = flat ? svg.clientWidth || 500 : 600, height = flat ? svg.clientHeight || 220 : 340;
+    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+    const layout = flat ? nested(folder.children.filter(c => c.size), 0, 0, width, height, 0, []) : sunburstLayout(folder);
+    for (const { e, g, depth } of layout) {
+      const shape = flat ? s("rect", { class: "shape", rx: 6, x: g[0], y: g[1], width: Math.max(0, g[2]), height: Math.max(0, g[3]) }) : s("path", { class: "shape", d: arc(g) });
+      const tone = COLORS[state(e)];
+      shape.style.fill = e.small ? "#55555f" : e.kind === "dir" ? `color-mix(in srgb, ${tone} ${Math.min(52, 34 + depth * 6)}%, #161618)` : tone;
+      svg.append(shape);
+      if (flat && g[2] > 52 && g[3] > 20) {
+        const label = s("text", { x: g[0] + 6, y: g[1] + 15, class: e.kind === "dir" ? "light" : "" });
+        label.textContent = e.name.slice(0, Math.floor((g[2] - 10) / 7));
+        label.style.pointerEvents = "none";
+        svg.append(label);
+      }
+      tipFor(shape, e, folder);
+      if (e.small) continue;
+      const key = homeKey(from, e.path), item = homeItem(from, { ...e, dir: e.kind === "dir", id: e.ids[0] });
+      selectable(shape, key, item);
+      chartDrag(shape, null, e, [key, item]);
+      shape.ondblclick = () => { $("tip").style.opacity = 0; if (e.kind === "dir") openAt(e.path); else preview(e.ids[0]); };
+    }
+    if (!flat) {
+      const hub = s("circle", { class: "hub", cx: 300, cy: 170, r: 56 });
+      hub.onclick = up;
+      const arrow = s("text", { class: "up", x: 300, y: 178, "text-anchor": "middle" }); arrow.textContent = "↑";
+      svg.append(hub, arrow);
+    }
+  };
+  setTimeout(draw); // once it is on the page, so a treemap knows its width
+  return box;
+}
+
+// One window: where you are, then what is there.
+function homeWindow(from, data, title, note, empty, foot) {
+  const root = from === "sorted" || from === "recode" ? data.sorted : "";
+  const parts = data.at.slice(root.length).split("/").filter(Boolean);
+  const go_ = path => { home[from] = path; if (from === "source") home.scope = path; clearSelection(); show(); };
+  let rows = data.rows;
+  if (from === "sorted") {
+    // kept folders directly in the one shown, listed even while empty
+    const have = new Set(rows.map(r => r.name)), here = data.at.slice(data.sorted.length + 1);
+    const empty_ = data.buckets.filter(b => b.split("/").slice(0, -1).join("/") === here).map(b => b.split("/").pop()).filter(n => !have.has(n));
+    rows = [...rows, ...empty_.map(n => ({ name: n, path: `${data.at}/${n}`, dir: true, files: 0, size: 0, marked: 0 }))];
+  }
+  const list = h("div", { class: "homelist", "data-list": `home-${from}`, role: "listbox", "aria-multiselectable": "true" }, ...rows.map(r => homeRow(from, r)));
+  list.onclick = ev => { if (ev.target === list) clearSelection(); };
+  if (!rows.length) list.append(h("p", { class: "meta" }, empty));
+  if (data.more) list.append(h("p", { class: "meta" }, `${data.more.toLocaleString()} more, open a folder to narrow down`));
+  if (from === "sorted") dropTarget(list, items_ => arrange("sorted", data.at, items_));
+  // right-click on the empty space of Sorted: a new folder here
+  const blank = ev => {
+    if (ev.target.closest("[data-key]")) return;
+    ev.preventDefault(); clearSelection();
+    popup(ev.clientX, ev.clientY, [menuItem(["New folder", () => newBucket({ x: ev.clientX, y: ev.clientY }, data.at)])]);
+  };
+  if (from === "sorted") list.oncontextmenu = blank;
+  // Source takes things back; it cannot be rearranged, so what is already there stays put
+  if (from === "source") dropTarget(list, items_ => arrange("source", "", items_.filter(i => i.from !== "source")));
+  const kind_ = chartPref(from), side_ = from === "source" ? "source" : "right";
+  const choose = h("div", { class: "seg" }, ...["sunburst", "treemap", "off"].map(v =>
+    chartButton(v, v === kind_, () => { pref("homechart-" + side_, v); show(); })));
+  let chart_ = null;
+  if (kind_ !== "off") {
+    chart_ = homeChart(from, data.tree, go_, () => { if (data.at !== root) go_(data.at.split("/").slice(0, -1).join("/")); });
+    // dropping on the chart is dropping into the folder it shows
+    if (from === "sorted") dropTarget(chart_, items_ => arrange("sorted", data.at, items_));
+    if (from === "sorted") chart_.oncontextmenu = blank;
+    if (from === "source") dropTarget(chart_, items_ => arrange("source", "", items_.filter(i => i.from !== "source")));
+  }
+  // Both cards are built to the same measures, so two charts put their dividers level. With the chart
+  // off, the list takes the whole card and there is no divider.
+  const hide = from !== "source" ? null : h("label", { class: "todo", title: data.hidden ? `${data.hidden.toLocaleString()} hidden` : null },
+    h("input", { type: "checkbox", checked: todoOnly ? "" : null, onchange: ev => {
+      todoOnly = ev.target.checked; pref("todo", todoOnly ? "1" : "0"); clearSelection(); show();
+    } }), todoOnly && data.hidden ? `Hide decided (${data.hidden.toLocaleString()})` : "Hide decided");
+  return h("section", { class: "homepane" + (chart_ ? "" : " nochart") },
+    h("header", { class: "homehead" },
+      h("div", { class: "headrow" }, h("div", {}, h("h2", {}, title), h("small", { class: "meta" }, note)),
+        h("span", { class: "applypair" }, data.rows.some(r => r.unknown) ? btn("Measure", () => go("recode")) : null, choose))), chart_,
+    h("div", { class: "homebar" }, h("div", { class: "crumbs" }, h("button", { onclick: () => go_(root) }, from === "sorted" || from === "recode" ? data.sorted : "All folders"),
+      ...parts.map((p, i) => h("button", { onclick: () => go_([root, ...parts.slice(0, i + 1)].filter(Boolean).join("/")) }, p))), hide,
+      from === "sorted" ? btn("+ Folder", ev => newBucket(ev, data.at), "small") : null),
+    list, foot);
+}
+
+async function homePage() {
+  const load = side => call("sides", { side, at: home[side], depth: chartPref(side) === "off" ? 0 : levels, hide: todoOnly });
+  const stats_ = home.tab === "stats";
+  const source = await load("source"), right = await load(stats_ ? "sorted" : home.tab), numbers = await call("stats");
+  home.sortedRoot = right.sorted;
+  home.buckets = right.buckets;
+  home.source = source.at;
+  if (!stats_) home[home.tab] = right.at;
+  const stats = t => `${plural(t.files, "file")} · ${size(t.size)}`;
+  const tabs = h("div", { class: "homefoot" }, ...TABS.map(([key, label]) => {
+    const mark_ = { sorted: "folder", recode: "play", deleted: "trash", stats: "bars" }[key];
+    const el = h("button", { class: key === home.tab && !home.tool ? "on" : null,
+      onclick: () => { home.tab = key; home.tool = null; clearSelection(); toolbar(); show(); } }, icon(mark_), h("span", {}, label));
+    if (key === "sorted") dropTarget(el, list => arrange("sorted", "", list));
+    if (key === "deleted") dropTarget(el, list => arrange("deleted", "", list));
+    return el;
+  }));
+  const EMPTY = { sorted: "Drag folders and files here.", deleted: "Nothing marked for deletion.", recode: "Nothing sorted is waiting to be re-encoded." };
+  const label = TABS.find(t => t[0] === home.tab)[1];
+  return [h("div", { class: "home" },
+    homeWindow("source", source, "Source", "Not sorted yet", "Everything is sorted or deleted here."),
+    home.tool ? await toolWindow(tabs) : stats_ ? statsWindow(numbers, tabs) : homeWindow(home.tab, right, label, stats(right.totals[home.tab]), EMPTY[home.tab], tabs))];
+}
+
+// ---------- Stats: the open version in numbers ----------
+function statsWindow(n, foot) {
+  const share = part => n.total.size ? part / n.total.size * 100 : 0;
+  const pct = part => { const v = share(part); return v && v < 1 ? "<1%" : `${Math.round(v)}%`; };
+  const parts = [["Sorted", n.sorted.size, "var(--v-keep)", plural(n.sorted.files, "file")],
+    ["Saved by re-encoding", n.saved.size, "var(--v-save)", plural(n.saved.files, "file")],
+    ["Deleted", n.deleted.size, "var(--v-gone)", plural(n.deleted.files, "file")],
+    ["Not sorted", n.unsorted.size, "var(--v-rest)", plural(n.unsorted.files, "file")]];
+  const freed = n.saved.size + n.deleted.size;
+  const section = (title, ...kids) => h("section", {}, h("h3", {}, title), ...kids);
+  const body = h("div", { class: "statsbody" },
+    h("div", { class: "hero" }, h("small", {}, "Estimated size"), h("strong", {}, size(n.after)),
+      h("span", {}, freed ? `${size(freed)} smaller than ${size(n.total.size)}` : `Nothing freed yet from ${size(n.total.size)}`)),
+    h("div", { class: "tiles" }, ...[["Deleted", n.deleted.size, plural(n.deleted.files, "file"), "var(--v-gone)"],
+      ["Re-encode", n.saved.size, `saved · ${n.marked.files.toLocaleString()} marked`, "var(--v-save)"],
+      ["To sort", n.unsorted.size, plural(n.unsorted.files, "file"), "var(--v-rest)"]].map(([label, value, note, colour]) =>
+      h("div", {}, h("small", {}, h("i", { style: `background:${colour}` }), label), h("strong", {}, size(value)), h("span", {}, note)))),
+    section("Where it all goes",
+      h("div", { class: "stack", role: "img", "aria-label": parts.map(p => `${p[0]} ${size(p[1])}`).join(", ") },
+        ...parts.filter(p => p[1]).map(([label, value, colour]) => h("i", { style: `flex:${value} 1 0;background:${colour}`, title: `${label}: ${size(value)} (${pct(value)})` }))),
+      h("div", { class: "legend_" }, ...parts.map(([label, value, colour, note]) => h("div", { title: note },
+        h("i", { style: `background:${colour}` }), h("span", {}, label), h("b", {}, size(value)), h("small", {}, pct(value)))))),
+    n.unmeasured.files ? h("div", { class: "statnote" }, h("span", {}, `${plural(n.unmeasured.files, "marked file")} (${size(n.unmeasured.size)}) not measured, so no saving is counted.`),
+      btn("Measure", () => go("recode"))) : null,
+    n.later.files ? h("p", { class: "statnote" }, `${plural(n.later.files, "marked file")} not sorted yet${n.later.size ? ` could save ${size(n.later.size)} more` : ""}.`) : null,
+    freed ? h("p", { class: "statnote" }, "Space comes back once you empty the deleted folder.") : null);
+  return h("section", { class: "homepane stats_" }, h("header", { class: "homehead" }, h("div", {}, h("h2", {}, "Stats"), h("small", { class: "meta" }, `in “${BRANCHES.current}”`))), body, foot);
+}
+
+// ---------- Tools: one clean-up job on the right, for the folder picked in Source ----------
+const TOOLS = [["duplicates", "Duplicates"], ["junk", "Junk files"], ["regen", "Project cleanup"], ["leftovers", "Leftovers"],
+  ["media", "Media"], ["projects", "Projects"], ["moves", "Suggested moves"]];
+let projectInto = "", projectRename = true, junkKind = "";
+const projectOff = new Set(); // projects you unticked
+// How the open tool's list is narrowed: search, order, decided ones too, and which page.
+const list_ = { q: "", sort: "", all: false, offset: 0 };
+const narrow_ = () => ({ q: list_.q, all: list_.all, offset: list_.offset, ...(list_.sort ? { sort: list_.sort } : {}) });
+const restart = () => { list_.offset = 0; };
+
+// Search, order and "Show decided", above every tool's list.
+let searching = null;
+function narrowBar(sorts) {
+  const box = h("input", { type: "search", class: "toolsearch", placeholder: "Search", "aria-label": "Search", value: list_.q, spellcheck: "false" });
+  box.oninput = () => {
+    clearTimeout(searching);
+    searching = setTimeout(async () => {
+      list_.q = box.value; restart(); await redrawTool();
+      const next = document.querySelector(".toolsearch");
+      next?.focus(); next?.setSelectionRange(next.value.length, next.value.length);
+    }, 300);
+  };
+  return h("div", { class: "narrowbar" }, box,
+    sorts ? h("select", { "aria-label": "Order", onchange: ev => { list_.sort = ev.target.value; restart(); redrawTool(); } },
+      ...sorts.map(([v, t]) => h("option", { value: v, selected: v === list_.sort ? "" : null }, t))) : null,
+    h("label", { class: "todo", title: "Show what is already decided, crossed out" },
+      h("input", { type: "checkbox", checked: list_.all ? "" : null, onchange: ev => { list_.all = ev.target.checked; restart(); redrawTool(); } }), "Show all"));
+}
+const SORTS = [["", "Largest"], ["name", "Name"], ["folder", "Folder"]];
+
+// "101–200 of 3,214" with arrows, under a list that has more than one page.
+function pager(out) {
+  if (!out.total || out.total <= out.page) return null;
+  const turn = to => { list_.offset = to; redrawTool(); };
+  const arrow = (label, to, off) => h("button", { class: "btn small", disabled: off ? "" : null, "aria-label": label, onclick: () => turn(to) }, label === "Next" ? "›" : "‹");
+  return h("div", { class: "pager" }, arrow("Previous", out.offset - out.page, !out.offset),
+    h("span", { class: "meta" }, `${(out.offset + 1).toLocaleString()}–${Math.min(out.offset + out.page, out.total).toLocaleString()} of ${out.total.toLocaleString()}`),
+    arrow("Next", out.offset + out.page, out.offset + out.page >= out.total));
+}
+
+// The folder under a name: click it to look at that folder only.
+function whereOf(path) {
+  const dir = path.split("/").slice(0, -1).join("/");
+  return dir ? h("button", { class: "wherein", title: `Only ${dir}`, onclick: () => { home.scope = dir; restart(); redrawTool(); } }, dir) : h("small", {}, "top level");
+}
+const nothing = (out, empty) => h("p", { class: "meta" }, out.hidden ? `All decided. Tick “Show all” to see ${out.hidden.toLocaleString()}.` : list_.q ? "No matches." : empty);
+
+function toolsButton() {
+  const el = h("button", { class: "toolsbtn", "aria-haspopup": "menu" }, icon("wrench"), "Tools");
+  el.onclick = ev => {
+    ev.stopPropagation();
+    const r = el.getBoundingClientRect();
+    popup(r.right - 200, r.bottom + 6, TOOLS.map(([key, label]) => menuItem([label, () => { home.tool = key; Object.assign(list_, { q: "", sort: "", offset: 0 }); mediaPicked.clear(); clearSelection(); show(); }])));
+  };
+  return el;
+}
+
+// A folder highlighted in Source becomes what the open tool looks at.
+function followScope() {
+  if (view !== "home" || !home.tool) return;
+  const dir = items().find(i => i.from === "source" && i.dir);
+  if (!dir || dir.path === home.scope) return;
+  home.scope = dir.path;
+  restart();
+  redrawTool();
+}
+let toolDraw = 0;
+async function redrawTool() {
+  const old = document.querySelector(".home > .toolpane");
+  if (!old) return;
+  const mine = ++toolDraw, next = await toolWindow(old.querySelector(".homefoot"));
+  if (mine === toolDraw && old.isConnected) old.replaceWith(next);
+}
+
+const toolDone = async (route, args) => {
+  try { await finish(await call(route, args)); } catch (e) { say(e.message || "Could not do that", null, true); }
+};
+
+async function toolWindow(foot) {
+  const key = home.tool, label = TOOLS.find(t => t[0] === key)[1], under = home.scope;
+  const close = h("button", { class: "mi", title: "Close", "aria-label": "Close tool", onclick: () => { home.tool = null; show(); } }, icon("close"));
+  const head = note => h("header", { class: "homehead" }, h("div", { class: "headrow" },
+    h("div", {}, h("h2", {}, label), h("small", { class: "meta" }, note,
+      under ? h("button", { class: "wherein all", onclick: () => { home.scope = ""; restart(); redrawTool(); } }, "All folders") : null)), close));
+  const where = under ? `in ${under}` : "in all folders";
+  const panel = { projects: projectTool, media: mediaTool, moves: movesTool }[key];
+  const [bar, list] = panel ? await panel(under) : await listTool(key, under);
+  return h("section", { class: "homepane toolpane" }, head(where), bar, list, foot);
+}
+
+async function listTool(tool, under) {
+  const kind = tool === "junk" ? junkKind : "", loose = tool === "duplicates";
+  const out = await call("tool", { tool, under, kind, loose, ...narrow_() });
+  // repeated folders sit above the first page; a decided set is hidden like any other answer
+  const askSets = offset => call("folder_sets", { offset, under, todo: !list_.all, min: 0, sort: "space" });
+  const sets = loose && !list_.offset ? await askSets(0) : { total: 0, sets: [] };
+  const open_ = s => list_.all || !s.members.some(m => m.delete);
+  const shownSets = sets.sets.filter(s => open_(s) && (!list_.q || s.members.some(m => m.path.toLowerCase().includes(list_.q.toLowerCase()))));
+  const all = async keep => {
+    if (!keep && !await ask(`Remove everything listed here? One copy of each file always stays, and nothing is deleted until Move files.`, { input: false, ok: "Remove all" })) return;
+    let skipped = 0;
+    // folders first, so the files left over are judged by what the folders leave behind
+    const every = [...sets.sets];
+    while (loose && every.length < sets.total) {
+      const more = (await askSets(every.length)).sets;
+      if (!more.length) break;
+      every.push(...more);
+    }
+    for (const set of every.filter(s => open_(s) && (!list_.q || s.members.some(m => m.path.toLowerCase().includes(list_.q.toLowerCase()))))) {
+      try {
+        if (keep) await call("keep_set_all", { set: set.id });
+        else {
+          const best = set.members.find(m => m.role === "holder") || set.members.find(m => m.best);
+          // projects that differ, and part matches, are yours to judge one by one
+          if (!best || set.kind === "media" || set.kind === "partial" || set.members.some(m => m.delete || m.kept)) { skipped++; continue; }
+          await call("keep_set", { set: set.id, keep: best.id });
+        }
+      } catch { skipped++; }
+    }
+    await toolDone("tool_apply", { tool, under, kind, loose, keep, q: list_.q, all: list_.all });
+    if (skipped) say(`${plural(skipped, "folder set")} left for you to decide`);
+  };
+  const something = out.total || shownSets.length;
+  const bar = h("div", { class: "homebar toolbar_" },
+    h("span", { class: "meta" }, !something ? "Nothing found"
+      : [shownSets.length ? plural(sets.total, "folder set") : null, out.total ? `${plural(out.total, loose ? "file" : "item")} · ${size(out.bytes)}` : null].filter(Boolean).join(", ")),
+    something ? btn("Keep all", () => all(true), "small") : null,
+    something ? btn("Remove all", () => all(false), "small danger") : null);
+  const choose = (r, keep) => h("button", { class: "mi" + (r.state === (keep ? "keep" : "remove") ? " on" : ""), title: keep ? "Keep" : "Remove",
+    "aria-label": `${keep ? "Keep" : "Remove"} ${r.path}`, "aria-pressed": String(r.state === (keep ? "keep" : "remove")),
+    onclick: () => toolDone("tool_apply", { id: r.id, keep }) }, icon(keep ? "check" : "trash"));
+  const note = r => tool === "junk" ? r.note.split(",").filter(Boolean).map(reasonName).join(", ") : r.note;
+  const types = tool !== "junk" ? null : h("div", { class: "projectbar" }, h("label", { class: "into" }, "Type",
+    h("select", { onchange: ev => { junkKind = ev.target.value; restart(); redrawTool(); } },
+      ...[["", "All"], ["*", "All with duplicates"], ...[...new Set([...out.types, ...(junkKind.length > 1 ? [junkKind] : [])])].map(t => [t, reasonName(t)])]
+        .map(([v, t]) => h("option", { value: v, selected: v === junkKind ? "" : null }, t)))));
+  const folders = shownSets.map(setCard);
+  const list = h("div", { class: "homelist" },
+    folders.length ? h("h3", { class: "toolhead" }, "Folders") : null, ...folders,
+    sets.total > sets.sets.length ? h("p", { class: "meta" }, `${sets.total - sets.sets.length} more folder sets after these.`) : null,
+    loose && out.total && folders.length ? h("h3", { class: "toolhead" }, "Other files") : null,
+    ...out.rows.map(r => h("div", { class: "toolrow " + r.state },
+    h("div", { title: r.path }, h("b", {}, r.path.split("/").pop()), whereOf(r.path),
+      r.note ? h("small", { title: note(r) }, note(r)) : null),
+    h("span", { class: "meta" }, r.size ? size(r.size) : ""), choose(r, true), choose(r, false))),
+    something ? null : nothing(out, "Nothing found in this folder."),
+    pager(out));
+  return [h("div", {}, narrowBar(SORTS), types, bar), list];
+}
+
+async function projectTool(under) {
+  const out = await call("tool_projects", { under });
+  const { buckets } = await call("sides", { side: "sorted", at: "", depth: 0, hide: false });
+  if (!projectInto) projectInto = "Projects";
+  const found = out.rows.filter(r => !list_.q || r.was.toLowerCase().includes(list_.q.toLowerCase()));
+  const open = found.filter(r => !r.sorted && !r.skipped), done = found.filter(r => r.sorted || r.skipped);
+  const chosen = () => open.filter(r => !projectOff.has(r.id));
+  const go_ = h("button", { class: "btn small pri" });
+  const count = () => { const n = chosen().length; go_.textContent = n === open.length ? "Move all" : `Move ${n}`; go_.disabled = !n; };
+  go_.onclick = async () => {
+    const list = chosen();
+    try {
+      const done_ = await call("file_projects", { into: `${out.sorted}/${projectInto}`, rename: projectRename, rows: list.map(filingOf) });
+      list.forEach(r => projectEdits.delete(r.id));
+      await finish(done_);
+    } catch (e) { say(e.message || "Could not move these", null, true); }
+  };
+  count();
+  const bar = h("div", { class: "projectbar" },
+    h("label", { class: "into" }, "Move to", h("button", { class: "pickfolder", title: "Browse folders",
+      onclick: () => pickFolder(out.sorted, [...new Set(["Projects", projectInto, ...buckets, ...out.folders])]) }, icon("folder"), h("span", {}, `${out.sorted}/${projectInto}`), h("b", {}, "Browse…"))),
+    h("label", { class: "todo" }, h("input", { type: "checkbox", checked: projectRename ? "" : null, onchange: ev => { projectRename = ev.target.checked; redrawTool(); } }), "Rename with date"),
+    open.length ? go_ : null);
+  const dest = r => {
+    const f = filingOf(r);
+    if (!projectRename) return `${out.sorted}/${projectInto}/${r.was.split("/").pop()}`;
+    return f.date ? `${out.sorted}/${projectInto}/${f.date.slice(0, 4)}/${f.date}${f.name ? "_" + f.name.trim().replace(/ /g, "-") : ""}` : "No date found: pick one";
+  };
+  const row = r => {
+    const to = h("small", { class: "to" }, `→ ${dest(r)}`);
+    return h("div", { class: "toolrow project" },
+      h("input", { type: "checkbox", "aria-label": `Move ${r.was}`, checked: projectOff.has(r.id) ? null : "",
+        onchange: ev => { ev.target.checked ? projectOff.delete(r.id) : projectOff.add(r.id); count(); } }),
+      h("div", { title: r.was }, h("b", {}, r.was.split("/").pop()), whereOf(r.was), to,
+        r.note ? h("small", { class: "warn" }, r.note) : null),
+      projectRename ? h("input", { type: "date", value: filingOf(r).date, "aria-label": `Date for ${r.was}`,
+        onchange: ev => { projectEdits.set(r.id, { ...projectEdits.get(r.id), date: ev.target.value }); to.textContent = `→ ${dest(r)}`; } }) : null);
+  };
+  const settled = r => h("div", { class: "toolrow remove" }, h("div", { title: r.was }, h("b", {}, r.was.split("/").pop()), whereOf(r.was),
+    h("small", {}, r.sorted ? `→ ${r.path}` : "skipped")));
+  const list = h("div", { class: "homelist" }, ...open.map(row), ...(list_.all ? done.map(settled) : []),
+    open.length || (list_.all && done.length) ? null : nothing({ hidden: done.length }, "No editing projects in this folder."));
+  return [h("div", {}, narrowBar(null), bar), list];
+}
+
+// A tree of the folders in Sorted, over a blurred page: open them, pick one, or add one.
+function pickFolder(sorted, all) {
+  const known = new Set();
+  const add = f => f.split("/").forEach((_, i, p) => known.add(p.slice(0, i + 1).join("/")));
+  all.forEach(add);
+  let at = projectInto;
+  const open_ = new Set();
+  const openTo = f => f.split("/").forEach((_, i, p) => { if (i) open_.add(p.slice(0, i).join("/")); });
+  openTo(at);
+  const d = h("dialog", { class: "treebox" }), tree = h("div", { class: "tree", role: "tree" });
+  const close = () => { d.close(); d.remove(); };
+  const choose = h("button", { class: "btn pri", onclick: () => { projectInto = at; close(); redrawTool(); } }, "Choose");
+  const name = h("input", { placeholder: "New folder", "aria-label": "New folder name", autocomplete: "off" });
+  const create = async ev => {
+    ev.preventDefault();
+    const v = name.value.trim();
+    if (!v) return name.focus();
+    try {
+      if (v.includes("/")) throw new Error("Use a plain folder name");
+      const path = [at, v].filter(Boolean).join("/");
+      await call("buckets", { name: path });
+      add(path); openTo(path); at = path; name.value = ""; draw();
+    } catch (e) { say(e.message || "Could not add that", null, true); }
+  };
+  const level = (parent, depth) => [...known].filter(f => f.split("/").slice(0, -1).join("/") === parent)
+    .sort((a, b) => a.localeCompare(b)).flatMap(f => {
+      const kids = [...known].some(k => k.startsWith(f + "/")), shown = open_.has(f);
+      const toggle = () => { shown ? open_.delete(f) : open_.add(f); };
+      return [h("button", { class: "treerow" + (f === at ? " on" : ""), role: "treeitem", "aria-selected": String(f === at), "aria-expanded": kids ? String(shown) : null,
+        style: `padding-left:${8 + depth * 18}px`, onclick: () => { if (f === at) toggle(); else { at = f; open_.add(f); } draw(); } },
+        h("i", { onclick: ev => { ev.stopPropagation(); toggle(); draw(); } }, kids ? (shown ? "▾" : "▸") : ""), icon("folder"), h("span", {}, f.split("/").pop())),
+        ...(shown ? level(f, depth + 1) : [])];
+    });
+  const draw = () => {
+    tree.replaceChildren(h("button", { class: "treerow" + (at ? "" : " on"), onclick: () => { at = ""; draw(); } }, h("i", {}, ""), icon("folder"), h("span", {}, sorted)), ...level("", 1));
+    choose.disabled = !at; // projects cannot go loose into the sorted folder itself
+    tree.querySelector(".on")?.scrollIntoView({ block: "nearest" });
+  };
+  d.append(h("h2", {}, "Move projects to"), tree,
+    h("form", { class: "treenew", onsubmit: create }, name, h("button", { class: "btn", type: "submit" }, "+ Folder")),
+    h("div", { class: "acts" }, h("button", { class: "btn", onclick: close }, "Cancel"), choose));
+  d.oncancel = close;
+  d.onclick = ev => { if (ev.target === d) close(); };
+  document.body.append(d);
+  d.showModal();
+  draw();
+}
+
+// Folders that repeat each other: keep one of them, or all.
+function setCard(set) {
+  const holder = set.members.find(m => m.role === "holder");
+  const keep = async m => {
+    if (set.kind === "media" && !await ask(`Keep “${m.path}” and remove the other project? Its edits are not in this one. This can be undone.`, { input: false, ok: "Keep this one" })) return;
+    toolDone("keep_set", { set: set.id, keep: m.id });
+  };
+  return h("div", { class: "setcard" },
+    h("div", { class: "sethead" }, h("b", {}, SET_KINDS[set.kind]), h("span", { class: "meta" }, set.kind === "partial" ? `${set.share}% shared` : size(set.bytes)),
+      btn("Keep all", () => toolDone("keep_set_all", { set: set.id }), "small")),
+    ...set.members.map(m => {
+      // inside another folder: only the inner one can go
+      const can = set.kind === "partial" ? false : holder ? m === holder : true;
+      return h("div", { class: "toolrow " + (m.delete ? "remove" : m.kept ? "keep" : "") },
+        icon("folder"),
+        h("div", { title: m.path }, h("b", {}, m.path.split("/").pop()), h("small", {}, m.path.split("/").slice(0, -1).join("/") || "top level"),
+          h("small", {}, `${plural(m.files, "file")} · ${size(m.size)}${m.best && !holder ? " · suggested keeper" : ""}${m.role === "holder" ? set.kind === "partial" ? " · holds most of it" : " · holds all of it" : ""}`)),
+        can && !m.delete ? btn(holder ? "Remove other" : "Keep this", () => keep(m), "small") : m.delete ? h("span", { class: "meta" }, "removed") : null);
+    }));
+}
+
+// Audio and video, narrowed by size, bit rate, age or codec; send some or all to be re-encoded.
+const mediaWant = { show: "", min_size: 0, min_rate: 0, older: 0, codec: "", sort: "size" };
+let mediaProfile = "medium";
+const mediaPicked = new Set();
+async function mediaTool(under) {
+  const want = { ...mediaWant, under, ...narrow_(), sort: list_.sort || "size" };
+  const out = await call("tool_media", want);
+  const pick_ = (key, label, options) => h("label", {}, label, h("select", { onchange: ev => {
+    const v = ev.target.value;
+    mediaWant[key] = typeof mediaWant[key] === "number" ? Number(v) : v;
+    mediaPicked.clear(); restart(); redrawTool();
+  } }, ...options.map(([v, t]) => h("option", { value: v, selected: String(v) === String(mediaWant[key]) ? "" : null }, t))));
+  const filters_ = h("div", { class: "projectbar mediafilters" },
+    pick_("show", "Show", [["", "Video and audio"], ["video", "Video"], ["audio", "Audio"]]),
+    pick_("min_size", "Size", [[0, "Any"], [1e8, "Over 100 MB"], [1e9, "Over 1 GB"], [5e9, "Over 5 GB"], [2e10, "Over 20 GB"]]),
+    pick_("min_rate", "Bit rate", [[0, "Any"], [1e7, "Over 10 Mbps"], [5e7, "Over 50 Mbps"], [1e8, "Over 100 Mbps"], [3e8, "Over 300 Mbps"]]),
+    pick_("older", "Age", [[0, "Any"], [1, "Over 1 year"], [2, "Over 2 years"], [5, "Over 5 years"], [10, "Over 10 years"]]),
+    pick_("codec", "Codec", [["", "Any"], ...out.codecs.map(c => [c, c])]));
+  const go_ = h("button", { class: "btn small pri" });
+  const count = () => { go_.textContent = mediaPicked.size ? `Re-encode ${mediaPicked.size}` : "Re-encode all"; };
+  go_.onclick = () => toolDone("tool_recode", { ...want, profile: mediaProfile, ids: [...mediaPicked] }).then(() => mediaPicked.clear());
+  count();
+  const bar = h("div", {}, narrowBar([["", "Largest"], ["rate", "Highest bit rate"], ["oldest", "Oldest"], ["name", "Name"], ["folder", "Folder"]]), filters_, h("div", { class: "homebar toolbar_" },
+    h("span", { class: "meta" }, out.total ? `${plural(out.total, "file")} · ${size(out.bytes)}` : "Nothing matches"),
+    h("select", { "aria-label": "Quality", onchange: ev => { mediaProfile = ev.target.value; } },
+      ...[["high", "High"], ["medium", "Medium"], ["low", "Low"]].map(([v, t]) => h("option", { value: v, selected: v === mediaProfile ? "" : null }, t))),
+    out.total ? go_ : null));
+  const facts = r => [r.codec, r.height ? `${r.height}p` : null, r.rate ? `${(r.rate / 1e6).toFixed(r.rate < 1e7 ? 1 : 0)} Mbps` : null,
+    r.when ? new Date(r.when * 1000).getFullYear() : null].filter(Boolean).join(" · ");
+  const list = h("div", { class: "homelist" }, ...out.rows.map(r => h("div", { class: "toolrow" + (r.decided ? " remove" : "") },
+    h("input", { type: "checkbox", "aria-label": `Pick ${r.path}`, disabled: r.raw ? "" : null, checked: mediaPicked.has(r.id) ? "" : null,
+      onchange: ev => { ev.target.checked ? mediaPicked.add(r.id) : mediaPicked.delete(r.id); count(); } }),
+    h("div", { title: r.path }, h("b", {}, r.path.split("/").pop()), whereOf(r.path),
+      h("small", {}, r.raw ? "camera raw: cannot be re-encoded" : facts(r))),
+    r.profile ? h("button", { class: "chip", style: `--c:${COLORS.recode}`, title: "Don't re-encode", onclick: () => toolDone("tool_recode", { ...want, profile: "", ids: [r.id] }) }, `${r.profile} ✕`) : null,
+    h("span", { class: "meta" }, size(r.size)),
+    h("button", { class: "mi" + (r.remove ? " on" : ""), title: r.remove ? "Keep" : "Remove", "aria-label": `${r.remove ? "Keep" : "Remove"} ${r.path}`,
+      onclick: () => toolDone("tool_apply", { id: r.id, keep: r.remove }) }, icon("trash")))),
+    out.rows.length ? null : nothing(out, "Nothing matches."), pager(out));
+  return [bar, list];
+}
+
+// Where the index thinks things could go.
+async function movesTool(under) {
+  const out = await call("tool_moves", { under, ...narrow_() });
+  const answer = (action, ids) => toolDone("edit", { action, ids });
+  const bar = h("div", { class: "homebar toolbar_" },
+    h("span", { class: "meta" }, out.open.length ? `${plural(out.open.length, "suggestion")} to answer` : "Nothing to answer"),
+    out.open.length ? btn("Reject all", () => answer("reject_move", out.open), "small") : null,
+    out.open.length ? btn("Accept all", () => answer("accept_move", out.open), "small pri") : null);
+  const choice = (r, yes) => h("button", { class: "mi" + (r.state === (yes ? "keep" : "remove") ? " on" : ""), title: yes ? "Accept" : "Reject",
+    "aria-label": `${yes ? "Accept" : "Reject"} ${r.path}`, onclick: () => answer(yes ? "accept_move" : "reject_move", [r.id]) }, icon(yes ? "check" : "close"));
+  const list = h("div", { class: "homelist" }, ...out.rows.map(r => h("div", { class: "toolrow moverow " + r.state },
+    h("div", { title: r.path }, h("b", {}, r.path.split("/").pop()), whereOf(r.path),
+      h("small", { class: "to" }, `→ ${r.to}`), r.note ? h("small", {}, r.note) : null),
+    h("span", { class: "meta" }, r.size ? size(r.size) : ""), choice(r, true), choice(r, false))),
+    out.rows.length ? null : nothing(out, "The index has no suggestions for this folder."), pager(out));
+  return [h("div", {}, narrowBar(null), bar), list];
+}

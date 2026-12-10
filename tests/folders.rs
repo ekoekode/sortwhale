@@ -377,12 +377,12 @@ fn leftovers_and_what_is_new() {
     let m = s.model();
     assert_eq!(m.new_files().unwrap()["total"], 0, "everything at the first scan is old");
     let paths = |part: &str| -> Vec<String> {
-        s.model().leftovers(part).unwrap()["rows"].as_array().unwrap().iter().map(|r| r["path"].as_str().unwrap().into()).collect()
+        s.model().leftovers(part, false).unwrap()["rows"].as_array().unwrap().iter().map(|r| r["path"].as_str().unwrap().into()).collect()
     };
     assert_eq!(paths("folders"), list(&["nothing"]));
     assert_eq!(paths("files"), list(&["job/empty.txt"]));
     assert_eq!(paths("twins").len(), 2, "{:?}", paths("twins"));
-    m.mark_leftovers("twins").unwrap();
+    m.mark_leftovers("twins", false).unwrap();
     assert!(s.marked("job/clip (1).mov") && !s.marked("job/clip.mov"));
     fs::write(s.root.join("job/again.mov"), "footage-1234").unwrap();
     s.index();
@@ -395,7 +395,7 @@ fn an_empty_folder_marked_is_moved_by_apply() {
     let s = site("empty-apply", &[("job/clip.mov", "footage-1234")]);
     fs::create_dir_all(s.root.join("nothing")).unwrap();
     s.index();
-    s.model().mark_leftovers("folders").unwrap();
+    s.model().mark_leftovers("folders", false).unwrap();
     let plan = sortwhale::executor::operations(&s.model()).unwrap();
     assert!(plan.0.iter().any(|m| m.src == b"nothing" && m.dir && m.trash), "{plan:?}");
 }
@@ -449,9 +449,9 @@ fn projects_are_filed_by_their_oldest_media() {
     assert!(gala["check"] == true && gala["note"].as_str().unwrap().contains("folder name says 2019-02-02"), "{gala}");
     assert_eq!(gala["name"], "Gala");
 
-    assert!(m.file_projects(&serde_json::json!([{ "id": launch["id"], "date": "2019-13-01", "name": "x" }])).is_err());
+    assert!(m.file_projects(&serde_json::json!([{ "id": launch["id"], "date": "2019-13-01", "name": "x" }]), "", true).is_err());
     m.file_projects(&serde_json::json!([{ "id": launch["id"], "date": "2019-04-14", "name": "My Launch" },
-        { "id": gala["id"], "date": "2019-04-14", "name": "My Launch" }])).unwrap();
+        { "id": gala["id"], "date": "2019-04-14", "name": "My Launch" }]), "", true).unwrap();
     let after = s.model().project_dates().unwrap();
     let paths: Vec<&str> = after.as_array().unwrap().iter().filter(|r| r["filed"] == true).map(|r| r["path"].as_str().unwrap()).collect();
     assert_eq!(paths.len(), 2, "{after}");
@@ -459,4 +459,229 @@ fn projects_are_filed_by_their_oldest_media() {
     let plan = sortwhale::executor::operations(&s.model()).unwrap();
     assert!(plan.0.iter().any(|m| m.src == b"dump/My Launch" && m.dir), "{plan:?}");
     assert!(s.root.join("dump/My Launch/a.mov").exists(), "only planned");
+}
+
+#[test]
+fn the_files_page_follows_what_you_do() {
+    let s = site("home", &[
+        ("dump/a.mov", "clip-one"), ("dump/b.mov", "clip-two-longer"), ("dump/deep/c.txt", "notes"), ("other/d.mov", "another-clip-here"),
+    ]);
+    s.index();
+    let m = s.model();
+    let names = |side: &str, at: &str| -> Vec<String> {
+        let out = s.model().side_list(side, at, 0, true).unwrap();
+        let mut v: Vec<String> = out["rows"].as_array().unwrap().iter()
+            .map(|r| format!("{}{}", r["name"].as_str().unwrap(), if r["ghost"] == true { "*" } else { "" })).collect();
+        v.sort();
+        v
+    };
+    let go = |to: &str, from: &str, path: &str, into: &str| {
+        s.model().arrange(to, into, &serde_json::json!([{ "from": from, "path": path }]), false, false).unwrap()
+    };
+    assert_eq!(names("source", ""), ["dump", "other"], "a new plan holds nothing");
+    assert!(names("sorted", "").is_empty() && names("deleted", "").is_empty());
+    let tree = s.model().side_list("source", "", 3, true).unwrap()["tree"].clone();
+    assert_eq!((tree["count"].as_i64(), tree["children"].as_array().unwrap().len()), (Some(4), 2), "{tree}");
+
+    go("sorted", "source", "dump", "sorted/Footage");
+    assert_eq!(names("source", ""), ["other"]);
+    assert_eq!(names("sorted", "sorted/Footage/dump"), ["a.mov", "b.mov", "deep"]);
+
+    // one file back: only it returns, and the folder can be sorted again without moving the rest
+    go("source", "sorted", "sorted/Footage/dump/a.mov", "");
+    assert_eq!(names("source", "dump"), ["a.mov"]);
+    assert_eq!(names("sorted", "sorted/Footage/dump"), ["b.mov", "deep"]);
+    go("sorted", "source", "dump", "sorted/Photos");
+    assert_eq!(names("sorted", "sorted/Photos/dump"), ["a.mov"]);
+    assert_eq!(names("sorted", "sorted/Footage/dump"), ["b.mov", "deep"]);
+
+    // deleted keeps the original path
+    go("deleted", "sorted", "sorted/Footage/dump/deep", "");
+    assert_eq!(names("deleted", "dump/deep"), ["c.txt"]);
+    go("source", "deleted", "dump", "");
+    assert_eq!(names("source", "dump"), ["deep"]);
+
+    // a re-encode mark shows only in Source until the file is sorted
+    let id = s.model().side_list("source", "other", 0, true).unwrap()["rows"][0]["id"].as_i64().unwrap();
+    let mark = sortwhale::writes::answer(&m, "edit", &serde_json::json!({ "action": "recode", "profile": "medium", "ids": [id] }));
+    mark.unwrap();
+    assert!(names("recode", "").is_empty() && names("deleted", "").is_empty());
+    go("sorted", "source", "other/d.mov", "");
+    assert_eq!(names("recode", ""), ["d.mov"]);
+    assert_eq!(names("deleted", "other"), ["d.mov*"]);
+    assert!(names("sorted", "").contains(&"d.mov*".to_string()));
+    go("sorted", "sorted", "sorted/d.mov", "sorted/Footage");
+    assert_eq!(names("recode", "sorted/Footage"), ["d.mov"], "re-encode follows sorted");
+    go("source", "deleted", "other/d.mov", "");
+    assert!(names("recode", "").is_empty() && names("deleted", "").is_empty());
+    assert_eq!(s.model().side_list("source", "other", 0, true).unwrap()["rows"][0]["profile"], "medium", "the mark stays");
+    // "leave here" hides it from Source until you ask to see decided things
+    go("stay", "source", "other", "");
+    assert_eq!(names("source", ""), ["dump"]);
+    let all = s.model().side_list("source", "", 0, false).unwrap();
+    assert_eq!(all["rows"].as_array().unwrap().len(), 2, "{all}");
+    assert_eq!(s.model().side_list("source", "", 0, true).unwrap()["hidden"], 1);
+    go("open", "source", "other", "");
+    assert_eq!(names("source", ""), ["dump", "other"]);
+    assert!(s.root.join("dump/a.mov").exists(), "only planned");
+}
+
+#[test]
+fn keeping_every_copy_answers_the_set() {
+    let s = site("keepall", &[("a/x.mov", "same-bytes-here"), ("b/x.mov", "same-bytes-here"), ("c/empty.txt", "")]);
+    s.index();
+    let m = s.model();
+    let left = |todo: bool| s.model().leftovers("files", todo).unwrap()["total"].as_i64().unwrap();
+    assert_eq!((left(true), left(false)), (1, 1));
+    m.mark_leftovers("files", true).unwrap();
+    assert_eq!((left(true), s.model().leftovers("files", true).unwrap()["hidden"].as_i64().unwrap()), (0, 1));
+
+    let ask = |todo: bool| sortwhale::writes::answer(&s.model(), "keep_all", &serde_json::json!({ "id": todo }));
+    assert!(ask(true).is_err());
+    let id: i64 = s.con.query_row("SELECT id FROM nodes WHERE path=?1", [b"a/x.mov".as_slice()], |r| r.get(0)).unwrap();
+    let out = sortwhale::writes::answer(&m, "keep_all", &serde_json::json!({ "id": id })).unwrap();
+    assert_eq!(out["changes"], 2, "{out}");
+}
+
+#[test]
+fn keeping_a_whole_folder_set_hides_it() {
+    let files = [("a/shoot/one.mov", "first clip bytes"), ("a/shoot/two.mov", "second clip bytes!"),
+        ("b/shoot/one.mov", "first clip bytes"), ("b/shoot/two.mov", "second clip bytes!")];
+    let s = site("keepset", &files);
+    s.index();
+    let count = |todo: bool| s.model().folder_sets(0, b"", todo, 0, false).unwrap()["total"].as_i64().unwrap();
+    assert_eq!((count(true), count(false)), (1, 1));
+    let set: i64 = s.con.query_row("SELECT id FROM folder_sets", [], |r| r.get(0)).unwrap();
+    sortwhale::writes::answer(&s.model(), "keep_set_all", &serde_json::json!({ "set": set })).unwrap();
+    assert_eq!((count(true), count(false)), (0, 1));
+}
+
+#[test]
+fn apply_all_keeps_one_copy_and_never_overturns_an_answer() {
+    let files = [("shoot/a.mov", "clip one bytes"), ("backup/old/a.mov", "clip one bytes"),
+        ("pics/b.jpg", "picture bytes!!"), ("backup/old/b.jpg", "picture bytes!!"), ("notes/empty.txt", "")];
+    let s = site("applyall", &files);
+    s.index();
+    let id = |p: &str| -> i64 { s.con.query_row("SELECT id FROM nodes WHERE path=?1", [p.as_bytes()], |r| r.get(0)).unwrap() };
+    let ask = |args: serde_json::Value| sortwhale::writes::answer(&s.model(), "apply_page", &args).unwrap();
+    let trash = || -> i64 {
+        s.model().refresh().unwrap();
+        s.con.query_row("SELECT COUNT(*) FROM eff WHERE isdir=0 AND dele=1", [], |r| r.get(0)).unwrap()
+    };
+    // you keep one set whole: Apply all leaves it
+    sortwhale::writes::answer(&s.model(), "keep_all", &serde_json::json!({ "id": id("pics/b.jpg") })).unwrap();
+    let dry = ask(serde_json::json!({ "page": "duplicates", "filter": {}, "dry": true }));
+    assert!(dry["files"].as_i64().unwrap() >= 1, "{dry}");
+    assert_eq!(trash(), 0, "a dry run changes nothing");
+    ask(serde_json::json!({ "page": "duplicates", "filter": {} }));
+    assert_eq!(trash(), 1, "one of the two a.mov copies");
+    assert_eq!(ask(serde_json::json!({ "page": "duplicates", "filter": {}, "dry": true }))["items"], 0);
+
+    // picking a leftover applies only to it
+    let out = ask(serde_json::json!({ "page": "leftovers", "part": "files", "ids": [id("notes/empty.txt")] }));
+    assert_eq!(out["items"], 1, "{out}");
+    // nothing on the deletes list may take the last copy of a file
+    ask(serde_json::json!({ "page": "deletions", "filter": {} }));
+    for pair in [["shoot/a.mov", "backup/old/a.mov"], ["pics/b.jpg", "backup/old/b.jpg"]] {
+        s.model().refresh().unwrap();
+        let left: i64 = s.con.query_row("SELECT COUNT(*) FROM eff WHERE id IN (?1,?2) AND dele=0", [id(pair[0]), id(pair[1])], |r| r.get(0)).unwrap();
+        assert!(left >= 1, "{pair:?}");
+    }
+}
+
+#[test]
+fn review_lists_every_change_and_puts_it_back() {
+    let s = site("review", &[("dump/a.mov", "first clip bytes"), ("dump/b.mov", "second clip bytes!"), ("other/c.jpg", "picture"), ("other/d.txt", "words here")]);
+    s.index();
+    let go = |to: &str, into: &str, path: &str, skip: bool| {
+        s.model().arrange(to, into, &serde_json::json!([{ "from": "source", "path": path }]), false, skip).unwrap()
+    };
+    let changes = || -> Vec<String> {
+        let m = s.model();
+        sortwhale::executor::changes(&m).unwrap().0.iter().map(|c| String::from_utf8_lossy(&c.src).into_owned()).collect()
+    };
+    go("stay", "", "other/d.txt", false);
+    go("sorted", "sorted/Footage", "dump", false);
+    go("sorted", "sorted/Photos", "other", true);
+    assert_eq!(changes(), ["dump", "other/c.jpg"], "what you left here stays");
+    go("deleted", "", "other/d.txt", false);
+    assert_eq!(changes()[0], "other/d.txt", "deletes first");
+    // works on a branch too, which Move files itself refuses
+    let m = s.model();
+    m.switch(&m.create_branch("try").unwrap()).unwrap();
+    assert_eq!(changes().len(), 3);
+    assert!(sortwhale::executor::operations(&s.model()).is_err());
+    s.model().put_back(&[b"dump".to_vec()]).unwrap();
+    assert_eq!(changes(), ["other/d.txt", "other/c.jpg"]);
+    s.model().put_back(&[b"other/d.txt".to_vec(), b"other/c.jpg".to_vec()]).unwrap();
+    assert_eq!(changes(), Vec::<String>::new());
+
+    s.model().set_bucket("", "Stills").unwrap();
+    s.model().set_bucket("Photos", "Pictures").unwrap();
+    let all = s.model().buckets().unwrap();
+    assert!(all.contains(&"Stills".to_string()) && all.contains(&"Pictures".to_string()) && !all.contains(&"Photos".to_string()), "{all:?}");
+    assert!(s.model().set_bucket("", "a/../b").is_err());
+    s.model().set_bucket("", "Stills/2024").unwrap();
+    s.model().set_bucket("Stills", "Raw").unwrap();
+    assert!(s.model().buckets().unwrap().contains(&"Raw/2024".to_string()));
+    assert!(s.root.join("dump/a.mov").exists(), "only planned");
+}
+
+#[test]
+fn stats_account_for_every_byte() {
+    let s = site("stats", &[("a/clip.mov", "0123456789"), ("a/shot.jpg", "01234"), ("b/notes.txt", "012"), ("b/old.wav", "0123456")]);
+    s.index();
+    let go = |to: &str, into: &str, path: &str| {
+        s.model().arrange(to, into, &serde_json::json!([{ "from": "source", "path": path }]), false, false).unwrap()
+    };
+    go("sorted", "sorted/Footage", "a");
+    go("deleted", "", "b/old.wav");
+    let n = s.model().stats().unwrap();
+    let size = |k: &str| n[k]["size"].as_i64().unwrap();
+    assert_eq!((size("total"), size("sorted"), size("deleted"), size("unsorted"), size("saved")), (25, 15, 7, 3, 0), "{n}");
+    assert_eq!(n["after"], 18);
+}
+
+#[test]
+fn tools_work_inside_one_folder_and_never_take_the_last_copy() {
+    let s = site("tools", &[("a/one.txt", "same bytes"), ("a/two.txt", "same bytes"), ("b/three.txt", "same bytes"), ("b/other.txt", "alone")]);
+    s.index();
+    let list = |under: &str| s.model().tool_list(&serde_json::json!({ "tool": "duplicates", "under": under })).unwrap();
+    assert_eq!(list("a")["total"], 2, "only what is in the folder");
+    assert_eq!(list("")["total"], 3);
+    let apply = |a: serde_json::Value| s.model().tool_apply(&a).unwrap();
+    // everything everywhere: one copy stays
+    let out = apply(serde_json::json!({ "tool": "duplicates", "under": "", "keep": false }));
+    assert_eq!((out["items"].as_i64(), out["left"].as_i64()), (Some(2), Some(1)), "{out}");
+    let states: Vec<String> = s.model().tool_list(&serde_json::json!({ "tool": "duplicates", "under": "", "all": true })).unwrap()["rows"].as_array().unwrap().iter().map(|r| r["state"].as_str().unwrap().to_string()).collect();
+    assert_eq!(states.iter().filter(|x| *x == "remove").count(), 2, "{states:?}");
+    let junk = |kind: &str| s.model().tool_list(&serde_json::json!({ "tool": "junk", "under": "", "kind": kind })).unwrap()["total"].as_i64().unwrap();
+    assert_eq!(junk(""), 0, "duplicates are left to their own tool");
+    assert_eq!(junk("*"), junk("duplicate"));
+    let media = s.model().tool_media(&serde_json::json!({ "under": "a" })).unwrap();
+    assert_eq!(media["total"], 0, "text files are not media: {media}");
+    assert!(s.model().tool_moves(&serde_json::json!({ "under": "" })).is_ok());
+    assert_eq!(s.model().tool_list(&serde_json::json!({ "tool": "regen", "under": "" })).unwrap()["total"], 0);
+    assert_eq!((list("")["total"].as_i64(), list("")["hidden"].as_i64()), (Some(0), Some(3)), "decided rows are hidden");
+    let shown = |a: serde_json::Value| s.model().tool_list(&a).unwrap();
+    assert_eq!(shown(serde_json::json!({ "tool": "duplicates", "under": "", "all": true, "q": "THREE" }))["total"], 1, "search ignores case");
+    apply(serde_json::json!({ "tool": "duplicates", "under": "b", "keep": true, "all": true }));
+    assert!(shown(serde_json::json!({ "tool": "duplicates", "under": "b", "all": true }))["rows"][0]["state"] == "keep");
+}
+
+#[test]
+fn a_long_tool_list_comes_in_pages() {
+    let names: Vec<String> = (0..230).map(|i| format!("a/{i:03}.txt")).collect();
+    let files: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "same bytes")).collect();
+    let s = site("pages", &files);
+    s.index();
+    let page = |offset: i64| s.model().tool_list(&serde_json::json!({ "tool": "duplicates", "under": "", "sort": "name", "offset": offset })).unwrap();
+    let first = page(0);
+    assert_eq!((first["total"].as_i64(), first["rows"].as_array().unwrap().len()), (Some(230), 100));
+    assert_eq!(page(200)["rows"].as_array().unwrap().len(), 30);
+    assert_eq!(page(900)["offset"], 200, "past the end lands on the last page");
+    // one press answers every page, and one copy still stays
+    let out = s.model().tool_apply(&serde_json::json!({ "tool": "duplicates", "under": "", "keep": false })).unwrap();
+    assert_eq!((out["items"].as_i64(), out["left"].as_i64()), (Some(229), Some(1)), "{out}");
+    assert_eq!(page(0)["total"], 0);
 }

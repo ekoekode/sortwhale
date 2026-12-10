@@ -281,7 +281,7 @@ const newOptions = () => [h("option", { value: "+" }, "+ New branch…"), h("opt
 // A branch starts from the plan you are in; a plan copies what the pane shows (Original starts fresh).
 async function newLine(value, source = BRANCHES.current) {
   const plan = value === "++";
-  const name = await ask(plan ? `Name the new plan (copies ${source || "Original"})` : `Name the new branch of ${BRANCHES.plan}`, { ok: "Create" });
+  const name = await ask(plan ? source ? `Name the new plan (copies ${source})` : "Name the new plan" : `Name the new branch of ${BRANCHES.plan}`, { ok: "Create" });
   if (!name) return null;
   await branch(plan ? "plan" : "create", { name, source });
   return BRANCHES.current;

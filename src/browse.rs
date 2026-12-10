@@ -251,6 +251,24 @@ impl Model<'_> {
     }
 
     /// `within` limits any of these to what a filter put in temp.hit.
+    /// Every row of the Deletes list, not just the first page. temp.hit must be filled.
+    pub(crate) fn listed_deletes(&self, category: &str, marked: bool, min_score: i64) -> Result<Vec<i64>> {
+        let mut clause = "isdir=0 AND (dele=1 OR cats!='' OR score IS NOT NULL) AND id IN (SELECT id FROM temp.hit)".to_string();
+        let mut args = Vec::new();
+        if !category.is_empty() {
+            clause += " AND instr(','||cats||',', ?)>0";
+            args.push(Sql::Text(format!(",{category},")));
+        }
+        if marked {
+            clause += " AND dele=1";
+        }
+        if min_score != 0 {
+            clause += " AND score>=?";
+            args.push(Sql::Integer(min_score));
+        }
+        self.id_list(&format!("SELECT id FROM eff WHERE {clause}"), &args)
+    }
+
     pub fn deletions(&self, category: &str, marked: bool, min_score: i64, sort: &str, within: bool) -> Result<Value> {
         let mut clause = "isdir=0 AND (dele=1 OR cats!='' OR score IS NOT NULL)".to_string();
         let mut args = Vec::new();

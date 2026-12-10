@@ -883,6 +883,23 @@ impl Model<'_> {
              AND (SELECT COUNT(*) FROM folder_members m CROSS JOIN nodes n ON n.id=m.node_id AND n.present=1 WHERE m.set_id=s.id)>1",
         );
         if todo {
+            // answered "keep them all": every member has your own mark
+            let marks = self.mine(&["delete"])?;
+            self.con.execute_batch("CREATE TEMP TABLE IF NOT EXISTS answered (id INTEGER PRIMARY KEY); DELETE FROM temp.answered;")?;
+            let mut open: std::collections::HashMap<i64, bool> = std::collections::HashMap::new();
+            let pairs: Vec<(i64, i64)> = self
+                .con
+                .prepare("SELECT m.set_id,m.node_id FROM folder_members m JOIN nodes n ON n.id=m.node_id AND n.present=1")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            for (set, node) in pairs {
+                let marked = !marks.is_empty() && self.nearest(&marks, node)?.is_some();
+                *open.entry(set).or_insert(false) |= !marked;
+            }
+            for (set, _) in open.iter().filter(|(_, open)| !**open) {
+                self.con.execute("INSERT INTO temp.answered VALUES (?1)", [set])?;
+            }
+            where_ += " AND s.id NOT IN (SELECT id FROM temp.answered)";
             // still to decide: nothing in it has been marked
             where_ += " AND NOT EXISTS (SELECT 1 FROM folder_members m JOIN eff e ON e.id=m.node_id WHERE m.set_id=s.id AND e.dele=1)";
         }

@@ -266,6 +266,7 @@ fn tasks_run_one_at_a_time_and_can_be_switched_off() {
 fn saved_answers_never_outlive_a_change() {
     let site = site("saved", None);
     site.index();
+    site.api("suggest_all", json!({})); // a new plan starts empty; this test wants the suggestions in it
     let before = site.api("duplicates", json!({}));
     assert_eq!(site.api("duplicates", json!({})), before); // the repeat comes from the saved answer
     let marked = |v: &Value| -> Vec<String> {
@@ -420,6 +421,7 @@ fn an_agent_key_is_made_kept_and_changed_in_the_app() {
 fn files_marked_for_reencoding_wait_in_their_own_folder() {
     let site = site("recode", None);
     site.index();
+    site.api("suggest_all", json!({})); // a new plan starts empty; this test wants the suggestions in it
     let settings = site.api("index", json!({}))["settings"].clone();
     assert_eq!(settings["recode"], "re-encode");
     // three folders, and they must be separate
@@ -437,12 +439,14 @@ fn files_marked_for_reencoding_wait_in_their_own_folder() {
     assert_eq!(go(json!([video]), "ultra").0, 400, "not a profile");
     let ok = go(json!([video]), "medium");
     assert_eq!(ok.0, 200, "{}", ok.1);
+    // it waits to be re-encoded only once it has been sorted
+    site.api("edit", json!({ "action": "move", "ids": [video], "into": "sorted/clips" }));
     // Apply first only moves it, into the folder it would have been sorted into
     let plan = site.api("apply", json!({}));
     // (b.mp4 is a duplicate the index suggests deleting: that is a separate count)
     assert_eq!((plan["recoded"].as_i64(), plan["binned"].as_i64()), (Some(1), Some(1)), "{plan}");
     let sample = plan["sample"].as_array().unwrap();
-    assert!(sample.iter().any(|m| m["from"] == "old/a.mp4" && m["to"] == "re-encode/old/a.mp4"), "{plan}");
+    assert!(sample.iter().any(|m| m["from"] == "old/a.mp4" && m["to"] == "re-encode/sorted/clips/a.mp4"), "{plan}");
     // taking it back
     assert_eq!(go(json!([video]), "").0, 200);
     assert_eq!(site.api("apply", json!({}))["recoded"], 0);

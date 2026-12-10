@@ -10,30 +10,40 @@ async function branch(action, extra = {}) {
   toolbar();
   return out.result;
 }
-const OTHER = { moves, projects, deletions, changes, conflicts, pile, duplicates, leftovers: leftoversPage, organize: organizePage, recode: recodeQueue, diff, apply, index: indexPage, setup: setupPage, agent: agentPage };
+const OTHER = { home: homePage, moves, projects, deletions, changes, conflicts, pile, duplicates, leftovers: leftoversPage, organize: organizePage, recode: recodeQueue, review: reviewPage, diff, apply, index: indexPage, setup: setupPage, agent: agentPage };
 
+let sortingRest = false; // Files and "Sort the rest" are one page: light the one you used
 let beforeDiff = "both"; // where Sunburst or Treemap returns to from Diff
 function toolbar() {
   const browsing = !(view in OTHER);
   const seg = (items, on, pick) => h("div", { class: "seg" }, ...items.map(([v, t]) =>
     h("button", { class: v === on ? "on" : null, onclick: () => pick(v) }, t)));
+  const charts_ = (on, pick) => h("div", { class: "seg" }, ...["sunburst", "treemap", "diff"].map(v => chartButton(v, v === on, () => pick(v))));
   const redraw = async () => { if (view === "diff") { picked = null; return show(); } for (const sd of shownSides()) await drawPane(sd); };
   const depth = h("label", { class: "levels" }, "Levels",
     h("select", { onchange: ev => { levels = Number(ev.target.value); pref("levels", levels); redraw(); } },
       ...[1, 2, 3, 4, 5, 6].map(n => h("option", { value: n, selected: n === levels ? "" : null }, String(n)))));
   const fold = (which, label, title) => h("button", { class: "btn", title, "aria-label": title, onclick: () => collapse(which) }, label);
-  $("toolbar").replaceChildren(
+  const version = busy ? null : h("label", { class: "version" }, "Version",
+    h("select", { "aria-label": "Plan or branch you are working in", onchange: async ev => {
+      const value = ev.target.value;
+      // a new plan starts empty; Manage plans can duplicate one
+      if (value.startsWith("+")) await newLine(value, value === "++" ? "" : BRANCHES.current); else await branch("switch", { name: value });
+      toolbar();
+      show();
+    } }, ...branchOptions(BRANCHES.current), ...newOptions()));
+  $("toolbar").replaceChildren(...(version ? [version] : []),
     h("div", { class: "right" }, ...(browsing || view === "diff" ? [
       seg([["planned", "Files"], ["both", "Side by side"]], view === "diff" ? "both" : view, go),
       // One choice of how to look: the two charts, or the list of what changes.
-      seg([["sunburst", "◔ Sunburst"], ["treemap", "▦ Treemap"], ["diff", "⇄ Diff"]], view === "diff" ? "diff" : chart, async v => {
+      charts_(view === "diff" ? "diff" : chart, async v => {
         if (v === "diff") { if (view !== "diff") { beforeDiff = view; await go("diff"); } return; }
         chart = v;
         if (view === "diff") return go(beforeDiff);
         toolbar();
         for (const sd of shownSides()) drawChart(sd, panes[sd].folder);
       }),
-      depth] : []), fold("insp", "ⓘ", "Show or hide the inspector ( ] )")));
+      depth] : []), ...(view === "home" ? [toolsButton()] : []), fold("insp", "ⓘ", "Show or hide the inspector ( ] )")));
 }
 const appBox = () => document.querySelector(".app");
 function collapse(which) {
@@ -92,28 +102,42 @@ async function sidebar() {
   const pending = (await call("moves", { state: "undecided" })).total;
   const recodeCount = (await call("recode_list", { limit: 1 })).total;
   const nav = (id, label, count, onclick) => item(id, label, view === id, onclick || (() => go(id)), count ? count.toLocaleString() : "");
+  const clearing = ["duplicates", "deletions", "leftovers"].includes(view);
+  // Built afresh for each section, since one button cannot sit in two places.
+  const open_ = (id, sorting) => () => { sortingRest = sorting; go(id); };
+  const planning = () => [
+    item("spark", "Connect Agent", view === "agent", () => go("agent"), "", COLORS.verified),
+    item("current", "Files", view === "home" && !sortingRest, open_("home", false)),
+    item("both", "Side by side", view === "both" || view === "diff", () => go("both")),
+    nav("conflicts", "Conflicts", root.flags.conflict),
+    item("changes", "Manage plans", view === "changes", () => go("changes"))];
+  const steps = () => [
+    item("candidates", "1. Clear out", clearing, () => go("duplicates")),
+    item("calendar", "2. File projects", view === "organize", () => go("organize")),
+    item("current", "3. Sort the rest", view === "home" && sortingRest, open_("home", true)),
+    item("changes", "4. Review", view === "review", () => go("review"))];
   $("nav").replaceChildren(
     phase(1, "index", "Index", indexed ? "Done" : "Not run",
       item("current", "Setup", view === "setup", () => go("setup")),
       nav("index", "Index")),
-    phase(2, "plans", "Plan", "",
-      item("current", "Files", view === "planned" && !branchOf("planned"), () => go("planned")),
-      h("span", { class: "tag" }, "Plans"),
-      item("both", "Side by side", view === "both" || view === "diff", () => go("both")),
-      nav("conflicts", "Conflicts", root.flags.conflict),
-      item("changes", "Manage plans", view === "changes", () => go("changes")),
+    phase(2, "steps", "Plan", "", ...planning()),
+    phase(3, "apply", "Apply", "",
+      item("apply", "Move files", view === "apply", () => go("apply")),
+      item("video", "Re-encode", view === "recode", () => go("recode"), String(recodeCount || ""))),
+    // hidden until the whale is clicked five times
+    ...(pref("alltools") !== "1" ? [] : [
+    phase("⋯", "tools", "All tools", "",
+      ...planning(),
+      item("file", "Browse original", view === "planned" && !branchOf("planned"), () => go("planned")),
+      h("span", { class: "tag" }, "Steps"),
+      ...steps(),
       h("span", { class: "tag" }, "Review tools"),
       nav("moves", "Moves", pending),
       item("candidates", "Deletes", view === "deletions", () => go("deletions"), String(root.flags.candidate || "")),
       nav("duplicates", "Duplicates", root.flags.duplicate),
       item("project", "Projects", view === "projects", () => go("projects")),
-      item("calendar", "File projects", view === "organize", () => go("organize")),
       item("file", "Leftovers", view === "leftovers", () => go("leftovers")),
-      item("video", "Re-encode", view === "recode", () => go("recode"), String(recodeCount || "")),
-      h("span", { class: "tag" }, "Agents"),
-      item("spark", "Connect Agent", view === "agent", () => go("agent"), "", COLORS.verified)),
-    phase(3, "apply", "Apply", "",
-      item("apply", "Apply plan", view === "apply", () => go("apply"))));
+      item("video", "Re-encode", view === "recode", () => go("recode"), String(recodeCount || "")))]));
   places = [...root.children || [], ...sorted?.children || []].filter(c => c.kind === "dir").map(c => c.path);
   const marked = root.flags.deleted || 0, pile = $("pile");
   pile.title = marked ? `Trash: ${plural(marked, "file")}, ${size(root.flags.dsize || 0)}` : "Trash";
@@ -173,6 +197,19 @@ async function refresh() {
 
 $("pile").onclick = () => go("pile");
 $("burger").onclick = () => collapse("side");
+// The secret switch: five quick clicks on the whale show or hide "All tools".
+let whale = [];
+document.querySelector(".logo").onclick = async () => {
+  const now = Date.now();
+  whale = [...whale.filter(t => now - t < 2000), now];
+  if (whale.length < 5) return;
+  whale = [];
+  const show_ = pref("alltools") !== "1";
+  pref("alltools", show_ ? "1" : "0");
+  if (show_) pref("shut-tools", "");
+  await sidebar();
+  say(show_ ? "All tools shown" : "All tools hidden");
+};
 dropTarget($("pile"), items => edit("delete", {}, items));
 let resizing;
 addEventListener("resize", () => { clearTimeout(resizing); resizing = setTimeout(() => { for (const sd of shownSides()) if (panes[sd].folder) drawChart(sd, panes[sd].folder); }, 150); });
@@ -209,6 +246,8 @@ addEventListener("keydown", e => {
     next.scrollIntoView({ block: "nearest" });
   });
   if (key === " " && one && fileId(one)) return run(() => preview(fileId(one)));
+  if (view === "home" && (key === "backspace" || key === "delete") && selected.size) return run(() => { if (["source", "sorted"].includes(items()[0].from)) arrange("deleted"); });
+  if (view === "home" && (key === "k" || key === "enter") && !cmd) return;
   if ((key === "backspace" || key === "delete") && selected.size && !onPile()) return run(() => edit("delete"));
   if (key === "k" && !cmd && selected.size) return run(() => edit("keep"));
   if (key === "enter" && e.target.tagName !== "BUTTON" && one?.e && !(view in OTHER)) return run(() => renameSel(near()));
@@ -219,5 +258,5 @@ addEventListener("pointerdown", e => { if (!$("menu").contains(e.target)) closeM
 inspect();
 watch().then(async state => {
   if (state.running || !state.stats.finished) { view = state.running || state.settings?.root ? "index" : "setup"; await show(); sidebar(); }
-  else { await show(); sidebar(); }
+  else { view = "home"; await show(); sidebar(); }
 });

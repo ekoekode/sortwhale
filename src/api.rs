@@ -254,7 +254,7 @@ fn answer(model: &Model, route: &str, a: &Value) -> Result<Value> {
         "only_here" => model.only_here(number(&a["id"]).ok_or("Unknown id")?)?,
         "leftovers" => match text(a, "part") {
             "new" => model.new_files()?,
-            part => model.leftovers(part)?,
+            part => model.leftovers(part, flag(&a["todo"]))?,
         },
         "spare" => model.spare_summary()?,
         "folder_sets" => {

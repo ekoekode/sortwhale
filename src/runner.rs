@@ -225,6 +225,19 @@ impl Runner {
         if !con.prepare("SELECT 1 FROM steps WHERE run=?1 AND done=1")?.exists([run.id])? {
             return Err("Nothing to undo".into());
         }
+        // encoded originals have moved on to the deleted folder: bring them back first
+        let root = executor::root(con)?;
+        let moved: Vec<Vec<u8>> = con
+            .prepare("SELECT dst FROM steps WHERE run=?1 AND done=1")?
+            .query_map([run.id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for dst in moved {
+            if let Some(now) = retired(con, &root, &dst)? {
+                make_folders(join(&root, &dst).parent().ok_or("Unsafe path")?)?;
+                no_replace(&join(&root, &now), &join(&root, &dst))?;
+                con.execute("UPDATE reencodes SET status='undone' WHERE dst=?1", [&dst])?;
+            }
+        }
         con.execute("UPDATE runs SET mode='undo', seconds=0 WHERE id=?1", [run.id])?;
         self.go(con, run.id, "running")
     }
@@ -442,7 +455,7 @@ pub fn no_replace(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Make the folders a file is moving into, with the same permissions as the folder they are
 /// made in (this program otherwise creates owner-only files).
-fn make_folders(folder: &Path) -> Result<()> {
+pub(crate) fn make_folders(folder: &Path) -> Result<()> {
     if fs::symlink_metadata(folder).is_ok() {
         return Ok(());
     }
@@ -498,6 +511,18 @@ pub fn rename(root: &Path, a: &[u8], b: &[u8], known: Option<(i64, i64)>) -> Res
     })
 }
 
+/// Where a re-encoded original is now, if it has left the re-encode folder for the deleted folder.
+fn retired(con: &Connection, root: &Path, dst: &[u8]) -> Result<Option<Vec<u8>>> {
+    if !con.prepare("SELECT 1 FROM sqlite_master WHERE name='reencodes'")?.exists([])? || fs::symlink_metadata(join(root, dst)).is_ok() {
+        return Ok(None);
+    }
+    let src: Option<Vec<u8>> = con
+        .query_row("SELECT src FROM reencodes WHERE dst=?1 AND status='done'", [dst], |r| r.get(0))
+        .optional()?;
+    let bin = db::folders(con)?.1;
+    Ok(src.map(|s| [&bin[..], b"/", &s].concat()).filter(|p| fs::symlink_metadata(join(root, p)).is_ok()))
+}
+
 /// Every move is where the list says it is, and files are the size and age indexed.
 fn check(con: &Connection, root: &Path, run: i64, shared: &Shared, before: &(String, String)) -> Result<()> {
     let total: usize =
@@ -522,7 +547,8 @@ fn check(con: &Connection, root: &Path, run: i64, shared: &Shared, before: &(Str
         number += 1;
         let (src, dst): (Vec<u8>, Vec<u8>) = (r.get(0)?, r.get(1)?);
         let (isdir, done, trash): (bool, bool, bool) = (r.get(2)?, r.get(3)?, r.get(4)?);
-        let (here, gone) = if done { (&dst, &src) } else { (&src, &dst) };
+        let now = if done { retired(con, root, &dst)? } else { None };
+        let (here, gone) = if done { (now.as_ref().unwrap_or(&dst), &src) } else { (&src, &dst) };
         if fs::symlink_metadata(join(root, gone)).is_ok() {
             problems.push(format!("Should not exist: {}", name(gone)));
         }

@@ -24,7 +24,7 @@ fn under(path: &[u8], folder: &[u8]) -> bool {
 }
 
 /// The project package a path is, or is inside.
-fn package_of(path: &[u8]) -> Option<&[u8]> {
+pub(crate) fn package_of(path: &[u8]) -> Option<&[u8]> {
     let ends = path.iter().enumerate().filter(|(_, &c)| c == b'/').map(|(i, _)| i).chain([path.len()]);
     for end in ends {
         if is_package(&String::from_utf8_lossy(&path[..end]).to_lowercase()) {
@@ -167,6 +167,7 @@ impl Model<'_> {
 
     pub fn project_dates(&self) -> Result<Value> {
         self.refresh()?;
+        let left = self.mine(&["nomove"])?;
         let rules = Rules::load(self.con)?;
         let projects = [&db::folders(self.con)?.0[..], b"/Projects"].concat();
         let mut planned = self.con.prepare("SELECT n.id,e.vpath,e.dele FROM nodes n JOIN eff e ON e.id=n.id WHERE n.path=?1 AND n.present=1")?;
@@ -217,7 +218,7 @@ impl Model<'_> {
             }
             out.push(json!({ "id": id, "path": name(&now), "date": date, "source": source, "name": title,
                 "check": source != "media created" || !notes.is_empty(), "note": notes.join(" · "),
-                "media": media, "filed": is_filed, "dest": name(&dest) }));
+                "media": media, "skipped": left.contains_key(&id), "filed": is_filed, "dest": name(&dest) }));
         }
         out.sort_by(|a, b| (a["filed"].as_bool(), a["date"].as_str()).cmp(&(b["filed"].as_bool(), b["date"].as_str())));
         Ok(Value::Array(out))
@@ -246,12 +247,16 @@ impl Model<'_> {
         }
     }
 
-    /// Plan the moves for these rows ({id, date, name}), as one undo step.
-    pub fn file_projects(&self, rows: &Value) -> Result<Applied> {
+    /// Plan the moves for these rows ({id, date, name}), as one undo step. They go into `into`
+    /// (sorted/Projects when empty): renamed by date, into a folder for the year, or moved as they are.
+    pub fn file_projects(&self, rows: &Value, into: &str, rename: bool) -> Result<Applied> {
         self.refresh()?;
         let (sorted, bin) = db::folders(self.con)?;
         let recode = db::recode_folder(self.con)?;
-        let projects = [&sorted[..], b"/Projects"].concat();
+        let projects = if into.is_empty() { [&sorted[..], b"/Projects"].concat() } else { raw(into) };
+        if projects != sorted && !projects.starts_with(&[&sorted[..], b"/"].concat()) {
+            return Err("Choose a folder inside the sorted folder".into());
+        }
         // names already spoken for in the plan
         let (low, high) = ([&projects[..], b"/"].concat(), [&projects[..], b"0"].concat());
         let mut taken: HashSet<Vec<u8>> = HashSet::new();
@@ -264,6 +269,19 @@ impl Model<'_> {
         for row in rows.as_array().ok_or("Nothing to file")? {
             let id = row["id"].as_i64().ok_or("Unknown id")?;
             let date = row["date"].as_str().unwrap_or("");
+            if !rename {
+                let path: Vec<u8> = self.con.query_row("SELECT path FROM nodes WHERE id=?1 AND present=1", [id], |r| r.get(0))?;
+                let mut dest = [&projects[..], b"/", leaf(&path)].concat();
+                let mut n = 1;
+                while !taken.insert(dest.to_ascii_lowercase()) {
+                    n += 1;
+                    dest = [&projects[..], b"/", leaf(&path), format!("_{n}").as_bytes()].concat();
+                }
+                check_dest_in(&dest, &[&bin, &recode])?;
+                edits.push(edit(id, "dest", Some(&enc(&dest))));
+                edits.push(edit(id, "nomove", None));
+                continue;
+            }
             let valid = date.len() == 10 && event_date(date.as_bytes()).is_some_and(|(_, d, rest)| d == date && rest.is_empty());
             if !valid {
                 return Err(format!("{date:?} is not a date written YYYY-MM-DD").into());

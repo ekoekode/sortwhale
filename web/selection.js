@@ -55,6 +55,7 @@ function mark() {
   document.querySelectorAll("[data-key]").forEach(el => el.classList.toggle("sel", selected.has(el.dataset.key)));
   inspect();
   actionBar();
+  followScope();
 }
 function clearSelection() { kept = new Map(); selected.clear(); anchor = cursor = null; closeMenu(); mark(); }
 
@@ -205,7 +206,7 @@ function recodeSel(at) {
   popup(at.x, at.y, [h("div", { class: "recodepick" }, h("label", {}, "Re-encode at"),
     ...[["high", "High", "Best quality, larger files"], ["medium", "Medium", "Balanced"], ["low", "Low", "Smallest files"]].map(([k, name, note]) =>
       h("button", { class: "mi", onclick: ev => { ev.stopPropagation(); pick(k); } }, h("span", {}, name), h("kbd", {}, note))),
-    h("small", { class: "meta" }, "Folders mark the audio and video inside them. Apply moves them to the re-encode folder first."))]);
+    h("small", { class: "meta" }, "Applies once the file is sorted. Size and frame rate stay the same."))]);
 }
 const groupHere = () => panes[focus].path; // new folders appear where you are looking
 
@@ -228,6 +229,7 @@ function sortIntoFolders(mode) {
 
 function actions(at) {
   const one = selected.size === 1 && items()[0].e;
+  if (view === "home") return homeActions(at);
   if (onPile()) return [["Keep", () => edit("keep"), "K"]];
   const list = [["Delete", () => edit("delete"), "⌫", "danger"], ["Keep", () => edit("keep"), "K"]];
   if (selected.size === 1 && fileId(items()[0])) list.unshift(["Preview", () => preview(fileId(items()[0])), "Space"]);
@@ -268,7 +270,10 @@ const menuItem = ([label, run, key, cls]) => h("button", { class: "mi " + (cls |
   h("span", {}, label), h("kbd", {}, key || ""));
 function contextMenu(x, y) {
   const at = { x, y }, one = selected.size === 1 && items()[0];
-  const open_ = one && one.e?.kind === "dir" ? [["Open", () => open(one.side, one.e.path), "⌘↓"], null] : [];
+  const into = one && one.e?.kind === "dir" && view === "home" ? () => { home[one.from] = one.path; if (one.from === "source") home.scope = one.path; clearSelection(); show(); } : null;
+  const open_ = one && one.e?.kind === "dir" ? [["Open", into || (() => open(one.side, one.e.path)), into ? "" : "⌘↓"], null] : [];
+  // in Sorted, a new folder goes inside the folder you clicked, or beside the file
+  if (view === "home" && one?.from === "sorted") open_.push(["New folder", () => newBucket(at, one.dir ? one.path : one.path.split("/").slice(0, -1).join("/"))]);
   const more = extras(at);
   if (one && (one.ids?.length || one.pile !== undefined || one.side && kindOf(one.side) === "current")) more.push(["Open in file manager", () => fileManager(one), LINK.template ? "" : "Needs Setup", LINK.template ? "" : "off"]);
   popup(x, y, [...open_, ...actions(at), ...(more.length ? [null, ...more] : [])].map(a => a ? menuItem(a) : h("hr")));
@@ -291,7 +296,7 @@ function actionBar() {
 }
 
 let justDragged = false;
-function chartDrag(el, side, e) {
+function chartDrag(el, side, e, own) { // own: [key, item] for pages that are not file panes
   el.onpointerdown = down => {
     if (down.button !== 0) return;
     let ghost = null, over = null;
@@ -304,8 +309,8 @@ function chartDrag(el, side, e) {
     const move = ev => {
       if (!ghost) {
         if (Math.hypot(ev.clientX - down.clientX, ev.clientY - down.clientY) < 6) return;
-        const key = keyOf(side, e);
-        dragging = selected.has(key) ? [...selected.values()] : [itemOf(side, e)];
+        const key = own ? own[0] : keyOf(side, e);
+        dragging = selected.has(key) ? [...selected.values()] : [own ? own[1] : itemOf(side, e)];
         ghost = h("div", { class: "ghost" }, `${dragging.length > 1 ? dragging.length + " items" : e.name} · ${size(e.size)}`);
         document.body.append(ghost);
         document.body.classList.add("dragging");

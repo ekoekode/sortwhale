@@ -66,6 +66,7 @@ pub fn join(root: &Path, path: &[u8]) -> PathBuf {
 fn each(con: &Connection, bin: &[u8], recode: &[u8], dirs: bool, f: &mut dyn FnMut(Node)) -> Result<()> {
     let pile = below(bin).0;
     let waiting = below(recode).0;
+    let sorted = below(&db::folders(con)?.0).0;
     let mut q = con.prepare(
         "SELECT n.id,n.parent_id,n.path,n.size,e.vpath,e.dele,e.rec FROM nodes n JOIN eff e ON e.id=n.id
          WHERE n.present=1 AND (n.kind='dir')=?1",
@@ -77,13 +78,13 @@ fn each(con: &Connection, bin: &[u8], recode: &[u8], dirs: bool, f: &mut dyn FnM
             path.clone()
         } else if r.get::<_, bool>(5)? {
             [&pile, &path[..]].concat()
-        } else if r.get::<_, Option<String>>(6)?.is_some() && !dirs {
+        } else if r.get::<_, Option<String>>(6)?.is_some() && !dirs && r.get::<_, Vec<u8>>(4)?.starts_with(&sorted) {
             // waits in the re-encode folder, in the folder it would have been sorted into
             [&waiting[..], &r.get::<_, Vec<u8>>(4)?[..]].concat()
         } else {
             r.get(4)?
         };
-        let rec = if dirs { None } else { r.get::<_, Option<String>>(6)? };
+        let rec = if dirs || !target.starts_with(&waiting) { None } else { r.get::<_, Option<String>>(6)? };
         Ok(Node { id: r.get(0)?, parent: r.get(1)?, size: r.get(3)?, path, target, rec })
     };
     while let Some(r) = rows.next()? {
@@ -103,12 +104,19 @@ fn above(path: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 /// The renames the open plan asks for, and what stands in the way.
 pub fn operations(model: &Model) -> Result<(Vec<Move>, Vec<String>)> {
-    model.refresh()?;
-    let con = model.con;
     let line = model.open_line()?;
     if model.plan_of(line)? != line {
         return Err("Merge or leave the branch first: only a plan can be applied".into());
     }
+    let (moves, _) = changes(model)?;
+    let problems = blockers(model, line, &moves)?;
+    Ok((moves, problems))
+}
+
+/// Everything the open version, plan or branch, would change on disk.
+pub fn changes(model: &Model) -> Result<(Vec<Move>, Vec<String>)> {
+    model.refresh()?;
+    let con = model.con;
     let bin = db::folders(con)?.1;
     let recode = db::recode_folder(con)?;
     let mut dirs: Vec<Dir> = Vec::new();
@@ -237,8 +245,7 @@ pub fn operations(model: &Model) -> Result<(Vec<Move>, Vec<String>)> {
     })?;
     // deletes first, while every path is still where the index saw it
     moves.sort_by(|a, b| (!a.trash, &a.src).cmp(&(!b.trash, &b.src)));
-    let problems = blockers(model, line, &moves)?;
-    Ok((moves, problems))
+    Ok((moves, Vec::new()))
 }
 
 fn blockers(model: &Model, line: i64, moves: &[Move]) -> Result<Vec<String>> {
@@ -404,7 +411,8 @@ pub fn check(con: &Connection, moves: &[Move]) -> Result<Vec<String>> {
 fn shown<'a>(moves: impl Iterator<Item = &'a Move>) -> Vec<Value> {
     moves
         .take(200)
-        .map(|m| json!({ "from": name(&m.src), "to": name(&m.dst), "dir": m.dir }))
+        .map(|m| json!({ "from": name(&m.src), "to": name(&m.dst), "dir": m.dir,
+            "trash": m.trash, "recode": m.recode, "files": m.files, "bytes": m.bytes }))
         .collect()
 }
 

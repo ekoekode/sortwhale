@@ -694,10 +694,6 @@ fn work(shared: &Shared, db_path: &Path, root: &Path, mode: &str, chosen: &Value
                 shared.set(4, "Finding files projects can make again", 0, 0, b"")?;
                 step(shared, &con, id, count("SELECT COUNT(*) FROM candidates WHERE category='regen'"), || {
                     slim::find(&con, &root)?;
-                    let model = Model::new(&con)?;
-                    if model.seeded()? {
-                        model.mark_regenerable()?;
-                    }
                     Ok(())
                 })?;
             }
@@ -711,7 +707,7 @@ fn work(shared: &Shared, db_path: &Path, root: &Path, mode: &str, chosen: &Value
             }
             "build" => {
                 shared.set(5, "Building the view", 0, 0, b"")?;
-                step(shared, &con, id, |_: &Connection| Ok(1), || Model::new(&con)?.seed())?;
+                step(shared, &con, id, |_: &Connection| Ok(1), || Model::new(&con).map(|_| ()))?;
             }
             _ => {}
         }

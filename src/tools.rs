@@ -1,0 +1,459 @@
+//! The Tools panel on the Files page: one clean-up job at a time, limited to the folder you picked.
+
+use std::collections::{BTreeSet, HashSet};
+
+use serde_json::{json, Value};
+
+use crate::api::{flag, number, text};
+use crate::browse::{name, raw};
+use crate::organize::package_of;
+use crate::plan::{below, edit, Edit, Model};
+use crate::Result;
+
+/// Rows on one page. "Keep all" and "Remove all" still cover every page.
+const PAGE: usize = 100;
+
+/// What the page is narrowed to, on top of the folder: the search box (`q`) and whether to
+/// bring back what is already decided (`all`).
+fn wanted(a: &Value, path: &[u8], decided: bool) -> bool {
+    let q = text(a, "q").to_lowercase();
+    (flag(&a["all"]) || !decided) && (q.is_empty() || name(path).to_lowercase().contains(&q))
+}
+
+fn page(a: &Value, total: usize) -> usize {
+    // stay on a page that exists when rows have just been decided away
+    (number(&a["offset"]).unwrap_or(0).max(0) as usize).min(total.saturating_sub(1) / PAGE * PAGE)
+}
+
+fn file_name(path: &[u8]) -> &[u8] {
+    path.rsplit(|&c| c == b'/').next().unwrap_or(path)
+}
+
+struct Media {
+    id: i64,
+    path: Vec<u8>,
+    size: i64,
+    when: Option<f64>,
+    video: bool,
+    codec: Option<String>,
+    height: Option<i64>,
+    rate: Option<i64>,
+    profile: Option<String>,
+    gone: bool,
+}
+
+impl Model<'_> {
+    /// Everything this tool finds in `under` ("" is the whole share), as node ids.
+    /// `a.kind` narrows Junk files: "" is everything but duplicates (they have their own tool),
+    /// "*" adds them, anything else is one type. Media takes its filters from `a` too.
+    fn tool_ids(&self, tool: &str, under: &[u8], a: &Value) -> Result<Vec<i64>> {
+        let kind = text(a, "kind");
+        let (low, high) = if under.is_empty() { (vec![0], vec![0xff]) } else { below(under) };
+        let within = |ids: Vec<i64>| -> Result<Vec<i64>> {
+            let mut q = self.con.prepare("SELECT 1 FROM nodes WHERE id=?1 AND present=1 AND (path=?2 OR (path>=?3 AND path<?4))")?;
+            let mut out = Vec::new();
+            for id in ids {
+                if q.exists(rusqlite::params![id, under, low, high])? {
+                    out.push(id);
+                }
+            }
+            Ok(out)
+        };
+        match tool {
+            // `loose`: only the files no repeated folder already accounts for
+            "duplicates" if flag(&a["loose"]) => {
+                let folders: Vec<Vec<u8>> = self
+                    .con
+                    .prepare(
+                        "SELECT n.path FROM folder_sets s JOIN folder_members m ON m.set_id=s.id JOIN nodes n ON n.id=m.node_id AND n.present=1
+                         WHERE s.kind IN ('identical','same','contained')",
+                    )?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                let mut path = self.con.prepare("SELECT path FROM nodes WHERE id=?1")?;
+                let mut out = Vec::new();
+                for id in self.tool_ids("duplicates", under, &json!({}))? {
+                    let p: Vec<u8> = path.query_row([id], |r| r.get(0))?;
+                    if !folders.iter().any(|f| p.strip_prefix(&f[..]).is_some_and(|rest| rest.first() == Some(&b'/'))) {
+                        out.push(id);
+                    }
+                }
+                Ok(out)
+            }
+            "duplicates" => within(self.ids(
+                "SELECT n.id FROM nodes n WHERE n.present=1 AND n.kind='file' AND n.sample_hash IN
+                   (SELECT sample_hash FROM nodes WHERE present=1 AND kind='file' AND sample_hash IS NOT NULL
+                    GROUP BY sample_hash HAVING COUNT(*)>1)
+                 ORDER BY n.size DESC, n.sample_hash, n.path",
+            )?),
+            "junk" => {
+                let mut q = self.con.prepare("SELECT id,cats FROM eff WHERE isdir=0 AND (cats!='' OR score IS NOT NULL) ORDER BY size DESC")?;
+                let mut rows = q.query([])?;
+                let mut found = Vec::new();
+                while let Some(r) = rows.next()? {
+                    let (id, cats): (i64, String) = (r.get(0)?, r.get(1)?);
+                    let take = match kind {
+                        "*" => true,
+                        "" => !cats.split(',').any(|c| c == "duplicate"),
+                        one => cats.split(',').any(|c| c == one),
+                    };
+                    if take {
+                        found.push(id);
+                    }
+                }
+                within(found)
+            }
+            "regen" => within(self.ids("SELECT r.node_id FROM regen r JOIN eff e ON e.id=r.node_id ORDER BY e.size DESC")?),
+            "media" => Ok(self.media_found(under, a)?.into_iter().map(|m| m.id).collect()),
+            "leftovers" => {
+                let mut all = Vec::new();
+                for part in ["folders", "files", "twins"] {
+                    let (open, answered) = self.leftover_ids(part)?;
+                    let mut answered: Vec<i64> = answered.into_iter().collect();
+                    answered.sort_unstable();
+                    all.extend(open);
+                    all.extend(answered);
+                }
+                let mut seen = HashSet::new();
+                all.retain(|i| seen.insert(*i));
+                within(all)
+            }
+            _ => Err("Unknown tool".into()),
+        }
+    }
+
+    /// The rows a list tool shows: found, narrowed and sorted, each with its answer so far
+    /// ("remove", "keep" or ""). Also how many were left out because they are decided.
+    fn tool_rows(&self, under: &[u8], a: &Value) -> Result<(Vec<(i64, Vec<u8>, &'static str)>, usize)> {
+        let tool = text(a, "tool");
+        let mine = self.mine(&["delete"])?;
+        let mut one = self.con.prepare("SELECT n.path,n.sample_hash,e.dele FROM nodes n JOIN eff e ON e.id=n.id WHERE n.id=?1")?;
+        let mut others = self.con.prepare("SELECT COUNT(*),COALESCE(SUM(NOT e.dele),0) FROM nodes n JOIN eff e ON e.id=n.id WHERE n.sample_hash=?1 AND n.present=1 AND n.id!=?2")?;
+        let (mut rows, mut hidden) = (Vec::new(), 0);
+        for id in self.tool_ids(tool, under, a)? {
+            let (path, digest, gone): (Vec<u8>, Option<String>, bool) = one.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let mut state = if gone { "remove" } else if self.nearest(&mine, id)?.is_some() { "keep" } else { "" };
+            // the one copy left after the others were removed is settled too
+            if let (true, "duplicates", Some(digest)) = (state.is_empty(), tool, digest) {
+                let (n, staying): (i64, i64) = others.query_row(rusqlite::params![digest, id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                if n > 0 && staying == 0 {
+                    state = "keep";
+                }
+            }
+            if wanted(a, &path, !state.is_empty()) {
+                rows.push((id, path, state));
+            } else if wanted(a, &path, false) {
+                hidden += 1;
+            }
+        }
+        match text(a, "sort") {
+            "name" => rows.sort_by_cached_key(|r| file_name(&r.1).to_ascii_lowercase()),
+            "folder" => rows.sort_by(|x, y| x.1.cmp(&y.1)),
+            _ => {}
+        }
+        Ok((rows, hidden))
+    }
+
+    pub fn tool_list(&self, a: &Value) -> Result<Value> {
+        self.refresh()?;
+        let under = raw(text(a, "under"));
+        let (found, hidden) = self.tool_rows(&under, a)?;
+        // the types there are to choose from in this folder
+        let mut types = BTreeSet::new();
+        if text(a, "tool") == "junk" {
+            let mut cats = self.con.prepare("SELECT cats FROM eff WHERE id=?1")?;
+            for id in self.tool_ids("junk", &under, &json!({ "kind": "*" }))? {
+                let all: String = cats.query_row([id], |r| r.get(0))?;
+                types.extend(all.split(',').filter(|c| !c.is_empty()).map(String::from));
+            }
+        }
+        let mut one = self.con.prepare(
+            "SELECT n.kind='dir',COALESCE(e.size,0),n.sample_hash,e.cats FROM nodes n JOIN eff e ON e.id=n.id WHERE n.id=?1",
+        )?;
+        let mut copies = self.con.prepare("SELECT path FROM nodes WHERE sample_hash=?1 AND present=1 AND id!=?2 ORDER BY path")?;
+        let mut held = self.con.prepare("SELECT COALESCE(SUM(size),0) FROM nodes WHERE present=1 AND kind='file' AND path>=?1 AND path<?2")?;
+        let offset = page(a, found.len());
+        let (mut rows, mut bytes) = (Vec::new(), 0i64);
+        for (at, (id, path, state)) in found.iter().enumerate() {
+            let (dir, size, digest, cats): (bool, i64, Option<String>, String) = one.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            // a folder is as big as the files in it
+            let size = if dir {
+                let (low, high) = below(path);
+                held.query_row([low, high], |r| r.get(0))?
+            } else {
+                size
+            };
+            bytes += size;
+            if at < offset || rows.len() >= PAGE {
+                continue;
+            }
+            let note = match (text(a, "tool"), digest) {
+                ("duplicates", Some(digest)) => {
+                    let others: Vec<Vec<u8>> = copies.query_map(rusqlite::params![digest, id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                    let more = if others.len() > 1 { format!(" and {} more", others.len() - 1) } else { String::new() };
+                    format!("also at {}{more}", others.first().map(|p| name(p)).unwrap_or_default())
+                }
+                ("junk", _) => cats,
+                ("regen", _) => "the editing app can make this again".to_string(),
+                ("leftovers", _) => if dir { "empty folder" } else if size == 0 { "empty file" } else { "a “copy” beside the original" }.to_string(),
+                _ => String::new(),
+            };
+            rows.push(json!({ "id": id, "path": name(path), "dir": dir, "size": size, "note": note, "state": state }));
+        }
+        Ok(json!({ "total": found.len(), "bytes": bytes, "rows": rows, "types": types, "offset": offset, "page": PAGE, "hidden": hidden }))
+    }
+
+    /// Keep or remove: the one row picked (`id`), or everything the tool finds in the folder.
+    /// Removing never takes the last copy, footage a project uses, or anything protected; the
+    /// bulk button also leaves alone what you already chose to keep.
+    pub fn tool_apply(&self, a: &Value) -> Result<Value> {
+        self.refresh()?;
+        let picked = number(&a["id"]);
+        let ids = match picked {
+            Some(id) => vec![id],
+            None => self.tool_rows(&raw(text(a, "under")), a)?.0.into_iter().map(|r| r.0).collect(),
+        };
+        let keep = flag(&a["keep"]);
+        let (edits, left): (Vec<Edit>, usize) = if keep {
+            (ids.iter().map(|&i| edit(i, "delete", Some("0"))).collect(), 0)
+        } else {
+            let guard = self.guard()?;
+            let used: HashSet<i64> = self.ids("SELECT node_id FROM refs")?.into_iter().collect();
+            // the copy the app would throw away goes first, so the better one is what stays
+            let suggested: HashSet<i64> = self.suggestions()?.0.into_iter().filter(|e| e.field == "delete").map(|e| e.node).collect();
+            let mut order = ids.clone();
+            order.sort_by_key(|i| !suggested.contains(i));
+            let mut node = self.con.prepare("SELECT n.path,n.sample_hash,e.dele FROM nodes n JOIN eff e ON e.id=n.id WHERE n.id=?1")?;
+            let mut copies = self.con.prepare("SELECT n.id,e.dele FROM nodes n JOIN eff e ON e.id=n.id WHERE n.sample_hash=?1 AND n.present=1 AND n.id!=?2")?;
+            let (mut taking, mut left) = (HashSet::new(), 0);
+            let mut edits = Vec::new();
+            for id in order {
+                let (path, digest, gone): (Vec<u8>, Option<String>, bool) = node.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                if gone {
+                    continue;
+                }
+                let held = match picked {
+                    Some(_) => guard.protected.iter().any(|p| path.strip_prefix(&p[..]).is_some_and(|r| r.is_empty() || r[0] == b'/')),
+                    None => guard.why(&path).is_some(),
+                };
+                let mut ok = !held && !used.contains(&id);
+                if let (true, Some(digest)) = (ok, digest) {
+                    let others: Vec<(i64, bool)> = copies.query_map(rusqlite::params![digest, id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+                    ok = others.is_empty() || others.iter().any(|(other, gone)| !gone && !taking.contains(other));
+                }
+                if ok {
+                    taking.insert(id);
+                    edits.push(edit(id, "delete", Some("1")));
+                } else {
+                    left += 1;
+                }
+            }
+            (edits, left)
+        };
+        let label = if keep { "Tools: keep" } else { "Tools: remove" };
+        let done = self.apply("user", label, &edits)?;
+        Ok(json!({ "items": edits.len(), "left": left, "changes": done.changes, "change_set": done.change_set }))
+    }
+
+    /// Every folder planned under the sorted folder, at any depth, as paths relative to it.
+    /// Projects and what is inside them are not places to file other projects.
+    fn sorted_folders(&self, sorted: &[u8], projects: &[Vec<u8>]) -> Result<BTreeSet<Vec<u8>>> {
+        let (low, high) = below(sorted);
+        let mut q = self.con.prepare("SELECT vpath,isdir FROM eff WHERE dele=0 AND vpath>=?1 AND vpath<?2")?;
+        let mut rows = q.query([&low, &high])?;
+        let mut out = BTreeSet::new();
+        while let Some(r) = rows.next()? {
+            let (path, dir): (Vec<u8>, bool) = (r.get(0)?, r.get(1)?);
+            let mut end = if dir { path.len() } else { path.iter().rposition(|&c| c == b'/').unwrap_or(0) };
+            while end > sorted.len() {
+                let folder = &path[..end];
+                let taken = package_of(folder).is_some()
+                    || projects.iter().any(|p| folder.strip_prefix(&p[..]).is_some_and(|rest| rest.is_empty() || rest[0] == b'/'));
+                if !taken {
+                    out.insert(folder[low.len()..].to_vec());
+                }
+                end = folder.iter().rposition(|&c| c == b'/').unwrap_or(0);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Audio and video in `under` that passes the filters: `show` (video, audio), `min_size` in bytes,
+    /// `min_rate` in bits a second, `older` in years, `codec`; biggest first unless `sort` says otherwise.
+    fn media_found(&self, under: &[u8], a: &Value) -> Result<Vec<Media>> {
+        let (low, high) = if under.is_empty() { (vec![0], vec![0xff]) } else { below(under) };
+        let bin = below(&crate::db::folders(self.con)?.1).0;
+        let (show, codec, sort) = (text(a, "show"), text(a, "codec"), text(a, "sort"));
+        let (min_size, min_rate) = (number(&a["min_size"]).unwrap_or(0), number(&a["min_rate"]).unwrap_or(0));
+        let older = number(&a["older"]).unwrap_or(0);
+        let before = crate::db::now() - older as f64 * 365.25 * 86400.0;
+        crate::probe::prepare(self.con)?; // an index that never read media details has no table yet
+        let mut q = self.con.prepare(
+            "SELECT n.id,n.path,COALESCE(n.size,0),COALESCE(n.born,n.mtime_ns/1e9),m.v_codec,m.a_codec,m.width,m.height,m.bit_rate,e.rec,e.dele
+             FROM nodes n JOIN eff e ON e.id=n.id LEFT JOIN media m ON m.node_id=n.id AND m.error IS NULL
+             WHERE n.present=1 AND n.kind='file' AND (n.path=?1 OR (n.path>=?2 AND n.path<?3))",
+        )?;
+        let mut rows = q.query(rusqlite::params![under, low, high])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let path: Vec<u8> = r.get(1)?;
+            if !crate::probe::is_media(&path) || path.starts_with(&bin) {
+                continue;
+            }
+            let video: Option<String> = r.get(4)?;
+            let audio: Option<String> = r.get(5)?;
+            let m = Media {
+                id: r.get(0)?,
+                size: r.get(2)?,
+                when: r.get::<_, Option<f64>>(3)?,
+                height: r.get(7)?,
+                rate: r.get(8)?,
+                profile: r.get(9)?,
+                gone: r.get(10)?,
+                video: video.is_some(),
+                codec: video.or(audio),
+                path,
+            };
+            let kind_ok = match show {
+                "video" => m.video,
+                "audio" => !m.video && m.codec.is_some(),
+                _ => true,
+            };
+            if !kind_ok
+                || m.size < min_size
+                || (min_rate > 0 && m.rate.unwrap_or(0) < min_rate)
+                || (older > 0 && m.when.is_none_or(|t| t > before))
+                || (!codec.is_empty() && m.codec.as_deref() != Some(codec))
+            {
+                continue;
+            }
+            out.push(m);
+        }
+        match sort {
+            "rate" => out.sort_by_key(|m| -m.rate.unwrap_or(0)),
+            "name" => out.sort_by_cached_key(|m| file_name(&m.path).to_ascii_lowercase()),
+            "folder" => out.sort_by(|a, b| a.path.cmp(&b.path)),
+            "oldest" => out.sort_by(|a, b| a.when.unwrap_or(f64::MAX).total_cmp(&b.when.unwrap_or(f64::MAX))),
+            _ => out.sort_by_key(|m| -m.size),
+        }
+        Ok(out)
+    }
+
+    /// The media a page of the Media tool is about, and how many decided ones were left out.
+    fn media_rows(&self, under: &[u8], a: &Value) -> Result<(Vec<(Media, bool)>, usize)> {
+        let mine = self.mine(&["delete"])?;
+        let (mut out, mut hidden) = (Vec::new(), 0);
+        for m in self.media_found(under, a)? {
+            let decided = m.gone || m.profile.is_some() || self.nearest(&mine, m.id)?.is_some();
+            if wanted(a, &m.path, decided) {
+                out.push((m, decided));
+            } else if wanted(a, &m.path, false) {
+                hidden += 1;
+            }
+        }
+        Ok((out, hidden))
+    }
+
+    pub fn tool_media(&self, a: &Value) -> Result<Value> {
+        self.refresh()?;
+        let under = raw(text(a, "under"));
+        let (found, hidden) = self.media_rows(&under, a)?;
+        let codecs: BTreeSet<String> = self.media_found(&under, &json!({}))?.into_iter().filter_map(|m| m.codec).collect();
+        let offset = page(a, found.len());
+        let rows: Vec<Value> = found
+            .iter()
+            .skip(offset)
+            .take(PAGE)
+            .map(|(m, decided)| json!({ "id": m.id, "path": name(&m.path), "size": m.size, "when": m.when, "codec": m.codec, "height": m.height,
+                             "rate": m.rate, "profile": m.profile, "remove": m.gone, "decided": decided, "raw": crate::reencode::is_raw(&m.path) }))
+            .collect();
+        Ok(json!({ "total": found.len(), "bytes": found.iter().map(|m| m.0.size).sum::<i64>(), "rows": rows, "codecs": codecs,
+                   "offset": offset, "page": PAGE, "hidden": hidden }))
+    }
+
+    /// Mark for re-encoding at `profile` ("" takes the mark off): the ids picked, or everything the
+    /// filters find. Camera raw and files you marked Keep or Delete are left alone.
+    pub fn tool_recode(&self, a: &Value) -> Result<Value> {
+        self.refresh()?;
+        let profile = text(a, "profile");
+        if !profile.is_empty() && !crate::plan::PROFILES.contains(&profile) {
+            return Err("Re-encode as high, medium or low".into());
+        }
+        let picked: HashSet<i64> = a["ids"].as_array().into_iter().flatten().filter_map(number).collect();
+        let (mut edits, mut left) = (Vec::new(), 0);
+        let under = raw(text(a, "under"));
+        let found: Vec<Media> = if picked.is_empty() {
+            self.media_rows(&under, a)?.0.into_iter().map(|m| m.0).collect()
+        } else {
+            self.media_found(&under, a)? // picked by hand counts, decided or not
+        };
+        for m in found {
+            if !picked.is_empty() && !picked.contains(&m.id) {
+                continue;
+            }
+            if profile.is_empty() {
+                if m.profile.is_some() {
+                    edits.push(edit(m.id, "recode", None));
+                }
+            } else if m.gone || crate::reencode::is_raw(&m.path) || self.marked_keep(m.id, "0")? {
+                left += 1;
+            } else {
+                edits.push(edit(m.id, "recode", Some(profile)));
+            }
+        }
+        let done = self.apply("user", "Tools: re-encode", &edits)?;
+        Ok(json!({ "items": edits.len(), "left": left, "changes": done.changes, "change_set": done.change_set }))
+    }
+
+    /// Where the index suggests things in `under` could go.
+    pub fn tool_moves(&self, a: &Value) -> Result<Value> {
+        self.refresh()?;
+        let under = raw(text(a, "under"));
+        let (low, high) = if under.is_empty() { (vec![0], vec![0xff]) } else { below(&under) };
+        let mine = self.mine(&["dest", "nomove", "delete"])?;
+        let mut q = self.con.prepare(
+            "SELECT n.id,n.path,p.dest,p.reason,e.vpath,COALESCE(e.size,0),n.kind='dir' FROM proposals p
+             JOIN nodes n ON n.id=p.node_id AND n.present=1 JOIN eff e ON e.id=n.id
+             WHERE n.path=?1 OR (n.path>=?2 AND n.path<?3) ORDER BY n.path",
+        )?;
+        let mut rows = q.query(rusqlite::params![under, low, high])?;
+        let (mut found, mut ids, mut hidden) = (Vec::new(), Vec::new(), 0);
+        while let Some(r) = rows.next()? {
+            let (id, path, dest, reason, now): (i64, Vec<u8>, Vec<u8>, Option<String>, Vec<u8>) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+            let state = if now == dest { "keep" } else if self.nearest(&mine, id)?.is_some() { "remove" } else { "" };
+            if !wanted(a, &path, !state.is_empty()) {
+                hidden += usize::from(wanted(a, &path, false));
+                continue;
+            }
+            if state.is_empty() {
+                ids.push(id);
+            }
+            found.push(json!({ "id": id, "path": name(&path), "to": name(&dest), "note": reason, "size": r.get::<_, i64>(5)?, "dir": r.get::<_, bool>(6)?, "state": state }));
+        }
+        let (total, offset) = (found.len(), page(a, found.len()));
+        let rows: Vec<Value> = found.into_iter().skip(offset).take(PAGE).collect();
+        Ok(json!({ "rows": rows, "open": ids, "total": total, "offset": offset, "page": PAGE, "hidden": hidden }))
+    }
+
+    /// The projects inside `under`, with the date each would be filed by.
+    pub fn tool_projects(&self, a: &Value) -> Result<Value> {
+        let under = raw(text(a, "under"));
+        let all = self.project_dates()?;
+        let projects: Vec<Vec<u8>> = all.as_array().into_iter().flatten().map(|r| raw(r["path"].as_str().unwrap_or(""))).collect();
+        let mut real = self.con.prepare("SELECT path FROM nodes WHERE id=?1")?;
+        let sorted = crate::db::folders(self.con)?.0;
+        let (mut rows, base) = (Vec::new(), if under.is_empty() { Vec::new() } else { below(&under).0 });
+        for mut row in all.as_array().cloned().unwrap_or_default() {
+            let path: Vec<u8> = real.query_row([row["id"].as_i64()], |r| r.get(0))?;
+            if !under.is_empty() && path != under && !path.starts_with(&base) {
+                continue;
+            }
+            let now = raw(row["path"].as_str().unwrap_or(""));
+            row["sorted"] = json!(now.starts_with(&below(&sorted).0));
+            row["was"] = json!(name(&path));
+            rows.push(row);
+        }
+        let folders: Vec<String> = self.sorted_folders(&sorted, &projects)?.iter().map(|f| name(f)).collect();
+        Ok(json!({ "rows": rows, "sorted": name(&sorted), "folders": folders }))
+    }
+}

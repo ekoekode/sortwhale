@@ -2,8 +2,9 @@
 //! encoding the files that Apply moved into the re-encode folder.
 //!
 //! ffmpeg is never run through a shell: a profile is split into arguments here and passed as they
-//! are. A new file is written beside the original under a temporary name, checked with ffprobe,
-//! then given its final name. The original is never changed or deleted.
+//! are. A new file is written into the sorted place under a temporary name, checked with ffprobe,
+//! then given the original's name. Only then does the original move to the deleted folder; it is never
+//! changed or erased.
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::ffi::OsStrExt;
@@ -105,38 +106,84 @@ pub fn encoder_info() -> Value {
 
 /// The built-in profile for one level and kind: (extension, arguments). `{in}` and `{out}` stand for the files.
 /// With no hardware it is H.264 in software; with hardware, whatever it offers (HEVC first).
+/// None of them changes the size or frame rate of the picture, and video keeps every audio track.
+/// The extension "same" means the original's, wherever it can hold the result (see `fit`).
 fn builtin(profile: &str, kind: &str, hw: Option<&Hardware>) -> (&'static str, String) {
     let level = match profile { "high" => 0, "medium" => 1, _ => 2 };
     let audio = ["256k", "160k", "96k"][level];
     if kind == "audio" {
-        return ("m4a", format!("-i {{in}} -vn -map_metadata 0 -c:a aac -b:a {audio} {{out}}"));
+        return (SAME, format!("-i {{in}} -vn -map_metadata 0 -c:a aac -b:a {audio} {{out}}"));
     }
-    let shrink = if level == 2 { "scale=-2:'min(720,ih)'" } else { "" };
-    let filter = |extra: &str| -> String {
-        let parts: Vec<&str> = [shrink, extra].into_iter().filter(|p| !p.is_empty()).collect();
-        if parts.is_empty() { String::new() } else { format!("-vf \"{}\" ", parts.join(",")) }
-    };
-    let tail = format!("-c:a aac -b:a {audio} {{out}}");
+    let head = "-i {in} -map 0:v:0 -map 0:a? -map 0:s? -map_metadata 0";
+    let tail = "-c:a copy -c:s copy {out}";
     let args = match hw {
         None => {
             let (crf, preset) = [(18, "slow"), (22, "medium"), (26, "fast")][level];
-            format!("-i {{in}} -map_metadata 0 -c:v libx264 -crf {crf} -preset {preset} -pix_fmt yuv420p {}{tail}", filter(""))
+            format!("{head} -c:v libx264 -crf {crf} -preset {preset} {tail}")
         }
         Some(h) => {
             let tag = if h.codec == "hevc" { "-tag:v hvc1 " } else { "" };
             let quality = if h.codec == "hevc" { [22, 27, 32][level] } else { [20, 25, 30][level] };
             let enc = &h.encoder;
             match h.api {
-                "videotoolbox" => format!("-i {{in}} -map_metadata 0 -c:v {enc} -q:v {} {tag}{}{tail}", [70, 55, 40][level], filter("")),
-                "nvenc" => format!("-i {{in}} -map_metadata 0 -c:v {enc} -rc vbr -cq {quality} -b:v 0 {tag}{}{tail}", filter("")),
+                "videotoolbox" => format!("{head} -c:v {enc} -q:v {} {tag}{tail}", [70, 55, 40][level]),
+                "nvenc" => format!("{head} -c:v {enc} -rc vbr -cq {quality} -b:v 0 {tag}{tail}"),
                 "vaapi" => format!(
-                    "-vaapi_device {} -i {{in}} -map_metadata 0 {}-c:v {enc} -qp {quality} {tag}{tail}",
-                    h.device.as_deref().unwrap_or("/dev/dri/renderD128"), filter("format=nv12,hwupload")),
-                _ => format!("-i {{in}} -map_metadata 0 -c:v {enc} -global_quality {quality} {tag}{}{tail}", filter("")),
+                    "-vaapi_device {} {head} -vf \"format=nv12,hwupload\" -c:v {enc} -qp {quality} {tag}{tail}",
+                    h.device.as_deref().unwrap_or("/dev/dri/renderD128")),
+                _ => format!("{head} -c:v {enc} -global_quality {quality} {tag}{tail}"),
             }
         }
     };
-    ("mp4", args)
+    (SAME, args)
+}
+
+const SAME: &str = "same";
+
+/// The new file's extension: the original's where it can hold the new video or audio, else the nearest that can.
+pub fn out_ext(input: &str, kind: &str) -> String {
+    let e = input.to_ascii_lowercase();
+    let keeps: &[&str] = if kind == "video" { &["mp4", "mov", "m4v", "mkv", "mts", "m2ts", "ts", "3gp"] } else { &["m4a", "mp4", "mp3", "aac"] };
+    if keeps.contains(&e.as_str()) {
+        input.to_string() // as written, capitals and all
+    } else if kind == "audio" {
+        "m4a".into()
+    } else if e == "webm" {
+        "mkv".into()
+    } else {
+        "mov".into()
+    }
+}
+
+/// A built-in profile adjusted to one file. A profile you wrote yourself is used as written.
+fn fit(template: &str, ext: &str, input: &str, kind: &str, level_audio: &str) -> (String, String) {
+    if ext != SAME {
+        return (ext.to_string(), template.to_string());
+    }
+    let out = out_ext(input, kind);
+    let lower = out.to_ascii_lowercase();
+    let mut args = template.to_string();
+    if !["mp4", "mov", "m4v"].contains(&lower.as_str()) {
+        args = args.replace("-tag:v hvc1 ", "").replace("-c:s copy ", "");
+    }
+    // a different container may not hold the old audio or subtitles
+    if kind == "video" && !out.eq_ignore_ascii_case(input) {
+        args = args.replace("-c:a copy", &format!("-c:a aac -b:a {level_audio}")).replace("-c:s copy ", "").replace("-map 0:s? ", "");
+    }
+    if lower == "mp3" {
+        args = args.replace("-c:a aac", "-c:a libmp3lame");
+    }
+    (out, args)
+}
+
+fn audio_rate(profile: &str) -> &'static str {
+    match profile { "high" => "256k", "medium" => "160k", _ => "96k" }
+}
+
+/// Camera raw that ffmpeg cannot decode, so it is never offered for re-encoding.
+pub fn is_raw(name: &[u8]) -> bool {
+    let ext = name.rsplit(|&c| c == b'.').next().unwrap_or(b"").to_ascii_lowercase();
+    [&b"braw"[..], b"r3d", b"ari", b"crm"].contains(&&ext[..])
 }
 
 fn builtin_all(hw: Option<&Hardware>) -> Value {
@@ -522,7 +569,7 @@ fn same_length(a: f64, b: f64) -> bool {
 fn final_name(dir: &Path, stem: &str, ext: &str) -> (PathBuf, PathBuf) {
     let mut n = 1;
     let out = loop {
-        let name = if n == 1 { format!("{stem}.re-encoded.{ext}") } else { format!("{stem}.re-encoded {n}.{ext}") };
+        let name = if n == 1 { format!("{stem}.{ext}") } else { format!("{stem} {n}.{ext}") };
         let out = dir.join(name);
         if std::fs::symlink_metadata(&out).is_err() {
             break out;
@@ -530,6 +577,26 @@ fn final_name(dir: &Path, stem: &str, ext: &str) -> (PathBuf, PathBuf) {
         n += 1;
     };
     (dir.join(format!(".{stem}.encoding.{ext}")), out)
+}
+
+fn same_picture(before: &probe::Info, after: &probe::Info) -> bool {
+    let rate = match (before.fps, after.fps) {
+        (Some(a), Some(b)) => (a - b).abs() < 0.1,
+        _ => true,
+    };
+    before.width == after.width && before.height == after.height && rate
+}
+
+/// Move an encoded original to the deleted folder, under its original path.
+fn retire(con: &Connection, root: &Path, input: &Path, src: &[u8]) -> Result<()> {
+    let place = [&db::folders(con)?.1[..], b"/", src].concat();
+    let to = root.join(OsStr::from_bytes(&place));
+    if crate::executor::link_above(root, &place).is_some() {
+        return Err("the deleted folder is behind a link".into());
+    }
+    crate::runner::make_folders(to.parent().ok_or("Unsafe path")?)?;
+    crate::runner::no_replace(input, &to)?;
+    Ok(())
 }
 
 impl Encoder {
@@ -630,10 +697,10 @@ impl Encoder {
                 if shared.want.load(Ordering::SeqCst) == STOP {
                     return Err("stopped".into());
                 }
-                let next: Option<(Vec<u8>, Option<String>)> = con
-                    .query_row("SELECT dst,profile FROM reencodes WHERE status='waiting' ORDER BY rowid LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                let next: Option<(Vec<u8>, Option<String>, Vec<u8>)> = con
+                    .query_row("SELECT dst,profile,src FROM reencodes WHERE status='waiting' ORDER BY rowid LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                     .optional()?;
-                let Some((dst, profile)) = next else { return Ok(()) };
+                let Some((dst, profile, src)) = next else { return Ok(()) };
                 // rest or wait while the server is busy; a stop while waiting ends the run
                 governor.step(
                     &|| if shared.want.load(Ordering::SeqCst) == STOP { Err("stopped".into()) } else { Ok(()) },
@@ -670,24 +737,40 @@ impl Encoder {
                         continue;
                     }
                 };
-                let spec = &profiles[&profile][kind_of(&info)];
-                let (template, ext) = (spec["args"].as_str().unwrap_or(""), spec["ext"].as_str().unwrap_or("mp4"));
-                let dir = input.parent().unwrap_or(&root).to_path_buf();
-                let stem = input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
-                // the built-in hardware profile, if a hardware encoder fails on this file, gives way to software H.264
                 let kind = kind_of(&info);
-                let soft = hardware().is_some().then(|| builtin(&profile, kind, None)).filter(|_| template == defaults()[&profile][kind]["args"].as_str().unwrap_or(""));
-                let (mut tmp, mut out) = final_name(&dir, &stem, ext);
+                let spec = &profiles[&profile][kind];
+                let (template, ext) = (spec["args"].as_str().unwrap_or(""), spec["ext"].as_str().unwrap_or(SAME));
+                // the new file goes where the plan sorted it: the waiting path without the re-encode folder
+                let waiting = db::recode_folder(&con)?;
+                let place = dst.strip_prefix(&waiting[..]).and_then(|p| p.strip_prefix(b"/")).unwrap_or(&dst).to_vec();
+                let target = root.join(OsStr::from_bytes(&place));
+                let dir = target.parent().unwrap_or(&root).to_path_buf();
+                if crate::executor::link_above(&root, &place).is_some() || crate::runner::make_folders(&dir).is_err() {
+                    fail("failed", "Could not make the folder for the new file")?;
+                    done += 1;
+                    continue;
+                }
+                let stem = target.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+                let old = target.extension().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let builtin_now = template == defaults()[&profile][kind]["args"].as_str().unwrap_or("");
+                // hardware encoders can quietly drop 10-bit or 4:2:2, so those go to software
+                let plain_picture = info.bit_depth.unwrap_or(8) <= 8 && info.pix_fmt.as_deref().is_none_or(|p| p.contains("420"));
+                let use_soft = builtin_now && hardware().is_some() && kind == "video" && !plain_picture;
+                let software = builtin(&profile, kind, None);
+                let template = if use_soft { software.1.as_str() } else { template };
+                let (ext, template) = fit(template, ext, &old, kind, audio_rate(&profile));
+                // the built-in hardware profile, if a hardware encoder fails on this file, gives way to software
+                let soft = (builtin_now && !use_soft && hardware().is_some()).then(|| fit(&software.1, software.0, &old, kind, audio_rate(&profile)));
+                let (tmp, out) = final_name(&dir, &stem, &ext);
                 let _ = std::fs::remove_file(&tmp);
                 let in_size = std::fs::metadata(&input).map(|m| m.len() as i64).unwrap_or(0);
                 con.execute("UPDATE reencodes SET status='running', started=?2, in_size=?3, error=NULL WHERE dst=?1", params![dst, started, in_size])?;
-                let args = command(template, &safe_input(&input), &tmp, None)?;
+                let args = command(&template, &safe_input(&input), &tmp, None)?;
                 let length = info.duration.unwrap_or(0.0);
                 let mut result = run_ffmpeg(&ffmpeg, &args, length, shared, &|p| locked(&shared.state)["progress"] = p.into(), Some(&mut governor));
-                if let (Err(e), Some((sext, sargs))) = (&result, &soft) {
+                if let (Err(e), Some((_, sargs))) = (&result, &soft) {
                     if e != "stopped" {
                         let _ = std::fs::remove_file(&tmp);
-                        (tmp, out) = final_name(&dir, &stem, sext);
                         let again = command(sargs, &safe_input(&input), &tmp, None)?;
                         result = run_ffmpeg(&ffmpeg, &again, length, shared, &|p| locked(&shared.state)["progress"] = p.into(), Some(&mut governor));
                     }
@@ -703,11 +786,17 @@ impl Encoder {
                         fail("failed", &e)?;
                     }
                     Ok(()) => match probe::probe(&ffprobe, &tmp) {
+                        Ok(made) if builtin_now && !same_picture(&info, &made) => {
+                            let _ = std::fs::remove_file(&tmp);
+                            fail("failed", "The new file's size or frame rate differs from the original")?;
+                        }
                         Ok(made) if same_length(length, made.duration.unwrap_or(0.0)) && crate::runner::no_replace(&tmp, &out).is_ok() => {
+                            // the new file is in place and reads: only now does the original go to the deleted folder
+                            let kept = retire(&con, &root, &input, &src).err().map(|e| format!("Original left in the re-encode folder: {e}"));
                             let out_size = std::fs::metadata(&out).map(|m| m.len() as i64).unwrap_or(0);
                             con.execute(
-                                "UPDATE reencodes SET status='done', finished=?2, seconds=?3, out_size=?4, out=?5, error=NULL WHERE dst=?1",
-                                params![dst, db::now(), db::now() - started, out_size, out.strip_prefix(&root).unwrap_or(&out).as_os_str().as_bytes()],
+                                "UPDATE reencodes SET status='done', finished=?2, seconds=?3, out_size=?4, out=?5, error=?6 WHERE dst=?1",
+                                params![dst, db::now(), db::now() - started, out_size, out.strip_prefix(&root).unwrap_or(&out).as_os_str().as_bytes(), kept],
                             )?;
                         }
                         Ok(_) => {
@@ -761,7 +850,11 @@ impl Encoder {
                 let jobs: Vec<(&str, String, String)> = std::iter::once(("original", "-i {in} -c copy {out}".to_string(), if kind == "video" { "mp4".into() } else { input.extension().map(|e| e.to_string_lossy().into_owned()).filter(|e| ext_ok(e)).unwrap_or_else(|| "m4a".into()) }))
                     .chain(PROFILES.iter().map(|p| {
                         let spec = &profiles[*p][kind];
-                        (*p, spec["args"].as_str().unwrap_or("").to_string(), spec["ext"].as_str().unwrap_or("mp4").to_string())
+                        {
+                            let old = input.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+                            let (ext, args) = fit(spec["args"].as_str().unwrap_or(""), spec["ext"].as_str().unwrap_or(SAME), &old, kind, audio_rate(p));
+                            (*p, args, ext)
+                        }
                     }))
                     .collect();
                 for (profile, template, ext) in jobs {

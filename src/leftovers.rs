@@ -130,6 +130,11 @@ impl Model<'_> {
 
     /// The list, without what is already marked or held.
     fn leftover(&self, part: &str) -> Result<Vec<Left>> {
+        Ok(self.sorted_leftovers(part)?.0)
+    }
+
+    /// Leftovers still to answer, and those already marked for Trash or to keep.
+    fn sorted_leftovers(&self, part: &str) -> Result<(Vec<Left>, Vec<Left>)> {
         let found = match part {
             "folders" => self.empty_folders()?,
             "files" => self.empty_files()?,
@@ -138,31 +143,48 @@ impl Model<'_> {
         };
         let guard = self.guard()?;
         let used: HashSet<i64> = self.ids("SELECT node_id FROM refs")?.into_iter().collect();
+        let mine = self.mine(&["delete"])?;
         let mut marked = self.con.prepare("SELECT dele FROM eff WHERE id=?1")?;
-        let mut out = Vec::new();
+        let (mut open, mut answered) = (Vec::new(), Vec::new());
         for item in found {
+            if used.contains(&item.id) {
+                continue;
+            }
             let gone: bool = marked.query_row([item.id], |r| r.get(0)).optional()?.unwrap_or(true);
-            if !gone && !used.contains(&item.id) && guard.why(&item.path).is_none() {
-                out.push(item);
+            if gone || self.nearest(&mine, item.id)?.is_some() {
+                answered.push(item);
+            } else if guard.why(&item.path).is_none() {
+                open.push(item);
             }
         }
-        Ok(out)
+        Ok((open, answered))
     }
 
-    pub fn leftovers(&self, part: &str) -> Result<Value> {
-        let found = self.leftover(part)?;
+    pub(crate) fn leftover_ids(&self, part: &str) -> Result<(Vec<i64>, HashSet<i64>)> {
+        let (open, answered) = self.sorted_leftovers(part)?;
+        Ok((open.into_iter().map(|l| l.id).collect(), answered.into_iter().map(|l| l.id).collect()))
+    }
+
+    pub fn leftovers(&self, part: &str, todo: bool) -> Result<Value> {
+        let (mut found, answered) = self.sorted_leftovers(part)?;
+        let hidden = if todo { answered.len() } else { 0 };
+        if !todo {
+            found.extend(answered);
+        }
         let rows: Vec<Value> = found
             .iter()
             .take(SHOWN)
             .map(|l| json!({ "id": l.id, "path": name(&l.path), "size": l.size, "beside": l.beside.as_ref().map(|b| name(b)) }))
             .collect();
-        Ok(json!({ "total": found.len(), "bytes": found.iter().map(|l| l.size).sum::<i64>(), "rows": rows }))
+        Ok(json!({ "total": found.len(), "bytes": found.iter().map(|l| l.size).sum::<i64>(), "rows": rows, "hidden": hidden }))
     }
 
-    pub fn mark_leftovers(&self, part: &str) -> Result<Applied> {
+    /// Mark every leftover not yet answered: for Trash, or to keep.
+    pub fn mark_leftovers(&self, part: &str, keep: bool) -> Result<Applied> {
         self.refresh()?;
-        let edits: Vec<_> = self.leftover(part)?.into_iter().map(|l| edit(l.id, "delete", Some("1"))).collect();
-        self.apply("user", "Clear leftovers", &edits)
+        let value = if keep { "0" } else { "1" };
+        let edits: Vec<_> = self.leftover(part)?.into_iter().map(|l| edit(l.id, "delete", Some(value))).collect();
+        self.apply("user", if keep { "Keep leftovers" } else { "Clear leftovers" }, &edits)
     }
 
     /// Files first seen in the last finished scan, and which of them you already had.

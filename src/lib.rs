@@ -1,5 +1,6 @@
 pub mod analyze;
 pub mod api;
+pub mod applying;
 pub mod bridge;
 pub mod browse;
 pub mod claude;
@@ -16,6 +17,8 @@ pub mod writes;
 pub mod db;
 pub mod groups;
 pub mod guard;
+pub mod home;
+pub mod tools;
 pub mod leftovers;
 pub mod organize;
 pub mod lines;

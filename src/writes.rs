@@ -9,7 +9,7 @@ use crate::plan::{check_dest_in, edit, enc, Applied, Edit, Model};
 use crate::{db, Result};
 
 pub fn changes(route: &str, a: &Value) -> bool {
-    matches!(route, "edit" | "flip" | "keep_only" | "keep_folder" | "keep_set" | "protect" | "mark_spare" | "mark_leftovers" | "rules_save" | "rules_run" | "like_apply" | "file_projects" | "suggest_all" | "confirm_deletes")
+    matches!(route, "edit" | "flip" | "keep_only" | "keep_folder" | "keep_set" | "protect" | "mark_spare" | "mark_leftovers" | "keep_all" | "keep_set_all" | "apply_page" | "tool_apply" | "tool_recode" | "put_back" | "buckets" | "rules_save" | "rules_run" | "like_apply" | "file_projects" | "suggest_all" | "confirm_deletes")
         || (route == "branches" && !text(a, "action").is_empty())
 }
 
@@ -72,14 +72,37 @@ pub fn answer(model: &Model, route: &str, a: &Value) -> Result<Value> {
             Ok(applied(model.protect(id, flag(&a["on"]))?))
         }
         "mark_spare" => Ok(applied(model.mark_spare()?)),
-        "mark_leftovers" => Ok(applied(model.mark_leftovers(text(a, "part"))?)),
+        "mark_leftovers" => Ok(applied(model.mark_leftovers(text(a, "part"), flag(&a["keep"]))?)),
+        // answer a whole set of copies, or of folders, with "keep them all"
+        "keep_all" => {
+            let id = number(&a["id"]).ok_or("Unknown id")?;
+            let ids = model.ids_of("SELECT id FROM nodes WHERE present=1 AND sample_hash=(SELECT sample_hash FROM nodes WHERE id=?1)", id)?;
+            user(model, "Keep all copies", &ids.iter().map(|&i| edit(i, "delete", Some("0"))).collect::<Vec<_>>())
+        }
+        "keep_set_all" => {
+            let set = number(&a["set"]).ok_or("Unknown id")?;
+            let ids = model.ids_of("SELECT m.node_id FROM folder_members m JOIN nodes n ON n.id=m.node_id AND n.present=1 WHERE m.set_id=?1", set)?;
+            user(model, "Keep all of a set", &ids.iter().map(|&i| edit(i, "delete", Some("0"))).collect::<Vec<_>>())
+        }
         "rules_save" => {
             model.save_keeper_rules(&a["rules"])?;
             Ok(json!({}))
         }
         "rules_run" => Ok(applied(model.run_rules()?)),
         "like_apply" => Ok(applied(model.like_apply(number(&a["id"]).ok_or("No such change")?)?)),
-        "file_projects" => Ok(applied(model.file_projects(&a["rows"])?)),
+        // without a folder, projects go to sorted/Projects/year, renamed by date
+        "file_projects" => Ok(applied(model.file_projects(&a["rows"], text(a, "into"), a["rename"] != false)?)),
+        "apply_page" => model.apply_page(a),
+        "tool_apply" => model.tool_apply(a),
+        "tool_recode" => model.tool_recode(a),
+        "put_back" => {
+            let paths: Vec<Vec<u8>> = a["paths"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).map(raw).collect();
+            Ok(applied(model.put_back(&paths)?))
+        }
+        "buckets" => {
+            model.set_bucket(text(a, "old"), text(a, "name"))?;
+            Ok(json!({ "buckets": model.buckets()? }))
+        }
         "suggest_all" => Ok(applied(model.apply_suggestions()?)),
         "confirm_deletes" => Ok(applied(model.confirm_deletes(flag(&a["dry"]))?)),
         "branches" => branches(model, a),
@@ -113,6 +136,9 @@ fn change(model: &Model, a: &Value) -> Result<Value> {
             }
             let value = (!profile.is_empty()).then_some(profile);
             for &id in &ids {
+                if value.is_some() && crate::reencode::is_raw(&model.node(id)?["path"].as_str().map(raw).unwrap_or_default()) {
+                    return Err("Camera raw cannot be re-encoded".into());
+                }
                 if !model.is_media(id)? {
                     return Err("Only audio and video files can be re-encoded".into());
                 }
@@ -159,6 +185,8 @@ fn change(model: &Model, a: &Value) -> Result<Value> {
                 "delete" => ("delete", Some("1".into())),
                 "keep" => ("delete", Some("0".into())),
                 "clear" => ("delete", None),
+                "stay" => ("nomove", Some("1".into())),
+                "unstay" => ("nomove", None),
                 "verify" => ("verified", Some("1".into())),
                 "unverify" => ("verified", None),
                 "private" => ("private", Some("1".into())),

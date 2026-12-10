@@ -15,20 +15,21 @@ async function deletions() {
   const tags = await call("tags", { ids: out.rows.map(r => r.id) });
   const below = await call("folders", { tab: "deletes", under: reviewUnder, todo: todoOnly, filter: criteria("deletions") });
   const waiting = (await call("confirm_deletes", { dry: true })).changes;
+  const decidedDeletes = todoOnly ? (await call("deletions", { category: f.category, marked: f.marked, min_score: f.min_score, under: reviewUnder, filter: criteria("deletions") })).total - out.total : 0;
   const spare = await call("spare");
   const markSpare = async () => {
     if (await ask(`Mark ${plural(spare.files, "file")} (${size(spare.bytes)}) for Trash? These are renders, proxies, caches, previews and peak files. This can be undone.`, { input: false, ok: "Mark them" })) finish(await call("mark_spare"));
   };
   const confirmAll = async () => {
-    if (await ask(`Confirm all ${plural(waiting, "suggested delete")} in this plan, including ones you have not looked at? Apply will move them to the deleted folder.`, { input: false, ok: "Confirm all" })) finish(await call("confirm_deletes"));
+    if (await ask(`Confirm all ${plural(waiting, "suggested delete")} in this plan, including ones you have not looked at? Move files will then move them to the deleted folder.`, { input: false, ok: "Confirm all" })) finish(await call("confirm_deletes"));
   };
-  return [reviewTabs(), filterBar("deletions", redrawReview, {
+  return [reviewTabs(decidedDeletes), filterBar("deletions", redrawReview, {
     more: [["category", REASONS], ["marked", [["", "Candidates and marked"], ["1", "Marked only"]]], ["min_score", [["", "Any score"], ...[5, 7, 8, 9, 10].map(n => [String(n), `Score ${n}+`])]]],
     sorts: [["size", "Largest first"], ["smallest", "Smallest first"], ["name", "Name"], ["newest", "Newest first"], ["oldest", "Oldest first"], ["created", "Created, newest"], ["created_old", "Created, oldest"], ["score", "Highest score"]] }),
   folderNav(below),
   spare.files ? h("div", { class: "bar" }, btn(`Mark everything that can be made again · ${size(spare.bytes)}`, markSpare, "pri")) : null,
   h("p", { class: "meta" }, `${out.total.toLocaleString()} files${out.total > 500 ? ", first 500 shown" : ""}`),
-  waiting ? h("div", { class: "bar" }, h("span", { class: "meta" }, `${plural(waiting, "suggested delete")} not reviewed. Apply is blocked until then.`),
+  waiting ? h("div", { class: "bar" }, h("span", { class: "meta" }, `${plural(waiting, "suggested delete")} not reviewed. Move files is blocked until then.`),
     btn(`Confirm all ${waiting.toLocaleString()}`, confirmAll)) : null,
   windowed(out.rows.map((r, i) => {
     // Unused and personal files matter most, so they set the colour when there are several reasons.
@@ -46,41 +47,67 @@ async function deletions() {
   }), { "data-list": "candidates" })];
 }
 
-// Plans and their branches: look at what a branch holds, then merge or throw away.
+// Plans and their branches. Click one to work in it; the icons on the right act on it.
+let reviewing = null; // the branch whose changes are open
+const tool = (art, label, onclick, cls = "") => h("button", { class: "tool " + cls, title: label, "aria-label": label, onclick }, icon(art));
 async function branchCard() {
   BRANCHES = await call("branches");
-  const detail = h("div");
-  const review = async b => {
-    const rows = await call("branch_changes", { name: b.name });
-    detail.replaceChildren(h("p", { class: "meta" }, rows.length ? `${b.name}: ${plural(rows.length, "change")} against ${b.plan}` : `${b.name} matches ${b.plan}.`),
-      ...rows.map((r, i) => line(i, h("div", {}, r.path, h("small", {}, `${r.field === "dest" ? "path" : r.field}: ${r.main ?? "—"} → ${r.value ?? "—"}`),
-        r.conflict ? h("div", { class: "chips" }, chip(`conflict: ${b.plan} differs`, COLORS.conflict)) : null),
-      h("div", { class: "bar", style: "margin:0" },
-        btn(r.conflict ? "Merge anyway" : "Merge", () => mergeBranch(b.name, [r.id], r.conflict)),
-        BRANCHES.current === b.name ? null : btn("Discard", async () => { await branch("discard", { name: b.name, ids: [r.id] }); })))));
+  const plans = BRANCHES.branches.filter(b => !b.plan);
+  const use = async name => { if (name !== BRANCHES.current) { await branch("switch", { name }); show(); } };
+  const remove = async (b, what) => { if (await ask(`Delete ${what}?`, { input: false, ok: "Delete" })) { await branch("delete", { name: b.name }); show(); } };
+  const branchOff = async plan => {
+    const name = await ask(`New branch of “${plan}”`, { ok: "Create" });
+    if (!name) return;
+    if (BRANCHES.current !== plan) await branch("switch", { name: plan });
+    await branch("create", { name });
+    show();
   };
-  const open = b => b.name === BRANCHES.current ? h("span", { class: "meta" }, "editing") : btn("Edit", async () => { await branch("switch", { name: b.name }); show(); });
-  const drop = (b, what) => btn("Delete", async () => { if (await ask(`Delete ${what}?`, { input: false, ok: "Delete" })) { await branch("delete", { name: b.name }); show(); } });
-  return h("div", { class: "card" }, h("h2", {}, "Plans and branches"),
-    h("p", { class: "meta note" }, "A branch holds changes until you merge them into its plan. Claude's changes queue on a “claude” branch."),
-    ...BRANCHES.branches.map(b => b.plan
-      ? h("div", { class: "dir sub" }, h("span", {}, "⎇ " + b.name), h("span", { class: "meta" }, plural(b.changes, "change")),
-        b.changes ? btn(`Merge into ${b.plan}`, () => mergeBranch(b.name), "pri") : null, open(b),
-        btn("Review", () => review(b)),
-        btn("Compare", () => { diffFrom = b.plan; diffTo = b.name; go("diff"); }),
-        btn("Rename", () => renameLine(b.name)),
-        drop(b, `branch “${b.name}” and its ${plural(b.changes, "change")}`))
-      : h("div", { class: "dir" }, h("strong", {}, b.name), open(b),
-        btn("Rename", () => renameLine(b.name)), btn("Duplicate", () => copyPlan(b.name)),
-        BRANCHES.branches.filter(x => !x.plan).length > 1 ? drop(b, `plan “${b.name}” and its branches`) : null)),
-    h("div", { class: "bar" }, btn("+ New branch", async () => { if (await newLine("+")) show(); }),
-      btn("+ New plan", async () => { if (await newLine("++")) show(); })),
-    detail);
+  const row = (b, art, note, ...tools) => {
+    const on = b.name === BRANCHES.current;
+    return h("div", { class: "planrow" + (on ? " on" : "") + (b.plan ? " sub" : "") },
+      h("button", { class: "pick", "aria-pressed": String(on), title: on ? "Working in this one" : `Work in “${b.name}”`, onclick: () => use(b.name) },
+        icon(art), h("span", {}, b.name), note, on ? icon("check") : null),
+      h("div", { class: "tools" }, ...tools));
+  };
+  const changesOf = async b => {
+    const rows = await call("branch_changes", { name: b.name });
+    if (!rows.length) return h("p", { class: "meta planchanges" }, `Same as ${b.plan}`);
+    return h("div", { class: "planchanges" }, ...rows.map(r => h("div", { class: "change" },
+      h("div", {}, r.path, h("small", { class: "meta" }, `${r.field === "dest" ? "path" : r.field}: ${r.main ?? "—"} → ${r.value ?? "—"}`),
+        r.conflict ? chip("conflict", COLORS.conflict) : null),
+      h("div", { class: "tools" },
+        tool("merge", r.conflict ? `Merge anyway: ${b.plan} differs` : "Merge this change", () => mergeBranch(b.name, [r.id], r.conflict)),
+        BRANCHES.current === b.name ? null : tool("close", "Discard this change", async () => { await branch("discard", { name: b.name, ids: [r.id] }); show(); })))));
+  };
+  const groups = [];
+  for (const p of plans) {
+    const kids = [];
+    for (const b of BRANCHES.branches.filter(x => x.plan === p.name)) {
+      const open_ = reviewing === b.name;
+      kids.push(row(b, "branch", b.changes ? h("small", { class: "count", title: plural(b.changes, "change") }, b.changes.toLocaleString()) : null,
+        b.changes ? tool("merge", `Merge into ${b.plan}`, () => mergeBranch(b.name), "go") : null,
+        tool("eye", open_ ? "Hide changes" : "Show changes", () => { reviewing = open_ ? null : b.name; show(); }, open_ ? "on" : ""),
+        tool("both", `Compare with ${b.plan}`, () => { diffFrom = b.plan; diffTo = b.name; go("diff"); }),
+        tool("pencil", "Rename", () => renameLine(b.name)),
+        tool("trash", "Delete", () => remove(b, `branch “${b.name}” and its ${plural(b.changes, "change")}`), "danger")));
+      if (open_) kids.push(await changesOf(b));
+    }
+    groups.push(h("div", { class: "plangroup" },
+      row(p, "project", null,
+        tool("branch", "New branch", () => branchOff(p.name)),
+        tool("duplicates", "Duplicate", () => copyPlan(p.name)),
+        tool("pencil", "Rename", () => renameLine(p.name)),
+        plans.length > 1 ? tool("trash", "Delete", () => remove(p, `plan “${p.name}” and its branches`), "danger") : null),
+      ...kids));
+  }
+  return h("section", { class: "plans" },
+    h("header", {}, h("h2", { title: "A branch holds changes until you merge them into its plan. Claude's changes queue on a “claude” branch." }, "Plans"),
+      tool("plus", "New plan", async () => { if (await newLine("++", "")) show(); }, "add")),
+    h("div", { class: "planlist" }, ...groups));
 }
 
 async function changes() {
   const sets = await call("history");
-  const detail = h("div");
   const act = async (route, id) => { await call(route, { id }); refresh(); };
   const f = filters.changes ||= {};
   const status = c => c.undone ? "undone" : c.author === "claude" && !c.accepted ? "pending" : "applied";
@@ -91,13 +118,29 @@ async function changes() {
     more: [["who", [["", "Anyone"], ["user", "You"], ["claude", "Claude"]]], ["status", [["", "Any status"], ["applied", "Applied"], ["pending", "Waiting for you"], ["undone", "Undone"]]]],
     sorts: [["newest", "Newest first"], ["oldest", "Oldest first"]] }),
   ...(listed.length ? [] : [h("p", { class: "meta" }, sets.length ? "No matches." : "No changes yet.")]),
-  ...listed.map((c, i) => line(i, text(`${c.label}${c.undone ? " (undone)" : c.accepted ? " (accepted)" : ""}`, `${c.author} · ${new Date(c.created * 1000).toLocaleString()}`),
-    h("div", { class: "bar", style: "margin:0" },
-      btn("Review", async () => detail.replaceChildren(...(await call("changes", { id: c.id })).map((x, j) =>
-        line(j, text(x.path, `${x.field}: ${x.old ?? "—"} → ${x.new ?? "—"}`))))),
-      c.author === "claude" && !c.accepted && !c.undone ? btn("Accept", () => act("accept", c.id), "pri") : null,
-      btn(c.undone ? "Redo" : c.author === "claude" && !c.accepted ? "Reject" : "Undo", () => act("flip", c.id))))),
-  detail];
+  logOf(listed, act),
+  sets.length === 200 ? h("p", { class: "meta" }, "Newest 200 changes shown.") : null].filter(Boolean);
+}
+
+// The history as a log: one line per change, its details opening underneath as a red and green diff.
+function logOf(listed, act) {
+  const stamp = t => new Date(t * 1000).toLocaleString([], { month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+  const word = (label, cls, onclick) => h("button", { class: "logbtn " + cls, onclick }, label);
+  return listed.length ? h("div", { class: "log" }, ...listed.map(c => {
+    const diff = h("div", { class: "logdiff", hidden: true });
+    const look = word("review", "", async () => {
+      if (!diff.hidden) { diff.hidden = true; return; }
+      const rows = await call("changes", { id: c.id });
+      diff.replaceChildren(...rows.flatMap(x => [h("div", { class: "path" }, `${x.path}  ${x.field}`),
+        h("div", { class: "was" }, `- ${x.old ?? "—"}`), h("div", { class: "now" }, `+ ${x.new ?? "—"}`)]));
+      diff.hidden = false;
+    });
+    const waiting = c.author === "claude" && !c.accepted && !c.undone;
+    return h("div", {}, h("div", { class: "logline" + (c.undone ? " undone" : "") },
+      h("time", {}, stamp(c.created)), h("span", { class: "what", title: c.label }, c.label), h("small", {}, c.author),
+      look, waiting ? word("accept", "good", () => act("accept", c.id)) : null,
+      word(c.undone ? "redo" : waiting ? "reject" : "undo", c.undone ? "good" : "bad", () => act("flip", c.id))), diff);
+  })) : null;
 }
 
 // A whole structure out as CSV, and an edited one back in as a new branch.
@@ -134,9 +177,9 @@ function snapshotCard() {
       refresh();
     } catch (e) { say(e.message, null, true); }
   };
-  return h("div", { class: "card wide" }, h("h2", {}, "Snapshots"),
-    h("p", { class: "meta note" }, "Download a plan or branch as a spreadsheet (CSV, zipped). Upload an edited one to get a new branch of the open plan, to review and merge."),
-    h("div", { class: "bar" }, pick, btn("Export", save, "pri"), btn("Upload…", () => file.click()), file));
+  const about = "A snapshot is a plan or branch as a spreadsheet (CSV, zipped). Upload an edited one to get a new branch of the open plan.";
+  return h("section", { class: "snaps" }, h("h2", { title: about }, "Snapshots"), pick,
+    tool("download", "Export this snapshot", save, "add"), tool("upload", "Upload an edited snapshot", () => file.click(), "add"), file);
 }
 
 async function conflicts() {
@@ -262,51 +305,57 @@ async function openRules() {
 
 // ---------- filing projects by date ----------
 const projectEdits = new Map(); // what you typed, kept until the row is filed
+const filingOf = r => ({ id: r.id, date: r.date, name: r.name, ...projectEdits.get(r.id) });
+async function fileProjects(list) {
+  try {
+    const out = await call("file_projects", { rows: list.map(filingOf) });
+    list.forEach(r => projectEdits.delete(r.id));
+    await finish(out);
+  } catch (e) { say(e.message || "Could not file these"); }
+}
 async function organizePage() {
   const rows = await call("project_dates");
-  const open = rows.filter(r => !r.filed), done = rows.filter(r => r.filed);
-  const value = r => ({ id: r.id, date: r.date, name: r.name, ...projectEdits.get(r.id) });
-  const file = async list => {
-    try {
-      const out = await call("file_projects", { rows: list.map(value) });
-      list.forEach(r => projectEdits.delete(r.id));
-      finish(out);
-    } catch (e) { say(e.message || "Could not file these"); }
-  };
-  const sure = open.filter(r => !r.check && r.date);
-  const field = (r, key, type, label) => h("input", { type, value: value(r)[key], "aria-label": label, spellcheck: "false",
+  const done = rows.filter(r => r.filed), skipped = rows.filter(r => !r.filed && r.skipped);
+  const open = rows.filter(r => !r.filed && !r.skipped);
+  const answer = async (action, ids) => finish(await call("edit", { action, ids }));
+  const field = (r, key, type, label) => h("input", { type, value: filingOf(r)[key], "aria-label": label, spellcheck: "false", onclick: ev => ev.stopPropagation(),
     onchange: ev => projectEdits.set(r.id, { ...projectEdits.get(r.id), [key]: ev.target.value }) });
-  return [reviewTabs(),
+  return [reviewTabs(done.length + skipped.length),
     h("div", { class: "bar" },
-      h("span", { class: "meta wrap" }, rows.length ? `${plural(open.length, "project")} to file, ${done.length.toLocaleString()} filed. Dates are the earliest “created” date of each project’s media. Nothing moves until Apply.` : "No editing projects found. Run the project step on the Index page."),
-      sure.length ? btn(`File the ${sure.length.toLocaleString()} with no warnings`, () => file(sure), "pri") : null),
-    windowed(open.map((r, i) => line(i,
+      h("span", { class: "meta wrap" }, rows.length ? `${plural(open.length, "project")} to file, ${done.length.toLocaleString()} filed. Dates are the earliest “created” date of each project’s media. Nothing moves until Move files.` : "No editing projects found. Run the project step on the Index page."),
+      ),
+    windowed(open.map((r, i) => {
+      const el = line(i,
       h("div", { class: "filing" },
         h("div", { class: "why" }, icon("project"), h("div", {}, r.path,
           h("small", {}, `${r.source === "none" ? "No date found" : `From ${r.source}`} · ${plural(r.media, "media file")}`,
             r.note ? h("span", { class: "warn" }, ` · ${r.note}`) : null))),
-        field(r, "date", "date", "Date"), field(r, "name", "text", "Name"), btn("File", () => file([r])),
-        r.dest ? h("small", { class: "meta to" }, `→ ${r.dest}`) : null))), { "data-list": "organize" }),
-    done.length ? h("details", { class: "obvious" }, h("summary", {}, `${plural(done.length, "project")} filed`),
-      ...done.map(r => h("div", { class: "meta" }, r.path))) : null];
+        field(r, "date", "date", "Date"), field(r, "name", "text", "Name"), btn("File", quiet(() => fileProjects([r]))), btn("Skip", quiet(() => answer("stay", [r.id]))),
+        r.dest ? h("small", { class: "meta to" }, `→ ${r.dest}`) : null));
+      selectable(el, "o" + r.id, { ids: [r.id], size: 0 });
+      return el;
+    }), { "data-list": "organize" }),
+    ...(todoOnly ? [] : [
+      done.length ? h("details", { class: "obvious", open: "" }, h("summary", {}, `${plural(done.length, "project")} filed`),
+        ...done.map(r => h("div", { class: "meta" }, r.path))) : null,
+      skipped.length ? h("details", { class: "obvious", open: "" }, h("summary", {}, `${plural(skipped.length, "project")} skipped`),
+        ...skipped.map(r => h("div", { class: "bar" }, h("span", { class: "meta" }, r.path), btn("Decide again", () => answer("unstay", [r.id]))))) : null])];
 }
 
 // ---------- leftovers ----------
 const LEFTOVER_TABS = [["new", "New since last scan"], ["folders", "Empty folders"], ["files", "Empty files"], ["twins", "“Copy” twins"]];
 let leftoverTab = "new";
 async function leftoversPage() {
-  const out = await call("leftovers", { part: leftoverTab });
+  const out = await call("leftovers", { part: leftoverTab, todo: todoOnly });
   const fresh = leftoverTab === "new";
-  const markAll = async () => {
-    if (await ask(`Mark all ${plural(out.total, "item")} for Trash? This can be undone.`, { input: false, ok: "Mark them" })) finish(await call("mark_leftovers", { part: leftoverTab }));
-  };
+  const keepAll = async () => finish(await call("mark_leftovers", { part: leftoverTab, keep: true }));
   const summary = fresh
     ? (out.total ? `${plural(out.total, "file")} · ${size(out.bytes)}. You already have ${out.known.toLocaleString()} of them (${size(out.known_bytes)}).` : "Nothing new in the last scan.")
     : out.total ? plural(out.total, "item") + (out.bytes ? ` · ${size(out.bytes)}` : "") : "None.";
-  return [reviewTabs(),
+  return [reviewTabs(out.hidden || 0),
     h("div", { class: "seg" }, ...LEFTOVER_TABS.map(([v, t]) => h("button", { class: v === leftoverTab ? "on" : null, onclick: () => { leftoverTab = v; clearSelection(); show(); } }, t))),
     h("div", { class: "bar" }, h("span", { class: "meta" }, summary + (out.total > out.rows.length ? ` First ${out.rows.length} shown.` : "")),
-      !fresh && out.total ? btn("Mark all for Trash", markAll) : null),
+      !fresh && out.total ? btn("Keep all", keepAll) : null),
     windowed(out.rows.map((r, i) => {
       const el = line(i, h("div", { class: "why" }, icon(leftoverTab === "folders" ? "folder" : typeOf(r.path)),
         h("div", {}, r.path,
@@ -371,7 +420,8 @@ async function folderSets(verify) {
     return h("details", { class: "obvious" }, h("summary", {},
       h("span", { class: "path" }, `Keep ${best.path}, remove ${plural(s.members.length - 1, "copy").replace("copys", "copies")}`),
       h("span", { class: "meta" }, size(s.bytes)),
-      decided ? chip("marked", COLORS.deleted) : btn("Do it", ev => { ev.preventDefault(); keep(best); })), full);
+      decided ? chip("marked", COLORS.deleted) : btn("Do it", ev => { ev.preventDefault(); keep(best); }),
+      decided ? null : btn("Keep all", ev => { ev.preventDefault(); call("keep_set_all", { set: s.id }).then(finish); })), full);
   };
   const list = h("div", {}, ...first.sets.map(card));
   let loaded = first.sets.length;
@@ -396,6 +446,7 @@ async function duplicates() {
   const ask_ = offset => call("duplicates", { offset, todo: todoOnly, under: reviewUnder, filter: criteria("duplicates"), sort: (filters.duplicates || {}).sort });
   const first = await ask_(0);
   const { total, extra } = first;
+  const decidedSets = todoOnly ? (await call("duplicates", { offset: 0, under: reviewUnder, filter: criteria("duplicates") })).total - total : 0;
   const done = async (route, args) => {
     const out = await call(route, args);
     await finish(out);
@@ -420,7 +471,8 @@ async function duplicates() {
         g.left ? null : h("span", { class: "chip", style: `--c:${COLORS.conflict}` }, "every copy is marked"),
         g.verified ? h("span", { class: "chip", style: `--c:${COLORS.verified}` }, "Verified identical (full hash)")
           : h("span", { class: "chip", style: `--c:${COLORS.candidate}` }, "Likely identical (sampled)"),
-        g.verified ? null : btn("Verify full hash", quiet(() => verify({ id: first.id })))),
+        g.verified ? null : btn("Verify full hash", quiet(() => verify({ id: first.id }))),
+        btn("Keep all", quiet(() => done("keep_all", { id: first.id })))),
       ...g.files.map(f => {
         const el = h("div", { class: "copy" + (f.delete ? " gone st-del" : decidedClass(f.mark)) },
           h("span", { class: "path" }, f.path, f.used ? h("span", { class: "chip", style: `--c:${COLORS.verified}` }, "in a project") : null, ...projectChips(tags[f.id]), h("small", { class: "meta born" }, made(f))),
@@ -438,7 +490,8 @@ async function duplicates() {
     return h("details", { class: "obvious" }, h("summary", {},
       h("span", { class: "path" }, `${first.name} · keep ${keeper.path.slice(0, keeper.path.lastIndexOf("/")) || "top level"}, remove ${g.count - 1}`),
       h("span", { class: "meta" }, size(g.extra)),
-      marked ? chip("marked", COLORS.deleted) : btn("Do it", ev => { ev.preventDefault(); done("keep_only", { id: keeper.id }); })), full);
+      marked ? chip("marked", COLORS.deleted) : btn("Do it", ev => { ev.preventDefault(); done("keep_only", { id: keeper.id }); }),
+      marked ? null : btn("Keep all", ev => { ev.preventDefault(); done("keep_all", { id: keeper.id }); })), full);
   };
   // Groups sharing a folder arrive next to each other: put one folder heading around them.
   const blocksOf = (groups, base) => {
@@ -478,7 +531,7 @@ async function duplicates() {
       folder.more ? h("p", { class: "meta" }, `${folder.more} more folders not shown.`) : null,
       ...cards.map(c => c[1]));
   };
-  return [reviewTabs(), h("div", { class: "bar" }, h("h1", {}, "Duplicates"),
+  return [reviewTabs(decidedSets), h("div", { class: "bar" }, h("h1", {}, "Duplicates"),
     h("span", { class: "meta" }, total ? `${total.toLocaleString()} set${total === 1 ? "" : "s"} · ${size(extra)} in extra copies` : todoOnly ? "Nothing left to decide." : filtering("duplicates") ? "No matches." : "No single files to review.")),
   total ? h("div", { class: "bar" }, h("span", { class: "meta" }, "Likely matches were compared by samples, not every byte."),
     btn("Verify all marked for deletion", async () => {
@@ -1304,8 +1357,22 @@ let checked = null, exported = null; // last disk check and export, until the pl
 async function apply() {
   const f = filters.apply ||= {};
   BRANCHES = await call("branches");
-  // Scripts come from a plan, never a branch, so this screen opens the branch's plan.
-  if (BRANCHES.current !== BRANCHES.plan) BRANCHES = await call("branches", { action: "switch", name: BRANCHES.plan });
+  // Files only move from a plan, so a branch is offered for merging first.
+  if (BRANCHES.current !== BRANCHES.plan) {
+    const name = BRANCHES.current, into = BRANCHES.plan;
+    const changes = BRANCHES.branches.find(b => b.name === name)?.changes || 0;
+    return [h("div", { class: "bar" }, h("h1", {}, "Move files")),
+      h("div", { class: "card" }, h("h2", {}, `“${name}” is a branch of “${into}”`),
+        h("p", { class: "meta" }, `Files move from a plan only. This branch has ${plural(changes, "change")}.`),
+        h("div", { class: "bar" },
+          changes ? btn(`Merge into “${into}”`, async () => {
+            const clash = (await call("branches", { action: "merge", name })).result?.conflicts;
+            const count = Array.isArray(clash) ? clash.length : clash || 0;
+            if (count) return say(`${plural(count, "change")} clash with the plan. Sort them out in Manage plans.`);
+            await branch("switch", { name: into });
+          }, "pri") : null,
+          btn(`Go to “${into}” without merging`, () => branch("switch", { name: into }))))];
+  }
   const which = h("select", { "aria-label": "Plan to apply", onchange: async ev => {
     checked = exported = null;
     await branch("switch", { name: ev.target.value });
@@ -1318,9 +1385,10 @@ async function apply() {
   const nothing = !plan_.moves && !plan_.binned && !plan_.recoded;
   const stat_ = (value, label) => h("div", { class: "stat" }, h("strong", {}, value), label);
   const dry = async () => { const out = await call("apply_check"); checked = { key, problems: out.problems }; exported = null; show(); };
-  return [h("div", { class: "bar" }, h("h1", {}, "Apply"), which, h("span", { class: "meta" }, "Only renames. Nothing is deleted or overwritten.")),
+  return [h("div", { class: "bar" }, h("h1", {}, "Move files"), which, h("span", { class: "meta" }, "Only renames. Nothing is deleted or overwritten.")),
     waiting.length ? h("p", { class: "meta" }, `Not included until merged: ${waiting.map(b => `${b.name} (${b.changes})`).join(", ")}`) : null,
     runPanel(plan_),
+    plan_.recoded ? h("div", { class: "bar" }, h("span", { class: "meta" }, "After the move, run the re-encodes."), btn("Re-encode…", () => go("recode"))) : null,
     h("div", { class: "card" }, h("div", { class: "stats left" }, stat_(plan_.moves.toLocaleString(), "Moves"),
       stat_(plan_.binned.toLocaleString(), "To Trash"), plan_.recoded ? stat_(plan_.recoded.toLocaleString(), "To re-encode") : null, stat_(plan_.files.toLocaleString(), "Files"), stat_(size(plan_.size), "Size")),
     h("div", { class: "bar", style: "margin:14px 0 0" }, btn("Dry run", dry, "pri"),

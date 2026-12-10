@@ -36,23 +36,63 @@ function editable(path, id) {
 // Your decision, shown the same way in every list: green yes, red delete, faded no.
 const decidedClass = mark => mark === "1" ? " st-del" : mark === "0" ? " st-ok" : "";
 const keptChip = mark => mark === "0" ? chip("✓ kept", COLORS.verified) : null;
-const reviewTabs = () => h("div", { class: "bar" }, h("div", { class: "seg" }, ...[["moves", "Moves"], ["deletions", "Deletes"], ["duplicates", "Duplicates"], ["leftovers", "Leftovers"], ["projects", "Projects"], ["organize", "File projects"], ["recode", "Re-encode"]]
+const reviewTabs = (hidden = 0) => h("div", { class: "bar" }, h("div", { class: "seg" }, ...[["moves", "Moves"], ["deletions", "Deletes"], ["duplicates", "Duplicates"], ["leftovers", "Leftovers"], ["projects", "Projects"], ["organize", "File projects"], ["recode", "Re-encode"]]
   .map(([v, t]) => h("button", { class: v === view ? "on" : null, onclick: () => go(v) }, t))),
   h("label", { class: "todo" }, h("input", { type: "checkbox", checked: todoOnly ? "" : null, onchange: ev => {
-    todoOnly = ev.target.checked; pref("todo", todoOnly ? "1" : ""); clearSelection(); show();
-  } }), "Undecided only"),
-  h("select", { "aria-label": "Plan or branch you are editing", onchange: async ev => {
-    if (ev.target.value.startsWith("+")) await newLine(ev.target.value); else await branch("switch", { name: ev.target.value });
-    show();
-  } }, ...branchOptions(BRANCHES.current), ...newOptions()),
-  btn("Apply all suggestions", async () => {
-    if (!await ask(`Put every suggested move and delete you have not answered into “${BRANCHES.current}”?`, { input: false, ok: "Apply" })) return;
-    const out = await call("suggest_all");
-    say(out.changes ? `${plural(out.changes, "change")} applied` : "Nothing left to apply", out.change_set);
-    refresh();
-  }));
-let todoOnly = pref("todo") === "1"; // one switch for every Review tab
+    todoOnly = ev.target.checked; pref("todo", todoOnly ? "1" : "0"); clearSelection(); show();
+  } }), todoOnly && hidden > 0 ? `Hide decided (${hidden.toLocaleString()} hidden)` : "Hide decided"),
+  ...(view === "recode" || (view === "leftovers" && leftoverTab === "new") ? [] : [
+    btn("Apply", () => applyPage(false), "pri"), btn("Apply all", () => applyPage(true))]));
+let todoOnly = pref("todo") !== "0"; // one switch for every page; on unless you turn it off
 let reviewUnder = ""; // the folder being looked into, shared by the Review tabs
+
+// Apply: the app's suggestion for what you picked. Apply all: for everything the filters match that you
+// have not answered. Both only change the active version, as one undo step.
+async function applyPage(all) {
+  const picked = all ? [] : [...new Set([...selected.values()].flatMap(i => i.ids || []))];
+  if (!all && !picked.length) return say("Pick items first, or use Apply all.");
+  const version = BRANCHES.current;
+  const confirm_ = text => all ? ask(text, { input: false, ok: "Apply all" }) : true;
+  const left = n => n ? ` ${n.toLocaleString()} left alone: kept, protected, used by a project, or nothing suggested.` : "";
+  const f = filters[view] || {};
+  const done = async out => { clearSelection(); await finish(out); };
+  if (["duplicates", "deletions", "leftovers"].includes(view)) {
+    const args = { page: view, ids: all ? undefined : picked, under: reviewUnder, filter: criteria(view), category: f.category, marked: f.marked, min_score: f.min_score, part: leftoverTab };
+    const found = await call("apply_page", { ...args, dry: true });
+    if (!found.items) return say(`Nothing to apply.${left(found.left)}`);
+    if (!await confirm_(`Mark ${plural(found.files, "file")} (${size(found.bytes)}) for Trash in “${version}”?${left(found.left)}`)) return;
+    return done(await call("apply_page", args));
+  }
+  if (view === "moves") {
+    const ids = all ? (await call("moves", { q: f.q, state: "undecided", reason: f.reason, under: reviewUnder })).ids : picked;
+    if (!ids.length) return say("Nothing to apply.");
+    if (!await confirm_(`Accept ${plural(ids.length, "suggested move")} into “${version}”?`)) return;
+    clearSelection();
+    return act("accept_move", ids);
+  }
+  if (view === "projects") {
+    let ids = picked;
+    if (all) {
+      const out = await call("projects", { filter: criteria("projects"), under: reviewUnder, review: "todo", limit: 500 });
+      const move = out.groups.filter(g => g.files.some(x => x.suggested && x.suggested !== x.planned));
+      ids = move.flatMap(g => g.ids);
+      if (!ids.length) return say("No suggested project moves.");
+      if (!await confirm_(`Accept the suggested move of ${plural(move.length, "project")} into “${version}”?${out.total > 500 ? " Only the first 500 projects are included." : ""}`)) return;
+    }
+    clearSelection();
+    return act("accept_together", ids);
+  }
+  if (view === "organize") {
+    const open = (await call("project_dates")).filter(r => !r.filed && !r.skipped);
+    const chosen = all ? open.filter(r => !r.check && r.date) : open.filter(r => picked.includes(r.id));
+    const held = all ? open.length - chosen.length : 0;
+    const warned = held ? ` ${held.toLocaleString()} left alone: they have a warning or no date.` : "";
+    if (!chosen.length) return say(`Nothing to apply.${warned}`);
+    if (!await confirm_(`File ${plural(chosen.length, "project")} by date in “${version}”?${warned}`)) return;
+    clearSelection();
+    return fileProjects(chosen);
+  }
+}
 
 // Breadcrumbs, then a list of the folders below.
 function folderNav({ folders, more_folders }) {
@@ -77,19 +117,13 @@ const STATE_COLORS = { deleted: COLORS.deleted, pending: COLORS.candidate, appli
 async function moves() {
   const f = filters.moves ||= {};
   const out = await call("moves", { q: f.q, state: todoOnly ? "undecided" : f.state, reason: f.reason, sort: f.sort, under: reviewUnder });
-  // "Accept all" never overturns what you already rejected, moved or marked delete.
-  const open_ = !todoOnly && f.state ? (["pending", "applied", "undecided"].includes(f.state) ? out : { ids: [] })
-    : todoOnly ? out : await call("moves", { q: f.q, state: "undecided", reason: f.reason, under: reviewUnder });
-  const all = async () => {
-    if (await ask(`Accept ${plural(open_.ids.length, "undecided move")}? This can be undone.`, { input: false, ok: "Accept" })) act("accept_move", open_.ids);
-  };
-  return [reviewTabs(), filterBar("moves", redrawReview, { files: false, placeholder: "Search path or destination",
+  const decidedMoves = todoOnly ? (await call("moves", { q: f.q, reason: f.reason, under: reviewUnder })).total - out.total : 0;
+  return [reviewTabs(decidedMoves), filterBar("moves", redrawReview, { files: false, placeholder: "Search path or destination",
     more: [["state", [["", "Any state"], ["undecided", "Not reviewed"], ["applied", "In plan, not reviewed"], ["pending", "Not in plan"], ["accepted", "Accepted"], ["changed", "Moved elsewhere"], ["rejected", "Rejected"], ["deleted", "Marked delete"]]],
       ["reason", [["", "All reasons"], ...out.reasons.map(r => [r, r])]]],
     sorts: [["size", "Largest first"], ["name", "Name"], ["dest", "Destination"]] }),
   folderNav(out),
-  h("div", { class: "bar" }, h("span", { class: "meta" }, `${plural(out.total, "suggestion")}${out.total > out.rows.length ? `, ${out.rows.length} shown` : ""}`),
-    open_.ids.length ? btn(`Accept all ${open_.ids.length.toLocaleString()} undecided`, all, "pri") : null),
+  h("div", { class: "bar" }, h("span", { class: "meta" }, `${plural(out.total, "suggestion")}${out.total > out.rows.length ? `, ${out.rows.length} shown` : ""}`)),
   windowed(out.rows.map((r, i) => {
     const el = line(i, h("div", { class: "why" }, icon(r.dir ? "folder" : typeOf(r.path), STATE_COLORS[r.state]),
       h("div", {}, r.path, h("small", {}, "→ ", editable(r.state === "changed" ? r.planned : r.dest, r.id)),
@@ -113,6 +147,7 @@ let projectLimit = 50;
 async function projects() {
   const f = filters.projects ||= {};
   const out = await call("projects", { filter: criteria("projects"), sort: f.sort || "unused", under: reviewUnder, review: todoOnly ? "todo" : "", limit: projectLimit });
+  const decidedProjects = todoOnly ? (await call("projects", { filter: criteria("projects"), under: reviewUnder, review: "", limit: 1 })).total - out.total : 0;
   let have = out.groups.length;
   // Where the project is and where it should go, with a way to type somewhere else.
   const places = g => {
@@ -153,7 +188,7 @@ async function projects() {
         some(x => x.role === "unused").length ? btn("Select unused", choose(x => x.role === "unused")) : null),
       ...rows, g.count > rows.length ? h("p", { class: "meta" }, `${g.count - rows.length} more. Search to narrow.`) : null);
   };
-  return [reviewTabs(), filterBar("projects", redrawReview, { placeholder: "Project, clip or folder",
+  return [reviewTabs(decidedProjects), filterBar("projects", redrawReview, { placeholder: "Project, clip or folder",
     sorts: [["unused", "Most unused"], ["split", "Split first"], ["size", "Largest"], ["name", "Name"]] }),
   folderNav(out),
   h("p", { class: "meta" }, `${plural(out.total, "project")} · ${out.todo} not reviewed${out.total > out.groups.length ? ` · ${out.groups.length} shown` : ""}`),
@@ -198,6 +233,31 @@ async function recodeQueue() {
   return [reviewTabs(), await spacePanel(), queuePanel(),
     h("div", { class: "bar" }, h("div", { class: "seg" }, ...[["", `All (${total.toLocaleString()})`], ...Object.entries(names).map(([k, t]) => [k, `${t} (${first.by[k][0].toLocaleString()})`])]
       .map(([k, t]) => h("button", { class: recodeProfile === k ? "on" : null, onclick: () => { recodeProfile = k; clearSelection(); show(); } }, t))),
-      h("span", { class: "meta" }, total ? `${size(bytes)} waiting. Apply moves them to the re-encode folder first.` : "Nothing marked. Select audio or video in Files and choose Re-encode…")),
+      h("span", { class: "meta" }, total ? `${size(bytes)} waiting. Move files puts them in the re-encode folder first.` : "Nothing marked. Select audio or video in Files and choose Re-encode…")),
     windowed(first.rows.map(rowOf), { "data-list": "recode", more })];
+}
+
+// ---------- step 4: every change the version would make to the disk ----------
+const reviewFind = { q: "", kind: "" };
+async function reviewPage() {
+  const out = await call("review", reviewFind);
+  const putBack = async paths => { clearSelection(); await finish(await call("put_back", { paths })); };
+  const kinds = [["", "All"], ["move", "Moves"], ["trash", "To Trash"], ["recode", "Re-encode"]];
+  return [h("div", { class: "bar" }, h("h1", {}, "Review"), h("span", { class: "meta" }, `${plural(out.total, "change")} in “${out.version}”. Nothing has moved yet.`)),
+    h("div", { class: "bar" }, h("div", { class: "seg" }, ...kinds.map(([k, t]) => h("button", { class: reviewFind.kind === k ? "on" : null, onclick: () => { reviewFind.kind = k; clearSelection(); show(); } }, t))),
+      h("input", { type: "search", placeholder: "Search path", "aria-label": "Search changes", value: reviewFind.q, onchange: ev => { reviewFind.q = ev.target.value; clearSelection(); show(); } }),
+      btn("Put back picked", () => {
+        const paths = [...selected.values()].map(i => i.path);
+        if (paths.length) putBack(paths); else say("Pick changes first.");
+      }),
+      out.total ? btn("Move files…", () => go("apply"), "pri") : null),
+    out.matching > out.sample.length ? h("p", { class: "meta" }, `First ${out.sample.length.toLocaleString()} of ${out.matching.toLocaleString()} shown. Search to narrow.`) : null,
+    windowed(out.sample.map((m, i) => {
+      const { from, to, trash, recode } = m;
+      const el = line(i, h("div", { class: "why" }, icon(m.dir ? "folder" : typeOf(from), trash ? COLORS.deleted : COLORS.moved),
+        h("div", {}, from, h("small", {}, "→ ", to), h("small", { class: "meta" }, [trash ? "To Trash" : recode ? "Waits to be re-encoded" : "Move", m.dir ? plural(m.files, "file") : null, size(m.bytes)].filter(Boolean).join(" · ")))),
+        btn("Put back", quiet(() => putBack([from]))));
+      selectable(el, "v" + from, { ids: [], path: from, size: m.bytes });
+      return el;
+    }), { "data-list": "review" })];
 }

@@ -315,7 +315,7 @@ impl Model<'_> {
     }
 
     /// What you decided in the open plan, as node -> value, for the fields named.
-    fn mine(&self, fields: &[&str]) -> Result<HashMap<i64, String>> {
+    pub(crate) fn mine(&self, fields: &[&str]) -> Result<HashMap<i64, String>> {
         Ok(self
             .rows(self.open_line()?)?
             .into_iter()
@@ -325,7 +325,7 @@ impl Model<'_> {
     }
 
     /// The value on an item or the nearest folder above that has one.
-    fn nearest(&self, said: &HashMap<i64, String>, node: i64) -> Result<Option<String>> {
+    pub(crate) fn nearest(&self, said: &HashMap<i64, String>, node: i64) -> Result<Option<String>> {
         let mut at = Some(node);
         while let Some(id) = at {
             if let Some(v) = said.get(&id) {
