@@ -64,7 +64,15 @@ async function sidebar() {
       head.setAttribute("aria-expanded", String(!now));
       pref("shut-" + key, now ? "1" : "");
     } }, h("b", {}, String(n)), h("span", {}, title), h("small", {}, note), h("i", {}, "›"));
-    box.append(head, h("div", { class: "drop-body" }, h("div", {}, ...kids)));
+    // each run of items between tags is one pill when the sidebar is narrow
+    const parts = [];
+    let pill = null;
+    for (const kid of kids) {
+      if (kid.classList.contains("tag")) { parts.push(kid); pill = null; continue; }
+      if (!pill) parts.push(pill = h("div", { class: "railpill" }));
+      pill.append(kid);
+    }
+    box.append(head, h("div", { class: "drop-body" }, h("div", {}, ...parts)));
     return box;
   };
   if (busy) {

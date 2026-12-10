@@ -257,6 +257,14 @@ svg.flow text.cap{fill:var(--mute)}
 .app.no-side .drop-body{grid-template-rows:1fr;visibility:visible}
 /* in the icon rail the stages are yellow and the items white */
 .app.no-side .nav .ic{color:#fff!important}
+/* one pill per stage, number included, with a line between its sections */
+.app.no-side .phase{width:42px;margin:8px auto 0;padding:3px;border:1px solid rgba(255,255,255,.12);border-radius:999px;background:rgba(255,255,255,.05)}
+.app.no-side .phead-nav{width:34px;height:34px;padding:0;border-radius:50%}
+.app.no-side .drop-body>div{padding-left:0}
+.app.no-side .railpill~.railpill{position:relative;margin-top:7px}
+.app.no-side .railpill~.railpill::before{content:"";position:absolute;top:-4px;left:6px;right:6px;border-top:1px solid rgba(255,255,255,.18)}
+.app.no-side .railpill .nav{width:34px;height:32px;padding:0}
+.app.no-side .railpill .nav:hover{translate:none}
 .app.no-side .drop-body>div{padding-left:0}
 .trail{display:flex;align-items:center;gap:6px}
 .upbtn{border:1px solid var(--line);background:rgba(255,255,255,.05);color:var(--text);font:600 12px var(--sans);padding:1px 11px;border-radius:999px;cursor:pointer;white-space:nowrap;transition:background .2s,opacity .2s}
