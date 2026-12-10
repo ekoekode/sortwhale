@@ -399,6 +399,8 @@ function buildPane(side) {
   p.svg = s("svg"); p.shapes = new Map(); p.drawn = null;
   p.title = h("h1"); p.crumbs = h("div", { class: "crumbs" }); p.list = h("div", { class: "list", "data-list": side, role: "listbox", "aria-multiselectable": "true" });
   p.list.onclick = ev => { if (ev.target === p.list) clearSelection(); };
+  // dropping on the empty part of a plan's list moves into the folder it is showing
+  if (kindOf(side) === "planned" && !readOnly(side)) dropTarget(p.list, items => moveInto(p.path)(items));
   p.stats = STATS.map(() => h("strong"));
   const stats = view === "both" ? [0] : [0, 1, 2, 3, 4];
   const chartBox = p.chartBox = h("div", { class: "chart" }); chartBox.append(p.svg);

@@ -222,7 +222,7 @@ fn this_year() -> i64 {
 
 /// A folder named like an event: "2019-04-21 Launch" or "180805_Wedding".
 /// Returns (year, "yyyy-mm-dd", the rest of the name).
-fn event_date(name: &[u8]) -> Option<(i64, String, Vec<u8>)> {
+pub(crate) fn event_date(name: &[u8]) -> Option<(i64, String, Vec<u8>)> {
     let number = |at: usize, len: usize| -> Option<i64> {
         let digits = name.get(at..at + len)?;
         digits.iter().all(u8::is_ascii_digit).then(|| digits.iter().fold(0, |n, d| n * 10 + i64::from(d - b'0')))

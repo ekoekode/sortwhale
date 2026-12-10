@@ -10,7 +10,7 @@ async function branch(action, extra = {}) {
   toolbar();
   return out.result;
 }
-const OTHER = { moves, projects, deletions, changes, conflicts, pile, duplicates, leftovers: leftoversPage, recode: recodeQueue, diff, apply, index: indexPage, setup: setupPage, agent: agentPage };
+const OTHER = { moves, projects, deletions, changes, conflicts, pile, duplicates, leftovers: leftoversPage, organize: organizePage, recode: recodeQueue, diff, apply, index: indexPage, setup: setupPage, agent: agentPage };
 
 let beforeDiff = "both"; // where Sunburst or Treemap returns to from Diff
 function toolbar() {
@@ -107,6 +107,7 @@ async function sidebar() {
       item("candidates", "Deletes", view === "deletions", () => go("deletions"), String(root.flags.candidate || "")),
       nav("duplicates", "Duplicates", root.flags.duplicate),
       item("project", "Projects", view === "projects", () => go("projects")),
+      item("calendar", "File projects", view === "organize", () => go("organize")),
       item("file", "Leftovers", view === "leftovers", () => go("leftovers")),
       item("video", "Re-encode", view === "recode", () => go("recode"), String(recodeCount || "")),
       h("span", { class: "tag" }, "Agents"),

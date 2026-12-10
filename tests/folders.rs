@@ -420,3 +420,43 @@ fn one_choice_covers_the_other_contained_folders() {
     m.like_apply(change).unwrap();
     assert!(s.marked("dump/d2") && s.marked("dump/d3") && !s.marked("lib/d2x"));
 }
+
+#[test]
+fn projects_are_filed_by_their_oldest_media() {
+    let s = site("organize", &[
+        ("dump/My Launch/edit.prproj", "not really a project"), ("dump/My Launch/a.mov", "clip-one"), ("dump/My Launch/b.mov", "clip-two-longer"),
+        ("dump/My Launch/music/stock.wav", "old stock track"),
+        ("2019-02-02 Gala/cut.prproj", "another"), ("2019-02-02 Gala/g.mov", "gala-footage-1"),
+    ]);
+    let at = |file: &str, day: u64| {
+        let f = fs::File::options().write(true).open(s.root.join(file)).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(day * 86_400 + 43_200)).unwrap();
+    };
+    at("dump/My Launch/a.mov", 18_000); // 2019-04-14
+    at("dump/My Launch/b.mov", 18_005);
+    at("dump/My Launch/music/stock.wav", 12_000); // years older, and not part of the job's date
+    at("2019-02-02 Gala/g.mov", 18_500);
+    s.index();
+    let m = s.model();
+    let rows = m.project_dates().unwrap();
+    let row = |path: &str| rows.as_array().unwrap().iter().find(|r| r["path"] == path).unwrap_or_else(|| panic!("{rows}")).clone();
+    let launch = row("dump/My Launch");
+    // where the system lets a file's created date follow an older modified date, it is the source
+    assert_eq!(launch["date"], "2019-04-14", "{launch}");
+    assert_eq!(launch["media"], 2, "{launch}");
+    assert_eq!(launch["dest"].as_str().unwrap().split_once('/').unwrap().1, "Projects/2019/2019-04-14_My-Launch", "{launch}");
+    let gala = row("2019-02-02 Gala");
+    assert!(gala["check"] == true && gala["note"].as_str().unwrap().contains("folder name says 2019-02-02"), "{gala}");
+    assert_eq!(gala["name"], "Gala");
+
+    assert!(m.file_projects(&serde_json::json!([{ "id": launch["id"], "date": "2019-13-01", "name": "x" }])).is_err());
+    m.file_projects(&serde_json::json!([{ "id": launch["id"], "date": "2019-04-14", "name": "My Launch" },
+        { "id": gala["id"], "date": "2019-04-14", "name": "My Launch" }])).unwrap();
+    let after = s.model().project_dates().unwrap();
+    let paths: Vec<&str> = after.as_array().unwrap().iter().filter(|r| r["filed"] == true).map(|r| r["path"].as_str().unwrap()).collect();
+    assert_eq!(paths.len(), 2, "{after}");
+    assert!(paths.iter().any(|p| p.ends_with("2019-04-14_My-Launch_2")), "{paths:?}");
+    let plan = sortwhale::executor::operations(&s.model()).unwrap();
+    assert!(plan.0.iter().any(|m| m.src == b"dump/My Launch" && m.dir), "{plan:?}");
+    assert!(s.root.join("dump/My Launch/a.mov").exists(), "only planned");
+}

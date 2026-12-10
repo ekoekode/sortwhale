@@ -26,6 +26,20 @@ function pick(el, ev = {}) {
   }
   cursor = key;
   mark();
+  // a moment later, so a double-click lands on the same row
+  setTimeout(() => { if (!dragging) reveal(el); }, 220);
+}
+// Scroll what you picked out from behind the selection bar, which floats over the bottom.
+function reveal(el) {
+  const bar = $("actions");
+  if (!el.isConnected || el instanceof SVGElement || !bar.classList.contains("up")) return;
+  let box = el.parentElement;
+  while (box && !(box.scrollHeight > box.clientHeight && /auto|scroll/.test(getComputedStyle(box).overflowY))) box = box.parentElement;
+  if (!box) return;
+  const row = el.getBoundingClientRect(), seen = box.getBoundingClientRect();
+  const barTop = bar.parentElement.getBoundingClientRect().bottom - 10 - bar.offsetHeight;
+  const hidden = row.bottom - (Math.min(seen.bottom, barTop) - 8);
+  if (hidden > 0) box.scrollBy({ top: hidden, behavior: "smooth" });
 }
 // Anything selectable: lists, trees and charts share this.
 function selectable(el, key, item) {
@@ -323,9 +337,10 @@ function chartDrag(el, side, e) {
 }
 function dropTarget(el, drop) {
   el.dropItems = drop;
-  el.ondragover = ev => { if (dragging) { ev.preventDefault(); el.classList.add("drop"); } };
+  // the nearest target takes it: a folder row inside a list must not also drop into the list
+  el.ondragover = ev => { if (dragging) { ev.preventDefault(); ev.stopPropagation(); el.classList.add("drop"); } };
   el.ondragleave = () => el.classList.remove("drop");
-  el.ondrop = ev => { ev.preventDefault(); el.classList.remove("drop"); if (dragging) drop(dragging); };
+  el.ondrop = ev => { ev.preventDefault(); ev.stopPropagation(); el.classList.remove("drop"); if (dragging) drop(dragging); };
 }
 const moveInto = folder => items => edit("move", { into: folder }, items);
 

@@ -19,7 +19,7 @@ struct View {
 }
 
 /// Routes whose answers take real work and only change when the data does.
-const CACHED: [&str; 12] = ["protected", "spare", "folder_sets", "duplicates", "folders", "years", "moves", "deletions", "projects", "media_summary", "recode_list", "list"];
+const CACHED: [&str; 13] = ["project_dates", "protected", "spare", "folder_sets", "duplicates", "folders", "years", "moves", "deletions", "projects", "media_summary", "recode_list", "list"];
 const CACHE_ENTRIES: usize = 64;
 
 /// Answers shared by every connection that reads. Each is filed under the database's change
@@ -247,6 +247,7 @@ fn answer(model: &Model, route: &str, a: &Value) -> Result<Value> {
             out
         }
         "protected" => model.protected_list()?,
+        "project_dates" => model.project_dates()?,
         "keeper_rules" => model.keeper_rules()?,
         "rules_preview" => model.preview_rules(&a["rules"])?,
         "like_preview" => model.like_preview(number(&a["id"]).ok_or("No such change")?)?,

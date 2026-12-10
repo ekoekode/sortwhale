@@ -113,6 +113,7 @@ svg .hub:hover+.up{opacity:1}
 .row:nth-child(even){background:rgba(255,255,255,.025)}
 .row:hover{background:rgba(255,255,255,.07);border-color:rgba(246,196,83,.4)}
 .row.sel{background:linear-gradient(135deg,rgba(246,196,83,.42),rgba(246,196,83,.22));border-color:var(--aqua);box-shadow:0 8px 28px rgba(246,196,83,.3)}
+.list.drop{outline:1px dashed var(--teal);outline-offset:-4px;border-radius:12px}
 .row.drop,.crumbs button.drop,.nav.drop{border-color:var(--teal);animation:pulse .9s ease-in-out infinite}
 @keyframes pulse{50%{box-shadow:0 0 26px rgba(246,196,83,.7)}}
 .name{display:flex;align-items:center;gap:9px;min-width:0;overflow-wrap:anywhere;font-weight:500}
@@ -163,6 +164,15 @@ select option{background:var(--card)}
 .likebar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}
 .likebar span{flex:1;min-width:200px}
 .only{padding:4px 0 8px 14px;overflow-wrap:anywhere}
+.filing{display:flex;flex-wrap:wrap;gap:6px 8px;align-items:center;width:100%}
+.filing .why{flex:1 1 100%}
+.filing input{width:auto;min-width:0}
+.filing input[type=text]{flex:1 1 140px}
+.filing .btn{width:auto;flex:none}
+.filing .to{flex:1 1 100%;overflow-wrap:anywhere}
+[data-list=organize] .line{display:block}
+.warn{color:var(--aqua2)}
+.bar .meta.wrap{white-space:normal;flex:1 1 240px}
 .obvious{margin-bottom:8px}
 .obvious>summary{display:flex;align-items:center;gap:10px;padding:8px 12px;border:1px solid var(--line);border-radius:12px;cursor:pointer;list-style:none}
 .obvious>summary::-webkit-details-marker{display:none}

@@ -17,6 +17,7 @@ pub mod db;
 pub mod groups;
 pub mod guard;
 pub mod leftovers;
+pub mod organize;
 pub mod lines;
 pub mod plan;
 pub mod reencode;

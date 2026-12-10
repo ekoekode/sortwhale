@@ -52,7 +52,7 @@ pub fn is_footage(ext: &str) -> bool {
     FOOTAGE.contains(&ext)
 }
 
-fn is_media(ext: &str) -> bool {
+pub(crate) fn is_media(ext: &str) -> bool {
     is_footage(ext) || PICTURES.contains(&ext) || ext == ".heic"
 }
 

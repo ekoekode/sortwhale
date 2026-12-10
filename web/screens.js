@@ -260,6 +260,37 @@ async function openRules() {
   d.showModal();
 }
 
+// ---------- filing projects by date ----------
+const projectEdits = new Map(); // what you typed, kept until the row is filed
+async function organizePage() {
+  const rows = await call("project_dates");
+  const open = rows.filter(r => !r.filed), done = rows.filter(r => r.filed);
+  const value = r => ({ id: r.id, date: r.date, name: r.name, ...projectEdits.get(r.id) });
+  const file = async list => {
+    try {
+      const out = await call("file_projects", { rows: list.map(value) });
+      list.forEach(r => projectEdits.delete(r.id));
+      finish(out);
+    } catch (e) { say(e.message || "Could not file these"); }
+  };
+  const sure = open.filter(r => !r.check && r.date);
+  const field = (r, key, type, label) => h("input", { type, value: value(r)[key], "aria-label": label, spellcheck: "false",
+    onchange: ev => projectEdits.set(r.id, { ...projectEdits.get(r.id), [key]: ev.target.value }) });
+  return [reviewTabs(),
+    h("div", { class: "bar" },
+      h("span", { class: "meta wrap" }, rows.length ? `${plural(open.length, "project")} to file, ${done.length.toLocaleString()} filed. Dates are the earliest “created” date of each project’s media. Nothing moves until Apply.` : "No editing projects found. Run the project step on the Index page."),
+      sure.length ? btn(`File the ${sure.length.toLocaleString()} with no warnings`, () => file(sure), "pri") : null),
+    windowed(open.map((r, i) => line(i,
+      h("div", { class: "filing" },
+        h("div", { class: "why" }, icon("project"), h("div", {}, r.path,
+          h("small", {}, `${r.source === "none" ? "No date found" : `From ${r.source}`} · ${plural(r.media, "media file")}`,
+            r.note ? h("span", { class: "warn" }, ` · ${r.note}`) : null))),
+        field(r, "date", "date", "Date"), field(r, "name", "text", "Name"), btn("File", () => file([r])),
+        r.dest ? h("small", { class: "meta to" }, `→ ${r.dest}`) : null))), { "data-list": "organize" }),
+    done.length ? h("details", { class: "obvious" }, h("summary", {}, `${plural(done.length, "project")} filed`),
+      ...done.map(r => h("div", { class: "meta" }, r.path))) : null];
+}
+
 // ---------- leftovers ----------
 const LEFTOVER_TABS = [["new", "New since last scan"], ["folders", "Empty folders"], ["files", "Empty files"], ["twins", "“Copy” twins"]];
 let leftoverTab = "new";
