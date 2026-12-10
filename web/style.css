@@ -476,8 +476,8 @@ svg.livemap text{fill:var(--text);font:500 12px var(--sans);pointer-events:none}
 .hero .btn .ic{width:15px;height:15px;color:currentColor}
 .hero .path{display:flex;align-items:center;gap:6px}
 .hero .path .ic{width:15px;height:15px;color:var(--mute)}
-.phases{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin-bottom:12px}
-.phases .phase{display:flex;flex-direction:column;gap:8px;text-align:left;padding:12px 14px;border-radius:14px;border:1px solid var(--line);background:rgba(37,37,41,.7);color:var(--text);font:inherit;cursor:pointer;transition:transform .25s var(--ease),border-color .2s,background .2s}
+.phases{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;margin-bottom:12px;container-type:inline-size}
+.phases .phase{display:flex;flex-direction:column;gap:3px;text-align:left;padding:8px 10px;border-radius:14px;border:1px solid var(--line);background:rgba(37,37,41,.7);color:var(--text);font:inherit;cursor:pointer;transition:transform .25s var(--ease),border-color .2s,background .2s}
 .phases .phase:hover{transform:translateY(-2px);background:rgba(50,50,56,.8)}
 .phases .phase.sel{border-color:var(--aqua);background:color-mix(in srgb,var(--aqua) 12%,#202024)}
 .ptop{display:flex;align-items:center;gap:8px}
@@ -491,6 +491,10 @@ svg.livemap text{fill:var(--text);font:500 12px var(--sans);pointer-events:none}
 .phases .phase.outdated .pline,.phase.partial .pline{color:var(--aqua2)}
 .phases .phase.failed .pline,.phase.interrupted .pline{color:#ff7a6b}
 .phases .phase.off{opacity:.6}
+.phases .ptop{gap:6px}.phases .ptop b{font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.phases .pline{white-space:nowrap;overflow:hidden}
+@container (max-width:840px){.phases .ptop .ic{display:none}}
+@media (max-width:640px){.phases{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .pline .ic{width:14px;height:14px;animation:spin 1.2s linear infinite}
 @keyframes spin{to{rotate:360deg}}
 .sw{position:relative;flex:none;width:32px;height:18px;border-radius:99px;background:rgba(255,255,255,.14);transition:background .2s;cursor:pointer}

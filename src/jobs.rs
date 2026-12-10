@@ -172,6 +172,40 @@ fn save_folders(con: &Connection, sorted: &str, deleted: &str, recode: &str) -> 
     Ok(())
 }
 
+/// What each step found, for the cards on the Index page.
+fn totals(con: &Connection) -> Result<Value> {
+    let one = |sql: &str| -> Result<(i64, i64)> { Ok(con.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))?) };
+    let (folders, _) = one("SELECT COUNT(*), 0 FROM nodes WHERE kind='dir' AND present=1 AND path<>CAST('' AS BLOB)")?;
+    // each set keeps one copy; hard links share their space, so they are one copy
+    let (sets, extra, freed): (i64, i64, i64) = con.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(c-1),0), COALESCE(SUM((c-1)*size),0) FROM
+           (SELECT size, COUNT(DISTINCT dev||':'||inode) c FROM nodes
+            WHERE present=1 AND sample_hash IS NOT NULL GROUP BY sample_hash HAVING c>1)",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let (review, review_bytes) = one(
+        "SELECT COUNT(*), COALESCE(SUM(size),0) FROM nodes WHERE kind='file' AND present=1
+         AND id IN (SELECT node_id FROM candidates)",
+    )?;
+    let (folder_sets, _) = one("SELECT COUNT(*), 0 FROM folder_sets WHERE kind<>'media'")?;
+    let read: bool = con.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media'")?.exists([])?;
+    let seconds: f64 = if read {
+        con.query_row(
+            "SELECT COALESCE(SUM(m.duration),0.0) FROM media m JOIN nodes n ON n.id=m.node_id AND n.present=1",
+            [],
+            |r| r.get(0),
+        )?
+    } else {
+        0.0
+    };
+    let (files, bytes) = one("SELECT COUNT(*), COALESCE(SUM(size),0) FROM nodes WHERE kind='file' AND present=1")?;
+    let (projects, _) = one("SELECT COUNT(*), 0 FROM projects")?;
+    let (skipped, _) = one("SELECT COUNT(*), 0 FROM issues WHERE scan_id=(SELECT MAX(id) FROM scans)")?;
+    Ok(json!({ "files": files, "size": bytes, "projects": projects, "skipped": skipped, "folders": folders, "sets": sets, "extra": extra, "freed": freed, "review": review,
+        "review_bytes": review_bytes, "folder_sets": folder_sets, "seconds": seconds }))
+}
+
 fn stats(con: &Connection) -> Result<Value> {
     let (files, size): (i64, i64) = con.query_row(
         "SELECT COUNT(*),COALESCE(SUM(size),0) FROM nodes WHERE kind='file' AND present=1",
@@ -202,7 +236,7 @@ fn stats(con: &Connection) -> Result<Value> {
     while let Some(r) = rows.next()? {
         found.insert(r.get(0)?, r.get::<_, i64>(1)?.into());
     }
-    Ok(json!({ "projects": found, "files": files, "size": size, "finished": last.map(|l| l.1),
+    Ok(json!({ "projects": found, "totals": totals(con)?, "files": files, "size": size, "finished": last.map(|l| l.1),
         "unfinished": open.is_some(), "issue_count": issue_count, "issues": issues }))
 }
 
@@ -374,7 +408,7 @@ impl Job {
             .unwrap_or(0.0);
         *self.shared.state() = json!({ "stage": 0, "label": "Starting", "done": 0, "total": 0, "files": 0,
             "folders": 0, "path": "", "started": db::now() - spent, "since": db::now(), "expected": before,
-            "plan": run, "tasks": tasks::list(&con)? });
+            "plan": run, "tasks": tasks::list(&con)?, "totals": totals(&con)? });
         let (shared, db_path, mode) = (self.shared.clone(), self.db_path.clone(), mode.to_string());
         self.thread = Some(std::thread::spawn(move || {
             load::background();
@@ -512,6 +546,9 @@ fn step<T>(shared: &Shared, con: &Connection, id: &str, count: impl FnOnce(&Conn
     let out = match run() {
         Ok(out) => {
             tasks::finish(con, id, count(con)?)?;
+            // the cards of finished steps can be opened while the rest runs
+            let found = totals(con)?;
+            shared.state()["totals"] = found;
             Ok(out)
         }
         Err(e) => {

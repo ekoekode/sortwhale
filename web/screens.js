@@ -721,9 +721,11 @@ function phaseOf(state, key) {
   const status = worst || (all === "mixed" ? "partial" : all);
   const off = tasks.every(t => t.enabled === false);
   const n = id => tasks.find(t => t.id === id)?.count ?? 0;
-  const line = { folders: () => `${plural(n("scan"), "file")}`, duplicates: () => `${n("samples").toLocaleString()} compared`, media: () => `${n("media").toLocaleString()} read`,
-    suggestions: () => `${n("candidates").toLocaleString()} to review · ${plural(n("moves"), "move")}`, view: () => "Plan 1 ready" }[key]();
-  return { key, tasks, status: off ? "off" : status, off, line: status === "done" ? line : STATE_TEXT[off ? "off" : status] };
+  const t = state.running ? state.job.totals : state.stats?.totals;
+  const num = v => (v || 0).toLocaleString();
+  const line = { folders: () => plural(t ? t.files : n("scan"), "file"), duplicates: () => t ? (t.sets ? `${size(t.freed)} to free` : "No duplicates") : `${num(n("samples"))} compared`,
+    media: () => `${num(n("media"))} read`, suggestions: () => `${num(t ? t.review : n("candidates"))} to review`, view: () => "Plan 1 ready" }[key]();
+  return { key, tasks, status: off ? "off" : status, off, line: status === "done" && !off ? line : STATE_TEXT[off ? "off" : status] };
 }
 
 function switchEl(on, disabled, change) {
@@ -735,9 +737,28 @@ function switchEl(on, disabled, change) {
 
 // The card's numbers belong to the step that is running: reading folders counts what it finds,
 // comparing counts what it has checked and the likely copies, media counts files read.
+function stageNumbers(state) {
+  if (!openPhase) return null;
+  const p = phaseOf(state, openPhase), t = state.running ? state.job.totals : state.stats?.totals;
+  if (p.status !== "done" || !t) return null;
+  const n = v => (v || 0).toLocaleString();
+  const count = id => p.tasks.find(x => x.id === id)?.count ?? 0;
+  const big = (bytes, caption, stats) => { const [num, unit] = bigSize(bytes); return { num, unit, caption, stats }; };
+  // two figures beside the big one, so the card stays one row; times are on the task rows below
+  return {
+    folders: () => big(t.size, "indexed", [["file", n(t.files), "files"], t.skipped ? ["conflicts", n(t.skipped), "skipped"] : ["folder", n(t.folders), "folders"]]),
+    duplicates: () => big(t.freed, "can be freed", [["duplicates", n(t.extra), "extra copies"], ["folder", n(t.sets), "sets"]]),
+    media: () => ({ num: n(count("media")), unit: "", caption: "media files read", stats: [["video", duration(t.seconds), "of audio and video"]] }),
+    suggestions: () => big(t.review_bytes, "to review", [["candidates", n(t.review), "files"], ["folder", n(t.folder_sets), "folder matches"]]),
+    view: () => null,
+  }[openPhase]();
+}
+
 function heroNumbers(state) {
   const job = state.job || {}, st = state.stats || {};
   const n = v => (v || 0).toLocaleString();
+  const picked = stageNumbers(state);
+  if (picked) return picked;
   if (!state.running) {
     const [num, unit] = bigSize(st.size || 0);
     return { num, unit, caption: "in the index", stats: [["file", n(st.files), "files"]] };
@@ -763,7 +784,7 @@ function indexHero(state) {
   const unfinished = st.unfinished || cut;
   const shown = heroNumbers(state);
   const act = (route, args) => async () => { await call(route, args); await watch(); show(); };
-  const stage = running ? `Step ${Math.min(job.stage || 1, 5)} of 5 · ${job.label}` : cut ? "Stopped part way" : st.finished ? "Indexed" : st.unfinished ? "Paused part way" : "Not indexed yet";
+  const stage = running ? `Step ${Math.min(job.stage || 1, 5)} of 5 · ${job.label}` : cut ? "Stopped part way" : st.finished ? `Indexed ${new Date(st.finished * 1000).toLocaleDateString()}` : st.unfinished ? "Paused part way" : "Not indexed yet";
   const buttons = running ? [ibtn("pause", "Pause", act("index_stop"), "pri")] : [
     // carry on with what is not done, without reading finished tasks again
     unfinished ? ibtn("apply", "Resume", cut ? act("index_run", { tasks: state.tasks.filter(t => t.status !== "done" && t.enabled).map(t => t.id) }) : act("index_start", { mode: "update" }), "pri") : null,
@@ -783,8 +804,7 @@ function indexHero(state) {
     h("div", { class: "herorow" },
       h("div", { class: "big" }, h("span", { class: "num", id: "bignum" }, shown.num), h("span", { class: "unit", id: "bigunit" }, shown.unit), h("small", { id: "bigcap" }, shown.caption)),
       h("div", { class: "hstats" },
-        ...shown.stats.map(([art, value, label], i) => h("div", { class: "hstat" }, icon(art), h("div", {}, h("b", { id: `hs-${i}` }, value), h("small", {}, label)))),
-        !running && st.finished ? h("div", { class: "hstat" }, icon("clock"), h("div", {}, h("b", {}, new Date(st.finished * 1000).toLocaleDateString()), h("small", {}, "last indexed"))) : null),
+        ...shown.stats.map(([art, value, label], i) => h("div", { class: "hstat" }, icon(art), h("div", {}, h("b", { id: `hs-${i}` }, value), h("small", {}, label))))),
       h("div", { class: "acts" }, ...buttons.filter(Boolean))),
     running ? h("div", { class: "meter" + (total ? "" : " wait") }, h("i", { id: "hero-meter", style: total ? `width:${100 * share}%` : "" })) : null,
     running ? h("div", { class: "meta", id: "hero-line" }, [total ? `${Math.floor(100 * share)}% of this step` : null,
@@ -798,7 +818,12 @@ function phaseRow(state) {
   const locked = !!state.running;
   return h("div", { class: "phases", id: "phases" }, ...PHASES.map(([key, name, ic]) => {
     const p = phaseOf(state, key);
-    return h("button", { class: `phase ${p.status}${openPhase === key ? " sel" : ""}`, onclick: () => { openPhase = key; pinned = true; phaseSig = ""; paintIndex(state); }, "aria-pressed": String(openPhase === key) },
+    return h("button", { class: `phase ${p.status}${openPhase === key ? " sel" : ""}`, onclick: () => {
+      openPhase = key;
+      // picking the step that is running goes back to following the work
+      pinned = phaseOf(state, key).status !== "running";
+      phaseSig = ""; paintIndex(state);
+    }, "aria-pressed": String(openPhase === key) },
       h("span", { class: "ptop" }, icon(ic), h("b", {}, name),
         switchEl(!p.off, locked, async on => { await call("index_enable", { phase: key, enabled: on }); phaseSig = ""; await watch(); show(); })),
       h("span", { class: "pline" }, p.status === "running" ? icon("index") : null, p.line));
