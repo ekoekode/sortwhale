@@ -43,7 +43,7 @@ function toolbar() {
         toolbar();
         for (const sd of shownSides()) drawChart(sd, panes[sd].folder);
       }),
-      depth] : []), ...(browsing || view === "home" ? [viewButton()] : []), ...(view === "home" ? [toolsButton()] : []), fold("insp", "ⓘ", "Show or hide the inspector ( ] )")));
+      depth] : []), ...(browsing || view === "home" ? [viewButton()] : []), fold("insp", "ⓘ", "Show or hide the inspector ( ] )")));
 }
 const appBox = () => document.querySelector(".app");
 function collapse(which) {
@@ -153,7 +153,7 @@ async function show() {
   if (!YEARS.length && !busy && view !== "index" && view !== "setup" && view !== "agent") { YEARS = await call("years"); MEDIA = await call("media_summary"); forgetBars(); }
   const typingIn = document.activeElement?.closest(".filters") && document.activeElement;
   // Compare is one of the tools, so the tabs stay above it
-  const tabs = view === "both" || view === "diff" ? toolTabs("compare", await duplicatedTotal().catch(() => null)) : null;
+  const tabs = view === "both" || view === "diff" ? toolTabs("compare") : null;
   if (mine !== turn) return;
   if (view in OTHER) {
     const nodes = await OTHER[view]();
@@ -215,7 +215,8 @@ document.querySelector(".logo").onclick = async () => {
   await sidebar();
   say(show_ ? "All tools shown" : "All tools hidden");
 };
-dropTarget($("pile"), items => edit("delete", {}, items));
+// From the Files windows, Trash goes the same way as Delete there, which also removes folders you made.
+dropTarget($("pile"), items => items.every(i => i.from) ? arrange("deleted", "", items) : edit("delete", {}, items));
 let resizing;
 addEventListener("resize", () => { clearTimeout(resizing); resizing = setTimeout(() => { for (const sd of shownSides()) if (panes[sd].folder) drawChart(sd, panes[sd].folder); }, 150); });
 // The row the keyboard acts from, or the middle of the screen.

@@ -193,11 +193,15 @@ async function conflicts() {
 // ---------- delete pile: marked items in their original folders ----------
 const opened = new Map(); // folder path -> open or closed, kept across redraws
 
+// Laid out like the Files page: a heading, then one flat table to the edges.
+const pileHead = note => h("header", { class: "homehead" }, h("div", {}, h("h2", {}, "Trash"), h("small", { class: "meta" }, note)));
+const pileCols = (...names) => h("div", { class: "pilecols" }, ...names.map(n => h("span", {}, n)));
+
 async function pile() {
   const bar = filterBar("pile", show, { sorts: [["size", "Largest first"], ["name", "Name"], ["newest", "Newest first"]] });
   if (filtering("pile")) {
     const out = await call("pile", { filter: criteria("pile"), sort: filters.pile.sort });
-    return [h("div", { class: "bar" }, h("h1", {}, "Trash"), h("span", { class: "meta" }, `${plural(out.total, "match").replace("matchs", "matches")}`)), bar,
+    return [pileHead(`${plural(out.total, "match").replace("matchs", "matches")}`), bar, pileCols("Name", "Size", ""),
       windowed(out.rows.map(r => {
         const el = h("div", { class: "copy" }, h("span", { class: "path" }, r.path, h("small", { class: "meta born" }, made(r))), h("span", { class: "meta" }, size(r.size)),
           btn("Keep", async ev => { ev.stopPropagation(); await finish(await call("edit", { action: "keep", ids: [r.id] })); }));
@@ -224,10 +228,10 @@ async function pile() {
         art = next;
         kids.replaceChildren(...(on ? await branch(await call("pile", { path: c.path })) : []));
       };
-      const head = h("div", { class: "leaf" + (c.dir ? " dir" : ""), style: `animation-delay:${Math.min(i, 14) * 25}ms` },
+      const head = h("div", { class: "leaf" + (c.dir ? " dir" : ""), title: c.dir ? c.path : `${c.path}\n${made(c)}`, style: `animation-delay:${Math.min(i, 14) * 25}ms` },
         arrow, h("span", { class: "name" }, art, c.name),
-        h("span", { class: "meta" }, c.dir ? `${c.count} file${c.count === 1 ? "" : "s"}` : made(c)),
         h("span", { class: "meta size" }, size(c.size)),
+        h("span", { class: "meta size" }, c.dir ? c.count.toLocaleString() : ""),
         h("button", { class: "btn", onclick: ev => { ev.stopPropagation(); restore(c); }, ondblclick: ev => ev.stopPropagation() }, "Keep"));
       selectable(head, "p" + c.path, c.dir ? { pile: c.path, size: c.size } : { ids: [c.id], at: c.path, size: c.size });
       if (c.dir) {
@@ -241,9 +245,9 @@ async function pile() {
     if (folder.hidden) nodes.push(h("p", { class: "meta" }, `${folder.hidden.toLocaleString()} more not shown.`));
     return nodes;
   };
-  return [h("div", { class: "bar" }, h("h1", {}, "Trash"),
-    h("span", { class: "meta" }, root.count ? `${root.count.toLocaleString()} file${root.count === 1 ? "" : "s"} · ${size(root.size)} · nothing moved yet` : "Empty")), bar,
-  h("div", { class: "tree", "data-list": "pile" }, ...await branch(root))];
+  return [pileHead(root.count ? `${root.count.toLocaleString()} file${root.count === 1 ? "" : "s"} · ${size(root.size)} · nothing moved yet` : "Empty"), bar,
+    pileCols("Name", "Size", "Files", ""),
+    h("div", { class: "tree", "data-list": "pile" }, ...await branch(root))];
 }
 
 // ---------- duplicates ----------
@@ -1165,7 +1169,7 @@ async function agentPage() {
         btn("Turn off", () => guard("disable", "Turn agent access off? The key is deleted.", "agent_disable"))) : null);
 
   const can = h("div", { class: "agentcan" },
-    list("It can", "yes", "Read every name, size and date, private items included", "Suggest changes on a branch you approve"),
+    list("It can", "yes", "Read every file’s name, size and date", "Suggest changes on a branch you approve"),
     list("It can’t", "no", "Open, preview or download files", "Move, rename or delete anything", "Change your decisions"));
 
   const setup = !on ? null : h("div", { class: "card" }, h("h2", {}, "Set up on your Mac"),

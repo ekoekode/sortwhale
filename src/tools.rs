@@ -155,11 +155,15 @@ impl Model<'_> {
             )?;
             last = q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         }
+        let matched = self.matching(a)?;
         let mut staying = self.con.prepare("SELECT SUM(NOT e.dele)=1 FROM nodes n JOIN eff e ON e.id=n.id WHERE n.sample_hash=?1 AND n.present=1")?;
         let mut asked: HashMap<String, bool> = HashMap::new();
         let (mut rows, mut hidden) = (Vec::new(), 0);
         for id in self.tool_ids(tool, under, a)? {
             let (path, digest, gone): (Vec<u8>, Option<String>, bool) = one.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            if matched.as_ref().is_some_and(|m| !m.has(id, &path)) {
+                continue;
+            }
             let mut state = if gone { "remove" } else if self.nearest(&mine, id)?.is_some() { "keep" } else { "" };
             // the one copy left after the others were removed is settled too
             if let (true, Some(d)) = (state.is_empty(), digest) {
@@ -189,16 +193,84 @@ impl Model<'_> {
             "folder" => rows.sort_by(|x, y| x.1.cmp(&y.1)),
             _ => {}
         }
+        self.in_order(a, &mut rows, |r| (r.0, r.1.clone()))?;
         Ok((rows, hidden))
     }
 
+    /// For each folder, how many files and bytes in it a tool is about. One pass over the files
+    /// in table order; the answer is kept until something changes.
+    fn tool_hits(&self, tool: &str, a: &Value) -> Result<HashMap<Vec<u8>, (i64, i64)>> {
+        let mut ids: HashSet<i64> = HashSet::new();
+        let mut folders: HashSet<Vec<u8>> = HashSet::new(); // everything in these counts
+        match tool {
+            "duplicates" => ids.extend(self.tool_ids("duplicates", b"", &json!({}))?),
+            "clean" => {
+                ids.extend(self.tool_ids("junk", b"", &json!({}))?);
+                for part in ["folders", "files", "twins"] {
+                    let (open, answered) = self.leftover_ids(part)?;
+                    ids.extend(open);
+                    ids.extend(answered);
+                }
+            }
+            "organize" => {
+                let mut q = self.con.prepare("SELECT n.id,n.path,n.kind='dir' FROM proposals p JOIN nodes n ON n.id=p.node_id AND n.present=1")?;
+                let mut rows = q.query([])?;
+                while let Some(r) = rows.next()? {
+                    if r.get(2)? {
+                        folders.insert(r.get(1)?);
+                    } else {
+                        ids.insert(r.get(0)?);
+                    }
+                }
+            }
+            "projects" => {
+                // those still waiting to be filed
+                let found = self.tool_projects(&json!({}))?;
+                for row in found["rows"].as_array().into_iter().flatten() {
+                    if !flag(&row["sorted"]) && !flag(&row["skipped"]) {
+                        folders.insert(raw(row["was"].as_str().unwrap_or("")));
+                    }
+                }
+            }
+            "media" => ids.extend(self.media_found(b"", &json!({}))?.into_iter().filter(|m| !crate::reencode::is_raw(&m.path)).map(|m| m.id)),
+            _ => return Err("Unknown tool".into()),
+        }
+        let matched = self.matching(a)?;
+        let mut out: HashMap<Vec<u8>, (i64, i64)> = HashMap::new();
+        if ids.is_empty() && folders.is_empty() {
+            return Ok(out);
+        }
+        let above = |path: &[u8]| path.iter().enumerate().filter(|(_, &c)| c == b'/').map(|(i, _)| i).collect::<Vec<_>>();
+        let mut q = self.con.prepare("SELECT id,path,COALESCE(size,0) FROM nodes NOT INDEXED WHERE present=1 AND kind='file'")?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let (id, path, size): (i64, Vec<u8>, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            let cuts = above(&path);
+            let hit = ids.contains(&id)
+                || (!folders.is_empty() && (folders.contains(&path) || cuts.iter().any(|&i| folders.contains(&path[..i]))));
+            if !hit || matched.as_ref().is_some_and(|m| !m.file(id)) {
+                continue;
+            }
+            for end in std::iter::once(0).chain(cuts) {
+                match out.get_mut(&path[..end]) {
+                    Some(total) => *total = (total.0 + 1, total.1 + size),
+                    None => {
+                        out.insert(path[..end].to_vec(), (1, size));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// The left side of the Tools page: folders under `at`, `depth` levels down, each with how
-    /// much of it the tool is about. Reads only the saved folder totals, never the files.
+    /// much of it the tool is about. Duplicates are read from the saved folder totals.
     pub fn tool_tree(&self, a: &Value) -> Result<Value> {
         self.refresh()?;
-        if text(a, "tool") != "duplicates" {
-            return Err("Unknown tool".into());
-        }
+        let hits = match text(a, "tool") {
+            "duplicates" if !a["filter"].is_object() => None, // from the saved totals
+            tool => Some(self.tool_hits(tool, a)?),
+        };
         let at = raw(text(a, "at"));
         let depth = number(&a["depth"]).unwrap_or(2).clamp(1, 6) as usize;
         const COLUMNS: &str = "id,path,name,n,size,duplicate,dupsize";
@@ -214,19 +286,24 @@ impl Model<'_> {
             .con
             .prepare(&format!("SELECT {COLUMNS} FROM vd WHERE parent=?1 AND n>0 ORDER BY size DESC LIMIT ?2"))?;
         // every folder directly here is listed; deeper, only what is big enough to be seen
-        fn node(kids: &mut rusqlite::Statement, read: &dyn Fn(&rusqlite::Row) -> rusqlite::Result<Row>, r: &Row, level: usize, depth: usize, seen: i64) -> Result<Value> {
-            let (id, path, leaf, n, size, hit, hitsize) = r;
+        type Hits = Option<HashMap<Vec<u8>, (i64, i64)>>;
+        fn node(kids: &mut rusqlite::Statement, read: &dyn Fn(&rusqlite::Row) -> rusqlite::Result<Row>, hits: &Hits, r: &Row, level: usize, depth: usize, seen: i64) -> Result<Value> {
+            let (id, path, leaf, n, size, saved, savedsize) = r;
+            let (hit, hitsize) = match hits {
+                Some(found) => found.get(path).copied().unwrap_or_default(),
+                None => (*saved, *savedsize),
+            };
             let mut children = Vec::new();
             if level < depth && (level == 0 || *size >= seen) {
                 let found: Vec<Row> = kids.query_map(rusqlite::params![id, if level == 0 { 1000 } else { 60 }], read)?.collect::<rusqlite::Result<_>>()?;
                 for child in &found {
-                    children.push(node(kids, read, child, level + 1, depth, seen)?);
+                    children.push(node(kids, read, hits, child, level + 1, depth, seen)?);
                 }
             }
             Ok(json!({ "name": name(leaf), "path": name(path), "kind": "dir", "count": n, "size": size, "hit": hit,
                 "hitsize": hitsize, "ids": [], "children": children }))
         }
-        node(&mut kids, &read, &top, 0, depth, top.4 / 300)
+        node(&mut kids, &read, &hits, &top, 0, depth, top.4 / 300)
     }
 
     /// Does `under` name a folder small enough to read on its own? ("" never is.)
@@ -424,7 +501,11 @@ impl Model<'_> {
     fn media_rows(&self, under: &[u8], a: &Value) -> Result<(Vec<(Media, bool)>, usize)> {
         let mine = self.mine(&["delete"])?;
         let (mut out, mut hidden) = (Vec::new(), 0);
+        let matched = self.matching(a)?;
         for m in self.media_found(under, a)? {
+            if matched.as_ref().is_some_and(|x| !x.file(m.id)) {
+                continue;
+            }
             let decided = m.gone || m.profile.is_some() || self.nearest(&mine, m.id)?.is_some();
             if wanted(a, &m.path, decided) {
                 out.push((m, decided));
@@ -432,6 +513,7 @@ impl Model<'_> {
                 hidden += 1;
             }
         }
+        self.in_order(a, &mut out, |r| (r.0.id, r.0.path.clone()))?;
         Ok((out, hidden))
     }
 
@@ -492,6 +574,7 @@ impl Model<'_> {
         let under = raw(text(a, "under"));
         let (low, high) = if under.is_empty() { (vec![0], vec![0xff]) } else { below(&under) };
         let mine = self.mine(&["dest", "nomove", "delete"])?;
+        let matched = self.matching(a)?;
         let mut q = self.con.prepare(
             "SELECT n.id,n.path,p.dest,p.reason,e.vpath,COALESCE(e.size,0),n.kind='dir' FROM proposals p
              JOIN nodes n ON n.id=p.node_id AND n.present=1 JOIN eff e ON e.id=n.id
@@ -501,6 +584,9 @@ impl Model<'_> {
         let (mut found, mut ids, mut hidden) = (Vec::new(), Vec::new(), 0);
         while let Some(r) = rows.next()? {
             let (id, path, dest, reason, now): (i64, Vec<u8>, Vec<u8>, Option<String>, Vec<u8>) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+            if matched.as_ref().is_some_and(|m| !m.has(id, &path)) {
+                continue;
+            }
             let state = if now == dest { "keep" } else if self.nearest(&mine, id)?.is_some() { "remove" } else { "" };
             if !wanted(a, &path, !state.is_empty()) {
                 hidden += usize::from(wanted(a, &path, false));
@@ -511,6 +597,7 @@ impl Model<'_> {
             }
             found.push(json!({ "id": id, "path": name(&path), "to": name(&dest), "note": reason, "size": r.get::<_, i64>(5)?, "dir": r.get::<_, bool>(6)?, "state": state }));
         }
+        self.in_order(a, &mut found, |r| (r["id"].as_i64().unwrap_or(0), raw(r["path"].as_str().unwrap_or(""))))?;
         let (total, offset) = (found.len(), page(a, found.len()));
         let rows: Vec<Value> = found.into_iter().skip(offset).take(PAGE).collect();
         Ok(json!({ "rows": rows, "open": ids, "total": total, "offset": offset, "page": PAGE, "hidden": hidden }))
@@ -524,9 +611,12 @@ impl Model<'_> {
         let mut real = self.con.prepare("SELECT path FROM nodes WHERE id=?1")?;
         let sorted = crate::db::folders(self.con)?.0;
         let (mut rows, base) = (Vec::new(), if under.is_empty() { Vec::new() } else { below(&under).0 });
+        let matched = self.matching(a)?;
         for mut row in all.as_array().cloned().unwrap_or_default() {
             let path: Vec<u8> = real.query_row([row["id"].as_i64()], |r| r.get(0))?;
-            if !under.is_empty() && path != under && !path.starts_with(&base) {
+            if (!under.is_empty() && path != under && !path.starts_with(&base))
+                || matched.as_ref().is_some_and(|m| !m.has(row["id"].as_i64().unwrap_or(0), &path))
+            {
                 continue;
             }
             let now = raw(row["path"].as_str().unwrap_or(""));
@@ -534,6 +624,7 @@ impl Model<'_> {
             row["was"] = json!(name(&path));
             rows.push(row);
         }
+        self.in_order(a, &mut rows, |r| (r["id"].as_i64().unwrap_or(0), raw(r["was"].as_str().unwrap_or(""))))?;
         let folders: Vec<String> = self.sorted_folders(&sorted, &projects)?.iter().map(|f| name(f)).collect();
         Ok(json!({ "rows": rows, "sorted": name(&sorted), "folders": folders }))
     }

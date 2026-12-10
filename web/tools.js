@@ -1,23 +1,39 @@
 "use strict";
 // ---------- the Tools page: one job at a time, a two-tone map of folders on the left ----------
-const TOOL_TABS = [["duplicates", "Duplicates", COLORS.duplicate], ["clean", "Clean up", COLORS.deleted],
-  ["organize", "Organize", COLORS.moved], ["media", "Media", COLORS.recode], ["compare", "Compare", COLORS.unreviewed]];
-// where the map is, the folder picked on it, and how the share is measured
-const toolsAt = { at: "", picked: null, tree: null, everything: false };
-// past this, listing every duplicate takes long enough to ask first
+// Each tab: its colour, the word for what the map colours in, and the lists on its right side.
+const TOOL_TABS = [
+  { key: "duplicates", label: "Duplicates", colour: COLORS.duplicate, word: "Duplicated", lists: [["duplicates", "Duplicates"]] },
+  { key: "clean", label: "Clean up", colour: COLORS.deleted, word: "Removable", lists: [["junk", "Junk files"], ["leftovers", "Leftovers"]] },
+  { key: "projects", label: "Projects", colour: COLORS.verified, word: "To file", lists: [["projects", "File by date"], ["regen", "Project cleanup"]] },
+  { key: "organize", label: "Organize", colour: COLORS.moved, word: "To move", lists: [["moves", "Suggested moves"]] },
+  { key: "media", label: "Media", colour: COLORS.recode, word: "Media", lists: [["media", "Media"]], by: "space" },
+  { key: "compare", label: "Compare", colour: COLORS.unreviewed },
+];
+// the tab open, where its map is, the folder picked on it, and which of its lists is shown
+const toolsAt = { tool: "duplicates", at: "", picked: null, tree: null, everything: false, list: {} };
+// past this, listing everything takes long enough to ask first
 const MANY = 20000;
+const tab = () => TOOL_TABS.find(t => t.key === toolsAt.tool);
+const listShown = () => toolsAt.list[toolsAt.tool] || tab().lists[0][0];
+
+function openTool(key) {
+  if (key === "compare") return go("both");
+  Object.assign(toolsAt, { tool: key, picked: null, everything: false });
+  restart();
+  sfClose();
+  litPicks.clear();
+  mediaPicked.clear();
+  view === "tools" ? show() : go("tools");
+}
 
 function toolTabs(on, total) {
-  return h("div", { class: "toolstabs", role: "tablist" }, ...TOOL_TABS.map(([key, label, colour]) => {
-    const built = key === "duplicates" || key === "compare";
-    return h("button", { class: key === on ? "on" : null, style: `--c:${colour}`, role: "tab", "aria-selected": String(key === on),
-      disabled: built ? null : "", title: built ? null : "Not built yet", onclick: () => key !== on && go(key === "compare" ? "both" : "tools") },
-      h("i", {}), h("span", {}, label), key === "duplicates" && total != null ? h("b", {}, size(total)) : null);
-  }));
+  return h("div", { class: "toolstabs", role: "tablist" }, ...TOOL_TABS.map(({ key, label, colour }) =>
+    h("button", { class: key === on ? "on" : null, style: `--c:${colour}`, role: "tab", "aria-selected": String(key === on),
+      onclick: () => key !== on && openTool(key) },
+      h("i", {}), h("span", {}, label), key === on && total != null ? h("b", {}, size(total)) : null)));
 }
-const duplicatedTotal = async () => (await call("tool_tree", { tool: "duplicates", at: "", depth: 1 })).hitsize;
 
-const byFiles = () => pref("toolsby") !== "space";
+const byFiles = () => (pref("toolsby_" + toolsAt.tool) || tab().by) !== "space";
 const shareOf = e => byFiles() ? (e.count ? e.hit / e.count : 0) : (e.size ? e.hitsize / e.size : 0);
 const shareSaid = e => byFiles() ? `${e.hit.toLocaleString()} of ${e.count.toLocaleString()}` : `${size(e.hitsize)} of ${size(e.size)}`;
 const findFolder = (node, path) => {
@@ -71,7 +87,7 @@ function toolsChart(tree, kind) {
       if (share > 0 && !holds) {
         const fill = flat ? s("rect", { class: "fill", rx: 3, x: g[0], y: g[1] + g[3] * (1 - share), width: Math.max(0, g[2]), height: Math.max(0, g[3] * share) })
           : s("path", { class: "fill", d: arc([g[0], g[1], g[2], g[2] + (g[3] - g[2]) * share]) });
-        fill.style.fill = COLORS.duplicate;
+        fill.style.fill = tab().colour;
         svg.append(fill);
       }
       if (flat && g[2] > 52 && g[3] > 20) {
@@ -80,10 +96,11 @@ function toolsChart(tree, kind) {
         svg.append(label);
       }
       tipFor(shape, e, tree);
-      shape.onpointermove = (move => ev => { move(ev); $("tip").textContent = `${e.name}\nDuplicated: ${shareSaid(e)}`; })(shape.onpointermove);
+      shape.onpointermove = (move => ev => { move(ev); $("tip").textContent = `${e.name}\n${tab().word}: ${shareSaid(e)}`; })(shape.onpointermove);
       if (e.small) continue;
       shape.dataset.folder = e.path;
       shape.classList.toggle("on", toolsAt.picked === e.path);
+      shape.classList.toggle("lit", isLit("source", e.path));
       shape.onclick = () => chooseFolder(e);
       shape.ondblclick = () => openFolder(e.path);
     }
@@ -114,43 +131,52 @@ async function toolsLeft(tree) {
   const parts = tree.path.split("/").filter(Boolean);
   const weigh = e => byFiles() ? e.hit : e.hitsize;
   const rows = tree.children.filter(e => !only || e.hit).sort((a, b) => weigh(b) - weigh(a));
-  return h("section", { class: "toolsleft", style: `--c:${COLORS.duplicate}` },
+  return h("section", { class: "toolsleft", style: `--c:${tab().colour}` },
     h("div", { class: "homebar" },
       h("div", { class: "seg" }, ...[["files", "Files"], ["space", "Space"]].map(([v, t]) =>
-        h("button", { class: (v === "files") === byFiles() ? "on" : null, onclick: () => keep("toolsby", v) }, t))),
-      h("span", { class: "key" }, h("i", {}), "Duplicated"),
+        h("button", { class: (v === "files") === byFiles() ? "on" : null, onclick: () => keep("toolsby_" + toolsAt.tool, v) }, t))),
+      h("span", { class: "key" }, h("i", {}), tab().word),
       h("div", { class: "seg" }, ...["sunburst", "treemap"].map(v => chartButton(v, v === kind, () => keep("toolschart", v))))),
     toolsChart(tree, kind),
     h("div", { class: "homebar" },
       h("div", { class: "crumbs" }, h("button", { onclick: () => openFolder("") }, "All folders"),
         ...parts.map((p, i) => h("button", { onclick: () => openFolder(parts.slice(0, i + 1).join("/")) }, p))),
-      h("label", { class: "todo" }, h("input", { type: "checkbox", checked: only ? "" : null, onchange: ev => keep("toolsonly", ev.target.checked ? "1" : "0") }), "Only duplicated")),
+      h("label", { class: "todo" }, h("input", { type: "checkbox", checked: only ? "" : null, onchange: ev => keep("toolsonly", ev.target.checked ? "1" : "0") }), "Only these")),
     h("div", { class: "toolsrows" }, ...rows.map(folderRow),
-      rows.length ? null : h("p", { class: "meta" }, tree.children.length ? "Nothing duplicated here." : "No folders inside this one.")));
+      rows.length ? null : h("p", { class: "meta" }, tree.children.length ? "Nothing for this tool here." : "No folders inside this one.")));
 }
 
 // The right side: the same decisions as the Files page tool, headed by the folder they are about.
 function toolsSide(bar, list) {
   const scope = findFolder(toolsAt.tree, home.scope) || toolsAt.tree;
-  const acts = h("div", { class: "acts" }, ...bar.querySelectorAll(".toolbar_ button"));
+  const acts = h("div", { class: "acts" }, ...bar.querySelectorAll(".toolbar_ select, .toolbar_ button"));
+  const lists = tab().lists.length < 2 ? null : h("div", { class: "homebar" }, h("div", { class: "seg" }, ...tab().lists.map(([key, label]) =>
+    h("button", { class: key === listShown() ? "on" : null, onclick: () => {
+      toolsAt.list[toolsAt.tool] = home.tool = key;
+      restart();
+      sfClose();
+      litPicks.clear();
+      show();
+    } }, label))));
   return h("section", { class: "homepane toolpane" },
     h("header", { class: "homehead" }, h("div", { class: "headrow" },
-      h("div", {}, h("h2", {}, scope.name || "All folders"), h("small", { class: "meta" }, `Duplicated: ${plural(scope.hit, "file")} · ${size(scope.hitsize)}`)), acts)),
-    bar, list);
+      h("div", {}, h("h2", {}, scope.name || "All folders"), h("small", { class: "meta" }, `${tab().word}: ${plural(scope.hit, "file")} · ${size(scope.hitsize)}`)), acts)),
+    lists, bar, list);
 }
 
 async function toolsDecisions() {
   const scope = findFolder(toolsAt.tree, home.scope) || toolsAt.tree;
   if (!home.scope && scope.hit > MANY && !toolsAt.everything) {
     return toolsSide(h("div", {}), h("div", { class: "homelist" },
-      h("p", { class: "meta" }, "Pick a folder on the left to see its duplicates."),
-      btn("List every folder's duplicates", () => { toolsAt.everything = true; redrawTool(); }, "small")));
+      h("p", { class: "meta" }, "Pick a folder on the left to see what is in it."),
+      btn("List everything anyway", () => { toolsAt.everything = true; redrawTool(); }, "small")));
   }
   return toolWindow(null);
 }
 
 async function toolsPage() {
-  const ask_ = () => call("tool_tree", { tool: "duplicates", at: toolsAt.at, depth: levels });
+  const shared = () => { const f = sfArgs(`tool:${listShown()}`).filter; return f ? { filter: f } : {}; };
+  const ask_ = () => call("tool_tree", { tool: toolsAt.tool, at: toolsAt.at, depth: levels, ...shared() });
   let tree;
   try { tree = await ask_(); } catch (e) {
     if (!toolsAt.at) throw e;
@@ -159,8 +185,8 @@ async function toolsPage() {
   }
   if (toolsAt.picked && !findFolder(tree, toolsAt.picked)) toolsAt.picked = null;
   toolsAt.tree = tree;
-  home.tool = "duplicates";
+  home.tool = listShown();
   home.scope = toolsAt.picked ?? toolsAt.at;
-  const total = toolsAt.at ? await duplicatedTotal() : tree.hitsize;
-  return [toolTabs("duplicates", total), h("div", { class: "toolspage" }, await toolsLeft(tree), await toolsDecisions())];
+  const total = toolsAt.at ? (await call("tool_tree", { tool: toolsAt.tool, at: "", depth: 1, ...shared() })).hitsize : tree.hitsize;
+  return [toolTabs(toolsAt.tool, total), h("div", { class: "toolspage" }, await toolsLeft(tree), await toolsDecisions())];
 }

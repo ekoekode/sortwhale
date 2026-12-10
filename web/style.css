@@ -210,6 +210,9 @@ input.inplace{width:min(520px,100%);padding:1px 8px;border-radius:6px;font-size:
 #actions.up{transform:translate(-50%,0);opacity:1;visibility:visible}
 /* room to scroll the last rows clear of it */
 main:has(#actions.up) :is(.list,.scroll)::after{content:"";display:block;flex:none;height:64px}
+/* a page of windows keeps its size: the room to scroll clear of the bar goes inside each list */
+main:has(#actions.up) .scroll:has(>:is(.home,.toolspage))::after{content:none}
+main:has(#actions.up) .homelist::after{content:"";display:block;flex:none;height:64px}
 #actions>*{flex:none}
 #actions strong{font-size:13px;margin-right:4px}
 #actions .meta{margin-right:10px}
@@ -963,3 +966,64 @@ dialog.treebox .treenew input{flex:1;min-width:0}
 .skiprow>div{min-width:0;overflow-wrap:anywhere}
 .skiprow small{display:block;color:var(--mute)}
 .skiprow>span{flex:none;max-width:45%;color:var(--mute);text-align:right}
+.homerow.went>.name>:not(.chip),.homerow.went>.meta{opacity:.4}
+/* Trash: the same flat table as Files */
+#view[data-view="pile"] .scroll{display:flex;flex-direction:column;flex:1;height:100%;min-height:0;padding:0}
+#view[data-view="pile"] .scroll>*{flex:none;margin:0}
+#view[data-view="pile"] .scroll>:not(.homehead):not(.pilecols):not(.tree):not(.list):not([data-list]){padding:6px 10px;border-top:1px solid var(--line)}
+#view[data-view="pile"] .scroll>[data-list]{flex:1;min-height:0;max-height:none;height:auto;overflow:auto;border:0;border-radius:0;padding:4px}
+.pilecols{display:grid;grid-template-columns:minmax(0,1fr) 78px 58px 62px;gap:10px;padding:4px 15px;border-top:1px solid var(--line);border-bottom:1px solid var(--line);font-size:12px;color:var(--mute)}
+.pilecols span:nth-child(2),.pilecols span:nth-child(3){text-align:right}
+#view[data-view="pile"] .leaf{grid-template-columns:14px minmax(0,1fr) 78px 58px 62px;padding:var(--rowpad) 10px;border-radius:var(--rowradius);font-size:var(--rowfont);line-height:1.35}
+#view[data-view="pile"] .leaf>:nth-child(3){display:block}
+#view[data-view="pile"] .leaf:nth-child(even),#view[data-view="pile"] .tree>div:nth-child(even)>.leaf{background:rgba(255,255,255,.025)}
+#view[data-view="pile"] .leaf.sel{background:rgba(246,196,83,.28)}
+#view[data-view="pile"] .leaf .name{display:flex;align-items:center;gap:8px;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+#view[data-view="pile"] .leaf .ic{width:var(--rowicon);height:var(--rowicon)}
+#view[data-view="pile"] .leaf .btn{padding:0 10px;font-size:11.5px;justify-self:end}
+/* Files: windows in the layout picked under View */
+.home[class*=l-]{overflow:hidden}
+.home.l-2col{grid-template-columns:repeat(2,minmax(0,1fr));grid-template-areas:"a b"}
+.home.l-3col{grid-template-columns:repeat(3,minmax(0,1fr));grid-template-areas:"a b c"}
+.home.l-4col{grid-template-columns:repeat(4,minmax(0,1fr));grid-template-areas:"a b c d"}
+.home.l-2top,.home.l-1top,.home.l-grid{grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:repeat(2,minmax(0,1fr))}
+.home.l-2top{grid-template-areas:"a b" "c c"}
+.home.l-1top{grid-template-areas:"a a" "b c"}
+.home.l-grid{grid-template-areas:"a b" "c d"}
+.home>.homepane,.home>.homepane+.homepane{border-left:1px solid var(--line);border-top:1px solid var(--line);margin:-1px 0 0 -1px;container-type:inline-size}
+.home:not(.l-2col) .homechart{flex:0 1 45%}
+.panetitle{display:inline-flex;align-items:center;position:relative}
+.panetitle::after{content:"▾";position:absolute;right:4px;font-size:12px;pointer-events:none}
+select.panepick{height:24px;max-width:none;margin-left:-4px;padding:0 20px 0 4px!important;border:0;border-radius:6px;background:none;box-shadow:none;color:#f6c453;font:700 17px var(--sans);cursor:pointer;field-sizing:content}
+.panepick option,.panepick optgroup{background:#232327;color:var(--text);font:400 13px var(--sans)}
+@container (max-width:300px){
+  .homecols,.homerow{grid-template-columns:minmax(0,1fr) 62px}
+  .homecols>:nth-child(3),.homerow>:nth-child(3){display:none}
+  .homerow .chip{display:none}
+  .headrow{flex-wrap:wrap;height:auto;row-gap:4px}
+  .toolpane .toolbar_,.narrowbar{flex-wrap:wrap;height:auto;row-gap:4px}
+  .toolpane .toolbar_ .meta{flex-basis:100%}
+  .narrowbar .toolsearch{flex-basis:100%}
+  .homebar{flex-wrap:wrap;height:auto;min-height:36px}
+}
+/* one search, filter and sort */
+.sfbar{display:flex;align-items:center;gap:6px;flex:none;padding:4px 10px;border-top:1px solid var(--line)}
+.sfbar .toolsearch{flex:1;min-width:0;padding:4px 12px;font-size:12px}
+.sfbar .btn{flex:none;white-space:nowrap}
+.sfwin{position:fixed;z-index:60;display:flex;flex-direction:column;width:min(330px,calc(100vw - 8px));max-height:min(560px,calc(100vh - 8px));border:1px solid var(--line);border-radius:14px;background:#232327;box-shadow:0 20px 60px rgba(0,0,0,.6);font-size:12.5px}
+.sfwin header{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 8px 8px 12px;border-bottom:1px solid var(--line);cursor:move;touch-action:none;user-select:none}
+.sfbody{overflow:auto;padding:4px 12px 12px}
+.sfbody h3{margin:10px 0 4px;font:700 11px var(--sans);letter-spacing:.08em;text-transform:uppercase;color:var(--mute)}
+.sfrow{display:flex;align-items:center;gap:6px;padding:2px 0}
+.sfrow>span{flex:0 0 78px;color:var(--mute)}
+.sfrow select,.sfrow input{flex:1;min-width:0;height:28px;padding:0 10px;font-size:12px}
+.sfrow .btn{flex:none}
+@media (max-width:600px){.sfwin{left:0!important;top:auto!important;bottom:0;width:100%;max-height:70vh;border-radius:14px 14px 0 0}}
+@container (max-width:300px){.sfbar{flex-wrap:wrap}.sfbar .toolsearch{flex-basis:100%}}
+/* picked in the tool, and where that is in every window: the same yellow as a selection */
+.toolrow[data-lit]{cursor:pointer;user-select:none}
+.toolrow.picked,.homelist .homerow.lit,.toolsleft .toolsrow.lit{background:linear-gradient(135deg,rgba(246,196,83,.42),rgba(246,196,83,.22))!important}
+.toolrow.picked,.toolsleft .toolsrow.lit{box-shadow:inset 0 0 0 1px var(--gold)}
+.homelist .homerow.lit{border-color:var(--gold)}
+.homelist .homerow.lit.went{opacity:1}
+svg .shape.lit{stroke:var(--gold);stroke-width:3;fill:var(--gold)!important}

@@ -699,6 +699,8 @@ fn the_tools_map_comes_from_saved_folder_totals() {
     std::fs::write(s.base.join("share/other/one.txt"), "the very same words").unwrap();
     std::fs::write(s.base.join("share/other/two.txt"), "alone").unwrap();
     std::fs::write(s.base.join("share/old/three.txt"), "the very same words").unwrap();
+    std::fs::write(s.base.join("share/other/blank.dat"), "").unwrap();
+    std::fs::write(s.base.join("share/other/take.wav"), "not really audio").unwrap();
     s.index();
     let ask = || s.api("tool_tree", json!({ "tool": "duplicates", "at": "", "depth": 3 }));
     let folder = |tree: &Value, path: &str| {
@@ -706,7 +708,16 @@ fn the_tools_map_comes_from_saved_folder_totals() {
     };
     let tree = ask();
     let other = folder(&tree, "other");
-    assert_eq!((other["count"].as_i64(), other["hit"].as_i64(), other["hitsize"].as_i64()), (Some(2), Some(1), Some(19)), "{tree}");
+    assert_eq!((other["count"].as_i64(), other["hit"].as_i64(), other["hitsize"].as_i64()), (Some(4), Some(1), Some(19)), "{tree}");
+    // the other tabs count what their own lists find
+    let hit = |tool: &str| {
+        let tree = s.api("tool_tree", json!({ "tool": tool, "at": "", "depth": 3 }));
+        (folder(&tree, "other")["hit"].as_i64().unwrap(), tree["hit"].as_i64().unwrap())
+    };
+    assert_eq!(hit("media").0, 1);
+    assert!(hit("clean").0 >= 1, "the empty file");
+    hit("organize");
+    hit("projects");
     // an index from before duplicated bytes were counted gets them on the next start, without a re-index
     let con = sortwhale::db::connect(&s.base.join("c.db")).unwrap();
     con.execute("ALTER TABLE vd DROP COLUMN dupsize", []).unwrap();

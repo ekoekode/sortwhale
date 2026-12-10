@@ -3,7 +3,7 @@
 //! Source is the original tree, holding what has not been sorted or deleted. Sorted shows the
 //! planned tree under the sorted folder. A re-encoded file that has been sorted is in Re-encode,
 //! with a ghost in Sorted (the new file) and in Deleted (the original).
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, BTreeSet};
 
 use rusqlite::{params, OptionalExtension, Row};
 use serde_json::{json, Value};
@@ -18,6 +18,8 @@ pub enum Side {
     Sorted,
     Deleted,
     Recode,
+    /// Source with what was already sorted or deleted still in it, for showing only
+    Original,
 }
 
 impl Side {
@@ -44,6 +46,8 @@ struct File {
     size: i64,
     dele: bool,
     rec: Option<String>,
+    modified: f64,
+    created: f64,
 }
 
 struct Folders {
@@ -61,7 +65,8 @@ impl Folders {
         let sorted = inside(&f.vpath, &self.sorted);
         let waiting = f.rec.is_some() && sorted && !f.dele;
         match side {
-            Side::Source => !f.dele && !sorted && ![&self.sorted, &self.bin, &self.recode].iter().any(|d| inside(&f.path, d)),
+            Side::Source => !f.dele && !sorted && self.holds(Side::Original, f),
+            Side::Original => ![&self.sorted, &self.bin, &self.recode].iter().any(|d| inside(&f.path, d)),
             Side::Sorted => !f.dele && sorted,
             Side::Deleted => (f.dele || waiting) && !inside(&f.path, &self.bin),
             Side::Recode => waiting,
@@ -69,10 +74,10 @@ impl Folders {
     }
 }
 
-const COLUMNS: &str = "n.id,n.path,e.vpath,n.size,e.dele,e.rec";
+const COLUMNS: &str = "n.id,n.path,e.vpath,n.size,e.dele,e.rec,COALESCE(n.mtime_ns/1e9,0),COALESCE(n.born,0)";
 
 fn read(r: &Row) -> rusqlite::Result<File> {
-    Ok(File { id: r.get(0)?, path: r.get(1)?, vpath: r.get(2)?, size: r.get(3)?, dele: r.get(4)?, rec: r.get(5)? })
+    Ok(File { id: r.get(0)?, path: r.get(1)?, vpath: r.get(2)?, size: r.get(3)?, dele: r.get(4)?, rec: r.get(5)?, modified: r.get(6)?, created: r.get(7)? })
 }
 
 fn shown(side: Side, f: &File) -> &[u8] {
@@ -97,6 +102,7 @@ struct Branch {
     size: i64,
     count: i64,
     marked: i64,
+    went: i64,
     dir: bool,
     id: i64,
     kids: BTreeMap<Vec<u8>, Branch>,
@@ -115,7 +121,7 @@ impl Branch {
         let children: Vec<Value> = kids.into_iter().take(80).map(|(k, b)| b.json(&join(path, k), k)).collect();
         let dir = self.dir || leaf.is_empty();
         json!({ "name": name(leaf), "path": name(path), "kind": if dir { "dir" } else { "file" }, "size": self.size,
-            "count": self.count, "marked": self.marked, "ids": if dir { vec![] } else { vec![self.id] }, "children": children })
+            "count": self.count, "marked": self.marked, "went": self.went == self.count && self.count > 0, "ids": if dir { vec![] } else { vec![self.id] }, "children": children })
     }
 }
 
@@ -152,6 +158,28 @@ impl Model<'_> {
         let (low, high) = below(at);
         take(&mut self.con.prepare(&format!("{base} AND {column}=?1"))?, &[&at])?;
         take(&mut self.con.prepare(&format!("{base} AND {column}>=?1 AND {column}<?2"))?, &[&low, &high])
+    }
+
+    /// Where files and folders of the index are in each window, to highlight them: their path in
+    /// Source and Deleted, their planned path in Sorted and To encode. A folder moved whole gives
+    /// one path, its new place.
+    pub fn lit(&self, paths: &[Vec<u8>]) -> Result<Value> {
+        self.refresh()?;
+        let places = self.places()?;
+        let mut out: [(&str, Side, BTreeSet<Vec<u8>>); 4] = [("source", Side::Original, BTreeSet::new()),
+            ("sorted", Side::Sorted, BTreeSet::new()), ("recode", Side::Recode, BTreeSet::new()), ("deleted", Side::Deleted, BTreeSet::new())];
+        for at in paths.iter().filter(|p| !p.is_empty()).take(500) {
+            self.files_of(Side::Original, at, &places, &mut |f| {
+                let rest = &f.path[at.len().min(f.path.len())..];
+                for (_, side, found) in out.iter_mut() {
+                    if places.holds(*side, &f) {
+                        let now = shown(*side, &f);
+                        found.insert(now.strip_suffix(rest).unwrap_or(now).to_vec());
+                    }
+                }
+            })?;
+        }
+        Ok(out.iter().map(|(key, _, found)| (key.to_string(), found.iter().take(2000).map(|p| json!(name(p))).collect())).collect::<serde_json::Map<_, _>>().into())
     }
 
     /// New size over old for each profile, where it has been measured.
@@ -262,6 +290,23 @@ impl Model<'_> {
         self.set_meta("buckets", &all.join("\n"))
     }
 
+    /// Forget the kept folders at or inside these planned paths, so they stop being listed.
+    fn drop_buckets(&self, sorted: &[u8], gone: &[Vec<u8>]) -> Result<usize> {
+        if gone.is_empty() {
+            return Ok(0);
+        }
+        let mut all = self.buckets()?;
+        let before = all.len();
+        all.retain(|b| {
+            let path = join(sorted, &raw(b));
+            !gone.iter().any(|g| path == *g || inside(&path, g))
+        });
+        if all.len() < before {
+            self.set_meta("buckets", &all.join("\n"))?;
+        }
+        Ok(before - all.len())
+    }
+
     /// Undo whatever the version does to these original paths.
     pub fn put_back(&self, paths: &[Vec<u8>]) -> Result<Applied> {
         self.refresh()?;
@@ -282,7 +327,7 @@ impl Model<'_> {
             ))?;
             let mut rows = q.query(params![path, low, high])?;
             while let Some(r) = rows.next()? {
-                let (f, dir) = (read(r)?, r.get::<_, bool>(6)?);
+                let (f, dir) = (read(r)?, r.get::<_, bool>(8)?);
                 if dir {
                     edits.extend(["dest", "delete"].iter().filter(|k| has(f.id, k)).map(|k| edit(f.id, k, None)));
                 } else if f.dele || f.vpath != f.path {
@@ -315,7 +360,14 @@ impl Model<'_> {
 
     /// One window of the Files page: the folders and files directly in `at`.
     pub fn side_list(&self, side: &str, at: &str, depth: usize, hide: bool) -> Result<Value> {
+        self.side_list_with(side, at, depth, hide, &Value::Null)
+    }
+
+    /// `side_list`, narrowed by `a.filter` and sorted by `a.order`. Folders show if anything
+    /// inside matches, and the rows and chart count matches only.
+    pub fn side_list_with(&self, side: &str, at: &str, depth: usize, hide: bool, a: &Value) -> Result<Value> {
         self.refresh()?;
+        let matched = self.matching(a)?;
         let side = Side::from(side)?;
         let places = self.places()?;
         let ratios = self.ratios()?;
@@ -340,6 +392,11 @@ impl Model<'_> {
             ghosts: i64,
             marked: i64,
             stays: i64,
+            // already sorted, already deleted
+            went: i64,
+            binned: i64,
+            modified: f64,
+            created: f64,
             id: i64,
             profile: Option<String>,
         }
@@ -349,24 +406,30 @@ impl Model<'_> {
         // what you answered "leave here": hidden from Source, or shown as such
         let (stay_files, stay_dirs) = if side == Side::Source { self.left_here()? } else { Default::default() };
         let mut hidden = 0i64;
-        self.files_of(side, &at, &places, &mut |f| {
+        // with "Hide decided" off, Source also shows what has been sorted or deleted, greyed
+        let source = side == Side::Source;
+        let looked = if source { Side::Original } else { side };
+        self.files_of(looked, &at, &places, &mut |f| {
             let path = shown(side, &f);
-            if path.len() <= skip {
+            if path.len() <= skip || matched.as_ref().is_some_and(|m| !m.file(f.id)) {
                 return;
             }
             let rest = &path[skip..];
             let stays = stay_files.contains(&f.id) || stay_dirs.iter().any(|d| inside(&f.path, d));
-            if stays && hide {
+            let went = source && !places.holds(Side::Source, &f);
+            if (stays || went) && hide {
                 hidden += 1;
                 return;
             }
             let weight = weigh(side, &f).0;
             let mut node = &mut tree;
             node.add(weight, &f);
+            node.went += went as i64;
             let parts: Vec<&[u8]> = rest.split(|&c| c == b'/').collect();
             for (i, part) in parts.iter().enumerate().take(depth) {
                 node = node.kids.entry(part.to_vec()).or_default();
                 node.add(weight, &f);
+                node.went += went as i64;
                 if i + 1 == parts.len() {
                     node.id = f.id;
                 } else {
@@ -378,8 +441,12 @@ impl Model<'_> {
             let (size, unknown) = weigh(side, &f);
             row.dir |= cut.is_some();
             row.stays += stays as i64;
+            row.went += went as i64;
+            row.binned += (went && f.dele) as i64;
             row.files += 1;
             row.size += size;
+            row.modified = row.modified.max(f.modified);
+            row.created = row.created.max(f.created);
             row.unknown |= unknown;
             row.ghosts += ((side == Side::Sorted && f.rec.is_some()) || (side == Side::Deleted && !f.dele)) as i64;
             row.marked += f.rec.is_some() as i64;
@@ -389,7 +456,14 @@ impl Model<'_> {
             }
         })?;
         let mut list: Vec<(Vec<u8>, Row_)> = rows.into_iter().collect();
-        list.sort_by_key(|(_, r)| -r.size);
+        let order = crate::order::keys(a);
+        if order.is_empty() {
+            list.sort_by_key(|(_, r)| -r.size);
+        } else {
+            let facts = |leaf: &[u8], r: &Row_| crate::order::Facts { name: leaf.to_ascii_lowercase(), path: leaf.to_vec(), size: r.size,
+                files: r.files, modified: r.modified, created: r.created, rate: 0 };
+            list.sort_by(|x, y| crate::order::compare(&order, &facts(&x.0, &x.1), &facts(&y.0, &y.1)));
+        }
         let more = list.len().saturating_sub(1000);
         let list: Vec<Value> = list
             .into_iter()
@@ -397,7 +471,8 @@ impl Model<'_> {
             .map(|(leaf, r)| {
                 json!({ "name": name(&leaf), "path": name(&join(&at, &leaf)), "dir": r.dir, "files": r.files, "size": r.size,
                     "unknown": r.unknown, "ghost": r.ghosts == r.files, "stays": r.stays == r.files, "marked": r.marked,
-                    "id": (!r.dir).then_some(r.id), "profile": r.profile })
+                    "id": (!r.dir).then_some(r.id), "profile": r.profile,
+                    "went": (r.went == r.files).then(|| if r.binned == 0 { "sorted" } else if r.binned == r.files { "deleted" } else { "decided" }) })
             })
             .collect();
 
@@ -446,15 +521,23 @@ impl Model<'_> {
         let mut edits: Vec<Edit> = Vec::new();
         let mut returning: Vec<File> = Vec::new();
         let mut count = 0;
+        let mut dropped: Vec<Vec<u8>> = Vec::new(); // folders in Sorted thrown away
         for item in items.as_array().into_iter().flatten() {
             let from = Side::from(item["from"].as_str().unwrap_or(""))?;
             let path = raw(item["path"].as_str().unwrap_or(""));
             if path.is_empty() {
                 return Err("Choose a file or folder".into());
             }
+            if to == "deleted" && from == Side::Sorted && !item["filter"].is_object() {
+                dropped.push(path.clone());
+            }
             let mut files = Vec::new();
             self.files_of(from, &path, &places, &mut |f| files.push(f))?;
             files.retain(|f| !stay_files.contains(&f.id) && !stay_dirs.iter().any(|d| inside(&f.path, d)));
+            let matched = self.matching(item)?; // from a filtered window: only what it showed
+            if let Some(m) = &matched {
+                files.retain(|f| m.file(f.id));
+            }
             if files.is_empty() {
                 continue;
             }
@@ -462,7 +545,9 @@ impl Model<'_> {
             if to == "stay" || to == "open" {
                 let (dir, file) = (node_at(&path)?, files.first().map(|f| f.id));
                 if to == "stay" {
-                    if let Some(id) = dir.or(file) {
+                    if matched.is_some() {
+                        edits.extend(files.iter().map(|f| edit(f.id, "nomove", Some("1"))));
+                    } else if let Some(id) = dir.or(file) {
                         edits.push(edit(id, "nomove", Some("1")));
                     }
                 } else {
@@ -554,7 +639,8 @@ impl Model<'_> {
             _ => "Back to Source",
         };
         let done: Applied = self.apply("user", &format!("{what} ({count})"), &edits)?;
-        Ok(json!({ "changes": done.changes, "locked": done.locked, "change_set": done.change_set }))
+        let removed = self.drop_buckets(&places.sorted, &dropped)?;
+        Ok(json!({ "changes": done.changes, "locked": done.locked, "change_set": done.change_set, "removed": removed }))
     }
 
     /// Back to the original path, no longer deleted. A re-encode mark stays.

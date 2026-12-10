@@ -91,3 +91,88 @@ function filterBar(name, redraw, { sorts = [], more = [], files = true, placehol
     main ? select(...main) : null, sorts.length ? select("sort", sorts) : null, toggle, drawer);
 }
 const forgetBars = () => { for (const k of Object.keys(bars)) delete bars[k]; };
+
+// ---------- one search, filter and sort for the Files page and the tools ----------
+const sf = {}; // by window or tool, so one never carries into another
+const sfOf = key => sf[key] ||= {};
+const SF_KEYS = ["q", "type", "year", "min", "codec", "dmin", "dmax", "bmin", "bmax", "from", "to", "cfrom", "cto", "height"];
+const sfCriteria = key => Object.fromEntries(SF_KEYS.filter(k => sfOf(key)[k]).map(k => [k, sfOf(key)[k]]));
+const sfFiltering = key => Object.keys(sfCriteria(key)).length > 0;
+const sfOrder = key => { const f = sfOf(key); return [[f.sort, f.dir || 1], [f.then, f.thendir || 1]].filter(x => x[0]); };
+const sfArgs = key => ({ ...(sfFiltering(key) ? { filter: sfCriteria(key) } : {}), ...(sfOrder(key).length ? { order: sfOrder(key) } : {}) });
+// filters and sorts that are on; the search box is not counted, it can be seen
+const sfCount = (key, extra) => Object.keys(sfCriteria(key)).filter(k => k !== "q" && k !== "dmax").length + sfOrder(key).length + (extra?.on() || 0);
+const SF_SORTS = { name: "Name", folder: "Folder", size: "Size", files: "File count", modified: "Modified", created: "Created", rate: "Bit rate" };
+
+let sfWin = null;
+const sfClose = () => { sfWin?.remove(); sfWin = null; };
+addEventListener("keydown", ev => { if (ev.key === "Escape" && sfWin) sfClose(); });
+
+// `extra` is what only this page offers: { rows(): nodes, on(): how many are set, clear() }
+function sfBar(key, redraw, options) {
+  const { extra } = options, f = sfOf(key), n = sfCount(key, extra);
+  let typing;
+  const search = h("input", { type: "search", class: "toolsearch", "data-sf": key, placeholder: "Search", "aria-label": `Search ${options.title}`, value: f.q || "", spellcheck: "false" });
+  search.oninput = () => {
+    clearTimeout(typing);
+    typing = setTimeout(async () => {
+      f.q = search.value.trim();
+      await redraw();
+      const next = document.querySelector(`[data-sf="${key}"]`);
+      next?.focus(); next?.setSelectionRange(next.value.length, next.value.length);
+    }, 300);
+  };
+  return h("div", { class: "sfbar" }, search,
+    h("button", { class: "btn small" + (n ? " pri" : ""), "aria-haspopup": "dialog", onclick: () => sfOpen(key, redraw, options) }, n ? `Sort & filter · ${n}` : "Sort & filter"),
+    n || f.q ? btn("Clear", () => { sf[key] = {}; extra?.clear(); sfClose(); redraw(); }, "small") : null);
+}
+
+function sfOpen(key, redraw, options) {
+  const { title, sorts, extra } = options;
+  sfClose();
+  const f = sfOf(key);
+  const set = (k, v) => { sfOf(key)[k] = v; clearSelection(); redraw(); };
+  const select = (k, choices, value = f[k] || "", change = v => set(k, v)) => h("select", { "aria-label": choices[0][1], onchange: ev => change(ev.target.value) },
+    ...choices.map(([v, t]) => h("option", { value: v, selected: String(v) === String(value) ? "" : null }, t)));
+  const row = (label, ...nodes) => h("div", { class: "sfrow" }, h("span", {}, label), ...nodes);
+  const way = k => {
+    const b = h("button", { class: "btn small", "aria-label": "Direction" });
+    const say_ = () => { b.textContent = (sfOf(key)[k] || 1) > 0 ? "↑ Up" : "↓ Down"; };
+    b.onclick = () => { set(k, -(sfOf(key)[k] || 1)); say_(); };
+    say_();
+    return b;
+  };
+  const keys = [["", "None"], ...sorts.map(s => [s, SF_SORTS[s]])];
+  const date = k => h("input", { type: "date", value: f[k] || "", "aria-label": k, onchange: ev => set(k, ev.target.value) });
+  const rate = k => h("input", { type: "number", min: 0, step: 1, placeholder: "Mbps", "aria-label": k, value: f[k] ? f[k] / 1000 : "",
+    onchange: ev => set(k, ev.target.value ? String(Math.round(ev.target.value * 1000)) : "") });
+  const media = !MEDIA.total ? [h("p", { class: "meta" }, "Codec and bit rate appear once Index has read media details.")] : [
+    row("Codec", select("codec", [["", "Any"], ...[...MEDIA.video, ...MEDIA.audio].map(([c]) => [c, c])])),
+    row("Bit depth", select("dmin", [["", "Any"], ...[8, 10, 12, 16, 24, 32].map(d => [String(d), `${d}-bit`])], f.dmin || "", v => { sfOf(key).dmax = v; set("dmin", v); })),
+    row("Resolution", select("height", [["", "Any"], ["720", "720p and up"], ["1080", "1080p and up"], ["1440", "1440p and up"], ["2160", "4K and up"]])),
+    row("Bit rate", rate("bmin"), rate("bmax"))];
+  const head = h("header", {}, h("b", {}, `Sort & filter: ${title}`), h("button", { class: "mi", "aria-label": "Close", onclick: sfClose }, icon("close")));
+  sfWin = h("div", { class: "sfwin", role: "dialog", "aria-label": `Sort and filter: ${title}` }, head,
+    h("div", { class: "sfbody" },
+      h("h3", {}, "Sort"), row("By", select("sort", keys), way("dir")), row("Then", select("then", keys), way("thendir")),
+      h("h3", {}, "What"), row("Type", select("type", TYPE_FILTER)), row("Size", select("min", SIZE_FILTER)),
+      row("Year", select("year", [["", "Any year"], ...YEARS.map(y => [y, y])])),
+      row("Modified", date("from"), date("to")), row("Created", date("cfrom"), date("cto")),
+      h("h3", {}, "Media"), ...media,
+      ...(extra ? [h("h3", {}, "This tool"), ...extra.rows()] : [])));
+  document.body.append(sfWin);
+  // where it was last left, kept on screen
+  const place = (x, y) => {
+    sfWin.style.left = Math.max(4, Math.min(x, innerWidth - sfWin.offsetWidth - 4)) + "px";
+    sfWin.style.top = Math.max(4, Math.min(y, innerHeight - sfWin.offsetHeight - 4)) + "px";
+  };
+  const [x, y] = (pref("sfpos") || "").split(",").map(Number);
+  place(x || innerWidth - 340, y || 80);
+  head.onpointerdown = ev => {
+    if (ev.target.closest("button")) return;
+    const dx = ev.clientX - sfWin.offsetLeft, dy = ev.clientY - sfWin.offsetTop;
+    head.setPointerCapture(ev.pointerId);
+    head.onpointermove = move => place(move.clientX - dx, move.clientY - dy);
+    head.onpointerup = () => { head.onpointermove = null; pref("sfpos", `${sfWin.offsetLeft},${sfWin.offsetTop}`); };
+  };
+}

@@ -12,6 +12,7 @@ pub mod find;
 pub mod folders;
 pub mod jobs;
 pub mod load;
+pub mod order;
 pub mod media;
 pub mod server;
 pub mod writes;

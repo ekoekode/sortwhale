@@ -69,7 +69,7 @@ async function finish(out) {
   await refresh();
   mark();
   const left = (out.left || 0) + (out.locked || 0);
-  say((out.changes ? plural(out.changes, "change") : "Nothing to change") + (left ? ` · ${left.toLocaleString()} left alone (private, kept, protected or in use)` : ""), out.change_set);
+  say((out.changes ? plural(out.changes, "change") : "Nothing to change") + (left ? ` · ${left.toLocaleString()} left alone (kept, protected or in use)` : ""), out.change_set);
 }
 // Marking something in a protected folder by hand asks first.
 async function editCall(args) {
@@ -255,10 +255,7 @@ function extras(at) {
     for (const [mode, label] of [["type", "type"], ["year", "year"], ["month", "month"]]) list.push([`Sort into folders by ${label}`, () => sortIntoFolders(mode)]);
     list.push(null);
   }
-  if (!onPile() && items().some(i => i.ids?.length)) list.push(["Accept suggested move", () => edit("accept_move")],
-    ["Reject suggested move", () => edit("reject_move")], null);
-  if (!onPile()) list.push(["Verify", () => edit("verify")], ["Unverify", () => edit("unverify")],
-    ["Take out of re-encode", () => edit("recode", { profile: "" })], ["Make private", () => edit("private")], ["Not private", () => edit("unprivate")], ["Set score…", () => scoreSel(at)]);
+  if (!onPile()) list.push(["Take out of re-encode", () => edit("recode", { profile: "" })], ["Set score…", () => scoreSel(at)]);
   return list;
 }
 async function protect(id, on) {
@@ -270,7 +267,7 @@ const menuItem = ([label, run, key, cls]) => h("button", { class: "mi " + (cls |
   h("span", {}, label), h("kbd", {}, key || ""));
 function contextMenu(x, y) {
   const at = { x, y }, one = selected.size === 1 && items()[0];
-  const into = one && one.e?.kind === "dir" && view === "home" ? () => { home[one.from] = one.path; if (one.from === "source") home.scope = one.path; clearSelection(); show(); } : null;
+  const into = one && one.e?.kind === "dir" && view === "home" ? () => { home[one.from] = one.path; if (one.from === "source" && !litPicks.size) home.scope = one.path; clearSelection(); show(); } : null;
   const open_ = one && one.e?.kind === "dir" ? [["Open", into || (() => open(one.side, one.e.path)), into ? "" : "⌘↓"], null] : [];
   // in Sorted, a new folder goes inside the folder you clicked, or beside the file
   if (view === "home" && one?.from === "sorted") open_.push(["New folder", () => newBucket(at, one.dir ? one.path : one.path.split("/").slice(0, -1).join("/"))]);

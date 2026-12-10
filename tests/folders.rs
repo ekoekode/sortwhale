@@ -520,9 +520,25 @@ fn the_files_page_follows_what_you_do() {
     assert_eq!(names("source", ""), ["dump"]);
     let all = s.model().side_list("source", "", 0, false).unwrap();
     assert_eq!(all["rows"].as_array().unwrap().len(), 2, "{all}");
-    assert_eq!(s.model().side_list("source", "", 0, true).unwrap()["hidden"], 1);
+    // the count is of files: the one left here, and the two already sorted
+    assert_eq!(s.model().side_list("source", "", 0, true).unwrap()["hidden"], 3);
     go("open", "source", "other", "");
     assert_eq!(names("source", ""), ["dump", "other"]);
+
+    // what is already sorted stays visible, greyed, when decided things are shown
+    let shown = s.model().side_list("source", "dump", 0, false).unwrap();
+    let went = |name: &str| shown["rows"].as_array().unwrap().iter().find(|r| r["name"] == name).map(|r| r["went"].clone());
+    assert_eq!(went("a.mov"), Some(serde_json::json!("sorted")), "{shown}");
+    assert_eq!(went("deep"), Some(serde_json::Value::Null), "{shown}");
+
+    // Trash removes a folder you made, empty or not
+    s.model().set_bucket("", "Mine").unwrap();
+    let out = go("deleted", "sorted", "sorted/Mine", "");
+    assert_eq!((out["removed"].as_i64(), out["changes"].as_i64()), (Some(1), Some(0)));
+    assert!(!s.model().buckets().unwrap().contains(&"Mine".to_string()));
+    go("deleted", "sorted", "sorted/Photos", "");
+    assert!(!s.model().buckets().unwrap().contains(&"Photos".to_string()));
+    assert!(names("sorted", "").iter().all(|n| n != "Photos"));
     assert!(s.root.join("dump/a.mov").exists(), "only planned");
 }
 
@@ -684,4 +700,44 @@ fn a_long_tool_list_comes_in_pages() {
     let out = s.model().tool_apply(&serde_json::json!({ "tool": "duplicates", "under": "", "keep": false })).unwrap();
     assert_eq!((out["items"].as_i64(), out["left"].as_i64()), (Some(229), Some(1)), "{out}");
     assert_eq!(page(0)["total"], 0);
+}
+
+#[test]
+fn a_filtered_window_shows_and_changes_only_what_matches() {
+    let s = site("filtered", &[("mix/a.mov", "a-longer-clip"), ("mix/b.wav", "snd"), ("mix/deep/c.mov", "clip"), ("other/d.txt", "words")]);
+    s.index();
+    let m = s.model();
+    let video = serde_json::json!({ "type": "video" });
+    let names = |out: &serde_json::Value| -> Vec<String> { out["rows"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect() };
+    let side = |at: &str, a: serde_json::Value| m.side_list_with("source", at, 2, true, &a).unwrap();
+    let top = side("", serde_json::json!({ "filter": video }));
+    assert_eq!(names(&top), ["mix"], "a folder shows only if something inside matches");
+    assert_eq!((top["rows"][0]["files"].as_i64(), top["tree"]["count"].as_i64()), (Some(2), Some(2)), "{top}");
+    let sorted = side("mix", serde_json::json!({ "order": [["name", -1]] }));
+    assert_eq!(names(&sorted), ["deep", "b.wav", "a.mov"]);
+
+    // moving a filtered folder takes the matching files and leaves the rest
+    m.arrange("sorted", "sorted/Footage", &serde_json::json!([{ "from": "source", "path": "mix", "filter": video }]), false, false).unwrap();
+    assert_eq!(names(&side("mix", serde_json::json!({}))), ["b.wav"]);
+
+    // and a tool's bulk button does the same
+    let want = serde_json::json!({ "under": "", "filter": { "q": "c.mov" } });
+    assert_eq!(m.tool_media(&want).unwrap()["total"], 1);
+    let mut ask = want.clone();
+    ask["profile"] = "medium".into();
+    assert_eq!(m.tool_recode(&ask).unwrap()["items"], 1);
+}
+
+#[test]
+fn what_a_tool_highlights_is_found_in_every_window() {
+    let s = site("lit", &[("mix/deep/a.mov", "clip"), ("mix/deep/b.wav", "snd"), ("mix/c.txt", "words")]);
+    s.index();
+    let m = s.model();
+    let lit = |p: &str| m.lit(&[p.as_bytes().to_vec()]).unwrap();
+    assert_eq!(lit("mix/deep/a.mov")["source"], serde_json::json!(["mix/deep/a.mov"]));
+    assert_eq!(lit("mix/deep/a.mov")["sorted"], serde_json::json!([]));
+    // a folder moved whole is found at its new place
+    m.arrange("sorted", "sorted/Footage", &serde_json::json!([{ "from": "source", "path": "mix/deep" }]), false, false).unwrap();
+    assert_eq!(lit("mix/deep")["sorted"], serde_json::json!(["sorted/Footage/deep"]));
+    assert_eq!(lit("mix/deep/a.mov")["sorted"], serde_json::json!(["sorted/Footage/deep/a.mov"]));
 }
