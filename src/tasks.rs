@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use crate::{db, Result};
 
 /// (id, phase) in run order.
-pub const ORDER: [(&str, &str); 9] = [
+pub const ORDER: [(&str, &str); 10] = [
     ("scan", "folders"),
     ("ends", "duplicates"),
     ("samples", "duplicates"),
@@ -16,6 +16,7 @@ pub const ORDER: [(&str, &str); 9] = [
     ("projects", "suggestions"),
     ("candidates", "suggestions"),
     ("slim", "suggestions"),
+    ("folders", "suggestions"),
     ("moves", "suggestions"),
     ("build", "view"),
 ];

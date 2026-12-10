@@ -36,6 +36,14 @@ CREATE TABLE IF NOT EXISTS candidates (
 CREATE TABLE IF NOT EXISTS proposals (
   node_id INTEGER PRIMARY KEY, dest BLOB NOT NULL, reason TEXT, conflict INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS regen (node_id INTEGER PRIMARY KEY); -- what to throw out, whole
+-- folders and projects that repeat each other; set 0 in `covered` is the inside of a package
+-- folders no bulk action or suggestion may mark anything in
+CREATE TABLE IF NOT EXISTS protected (node_id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS folder_sets (id INTEGER PRIMARY KEY, kind TEXT, bytes INTEGER);
+CREATE TABLE IF NOT EXISTS folder_members (set_id INTEGER, node_id INTEGER, role TEXT, files INTEGER,
+  size INTEGER, newest REAL, blocked TEXT, PRIMARY KEY (set_id, node_id));
+CREATE INDEX IF NOT EXISTS folder_members_node ON folder_members(node_id);
+CREATE TABLE IF NOT EXISTS covered (node_id INTEGER, set_id INTEGER, PRIMARY KEY (node_id, set_id));
 CREATE TABLE IF NOT EXISTS projects (node_id INTEGER PRIMARY KEY, status TEXT, detail TEXT);
 -- what a project file named, kept until the file changes so it is not opened again
 CREATE TABLE IF NOT EXISTS project_cache (node_id INTEGER PRIMARY KEY, mtime_ns INTEGER, size INTEGER, refs TEXT NOT NULL);

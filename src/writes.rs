@@ -9,7 +9,7 @@ use crate::plan::{check_dest_in, edit, enc, Applied, Edit, Model};
 use crate::{db, Result};
 
 pub fn changes(route: &str, a: &Value) -> bool {
-    matches!(route, "edit" | "flip" | "keep_only" | "keep_folder" | "suggest_all" | "confirm_deletes")
+    matches!(route, "edit" | "flip" | "keep_only" | "keep_folder" | "keep_set" | "protect" | "mark_spare" | "suggest_all" | "confirm_deletes")
         || (route == "branches" && !text(a, "action").is_empty())
 }
 
@@ -32,6 +32,11 @@ fn applied(a: Applied) -> Value {
     out
 }
 
+fn left_alone(mut out: Value, left: usize) -> Result<Value> {
+    out["left"] = left.into();
+    Ok(out)
+}
+
 fn user(model: &Model, label: &str, edits: &[Edit]) -> Result<Value> {
     let label: String = label.chars().take(200).collect();
     Ok(applied(model.apply("user", &label, edits)?))
@@ -46,15 +51,27 @@ pub fn answer(model: &Model, route: &str, a: &Value) -> Result<Value> {
             Ok(json!({ "undone": undone, "skipped_later_edits": skipped }))
         }
         "keep_only" => {
-            let edits = model.keep_only(number(&a["id"]).ok_or("Unknown id")?)?;
-            user(model, "Keep one copy", &edits)
+            let (edits, left) = model.keep_only(number(&a["id"]).ok_or("Unknown id")?)?;
+            left_alone(user(model, "Keep one copy", &edits)?, left)
         }
         "keep_folder" => {
             let active = within(model, a, "duplicates", true)?;
             let keep = text(a, "keep");
-            let edits = model.keep_folder(&raw(text(a, "block")), &raw(keep), text(a, "sort"), active)?;
-            user(model, &format!("Keep folder {}", if keep.is_empty() { "(top level)" } else { keep }), &edits)
+            let (edits, left) = model.keep_folder(&raw(text(a, "block")), &raw(keep), text(a, "sort"), active)?;
+            left_alone(user(model, &format!("Keep folder {}", if keep.is_empty() { "(top level)" } else { keep }), &edits)?, left)
         }
+        "keep_set" => {
+            let edits = model.keep_set(number(&a["set"]).ok_or("Unknown id")?, number(&a["keep"]).ok_or("Unknown id")?)?;
+            user(model, "Keep one folder or project", &edits)
+        }
+        "protect" => {
+            let id = match number(&a["id"]) {
+                Some(id) => id,
+                None => model.folder_id(&raw(text(a, "path")))?,
+            };
+            Ok(applied(model.protect(id, flag(&a["on"]))?))
+        }
+        "mark_spare" => Ok(applied(model.mark_spare()?)),
         "suggest_all" => Ok(applied(model.apply_suggestions()?)),
         "confirm_deletes" => Ok(applied(model.confirm_deletes(flag(&a["dry"]))?)),
         "branches" => branches(model, a),
@@ -148,6 +165,13 @@ fn change(model: &Model, a: &Value) -> Result<Value> {
                 }
                 _ => return Err("Unknown request".into()),
             };
+            if action == "delete" && !flag(&a["sure"]) {
+                for &id in &ids {
+                    if model.is_protected(id)? {
+                        return Ok(json!({ "protected": true, "changes": 0 }));
+                    }
+                }
+            }
             let mut edits: Vec<_> = ids.iter().map(|&i| edit(i, field, value.as_deref())).collect();
             // Keep and Delete both take the file out of re-encoding
             if action == "keep" || action == "delete" {

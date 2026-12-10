@@ -353,6 +353,9 @@ impl<'a> Model<'a> {
                 at = up;
             }
         }
+        if field == "delete" && self.is_protected(node)? {
+            return Ok(true);
+        }
         // a folder change reaches its contents, so anything of yours inside locks it
         if INHERITED.contains(&field) {
             let (path, dir): (Vec<u8>, bool) = self.con.query_row(
@@ -582,7 +585,7 @@ impl<'a> Model<'a> {
         Ok(at)
     }
 
-    fn path_of(&self, node: i64) -> Result<Vec<u8>> {
+    pub(crate) fn path_of(&self, node: i64) -> Result<Vec<u8>> {
         Ok(self
             .con
             .query_row("SELECT path FROM nodes WHERE id=?1", [node], |r| r.get(0))
@@ -661,6 +664,7 @@ impl<'a> Model<'a> {
             .collect();
         let off: HashSet<i64> = self.ids("SELECT id FROM eff WHERE priv=1 OR ver=1")?.into_iter().collect();
         let mut edits = Vec::new();
+        let guard = self.guard()?;
         'next: for id in self.ids("SELECT r.node_id FROM regen r JOIN nodes n ON n.id=r.node_id WHERE n.present=1")? {
             let mut at = Some(id);
             while let Some(i) = at {
@@ -669,7 +673,7 @@ impl<'a> Model<'a> {
                 }
                 at = self.parent(i)?;
             }
-            if !off.contains(&id) {
+            if !off.contains(&id) && guard.why(&self.path_of(id)?).is_none() {
                 edits.push(edit(id, "delete", Some("1")));
             }
         }
@@ -715,6 +719,16 @@ impl<'a> Model<'a> {
                   UNION SELECT r.node_id FROM regen r JOIN nodes n ON n.id=r.node_id WHERE n.present=1")?
             .into_iter()
             .collect();
+        let guard = self.guard()?;
+        // whole folders and projects that repeat, before single files
+        let choice = if crate::rules::Rules::load(self.con)?.on("dup_candidates") {
+            self.folder_choice(&|i| Ok(mark(i)?.map(|v| v == "1")))?
+        } else {
+            Default::default()
+        };
+        let within = |path: &[u8], folders: &[Vec<u8>]| {
+            folders.iter().any(|f| path.strip_prefix(&f[..]).is_some_and(|rest| rest.is_empty() || rest[0] == b'/'))
+        };
         // sets of identical files, one at a time, in hash order
         let mut q = self.con.prepare(
             "SELECT n.sample_hash,n.id,n.path,EXISTS(SELECT 1 FROM candidates c WHERE c.node_id=n.id AND c.category='duplicate')
@@ -732,13 +746,18 @@ impl<'a> Model<'a> {
                     // keep: a project's copy, else one nothing else wants gone, with the shortest path
                     let mut best = None;
                     for (id, path, _) in &set {
-                        let gone = remove.contains(id) || mark(*id)?.is_some_and(|v| v == "1");
-                        let rank = (!used.contains(id), gone, path.len(), path.clone(), *id);
+                        let gone = if within(path, &choice.thrown) {
+                            2 // leaving with its folder, whatever is decided here
+                        } else {
+                            u8::from(remove.contains(id) || mark(*id)?.is_some_and(|v| v == "1"))
+                        };
+                        let rank = (!used.contains(id), gone, !guard.protects(path), !within(path, &choice.kept),
+                            path.len(), path.clone(), *id);
                         if best.as_ref().is_none_or(|b| rank < *b) {
                             best = Some(rank);
                         }
                     }
-                    let keeper = best.ok_or("empty set")?.4;
+                    let keeper = best.ok_or("empty set")?.6;
                     if mark(keeper)?.is_none_or(|v| v != "1") {
                         remove.remove(&keeper);
                     }
@@ -750,6 +769,7 @@ impl<'a> Model<'a> {
             digest = d;
             set.push(file);
         }
+        let again: HashSet<i64> = self.ids("SELECT node_id FROM regen")?.into_iter().collect();
         for id in remove {
             if used.contains(&id) || off.contains(&id) || mark(id)?.is_some() {
                 continue;
@@ -759,6 +779,15 @@ impl<'a> Model<'a> {
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
+            // a kept copy stays whole, a project is not picked apart, and a thrown folder goes as one
+            if !again.contains(&id)
+                && (within(&path, &choice.kept) || within(&path, &choice.thrown) || crate::folders::in_package(&path))
+            {
+                continue;
+            }
+            if guard.why(&path).is_some() {
+                continue;
+            }
             let prefix = below(&path).0;
             let at = used_paths.partition_point(|p| *p < prefix);
             if dir && used_paths.get(at).is_some_and(|p| p.starts_with(&prefix)) {
@@ -766,6 +795,7 @@ impl<'a> Model<'a> {
             }
             edits.push(edit(id, "delete", Some("1")));
         }
+        edits.extend(choice.edits);
         self.apply("index", "Suggestions from the index", &edits)
     }
 

@@ -19,7 +19,7 @@ use crate::plan::{edit, Edit, Model, CLAUDE};
 use crate::Result;
 
 /// The app's own read requests an agent may make (never previews or file contents).
-pub const READ: [&str; 22] = ["years", "media_summary", "recode_list", "list", "search", "info", "tags", "moves", "projects", "folders", "deletions",
+pub const READ: [&str; 25] = ["protected", "spare", "folder_sets", "years", "media_summary", "recode_list", "list", "search", "info", "tags", "moves", "projects", "folders", "deletions",
     "duplicates", "diff", "tiers", "pile", "conflicts", "history", "changes", "branches", "branch_changes", "compare", "index"];
 
 const MOST_ROWS: usize = 200;

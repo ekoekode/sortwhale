@@ -139,13 +139,13 @@ fn changes_are_checked_and_mark_the_task_outdated() {
     assert_eq!(Rules::set(&con, "move_events", &json!({ "enabled": false })).unwrap(), "moves");
     assert!(!Rules::load(&con).unwrap().on("move_events"));
 
-    for id in ["scan", "ends", "samples", "media", "projects", "candidates", "slim", "moves", "build"] {
+    for id in ["scan", "ends", "samples", "media", "projects", "candidates", "slim", "folders", "moves", "build"] {
         tasks::begin(&con, id).unwrap();
         tasks::finish(&con, id, 1).unwrap();
     }
     tasks::stale(&con, "moves").unwrap();
     let status: Vec<String> = tasks::list(&con).unwrap().iter().map(|t| t["status"].as_str().unwrap().into()).collect();
-    assert_eq!(status, ["done", "done", "done", "done", "done", "done", "done", "outdated", "outdated"]);
+    assert_eq!(status, ["done", "done", "done", "done", "done", "done", "done", "done", "outdated", "outdated"]);
     tasks::begin(&con, "moves").unwrap();
     tasks::finish(&con, "moves", 1).unwrap();
     tasks::begin(&con, "build").unwrap();

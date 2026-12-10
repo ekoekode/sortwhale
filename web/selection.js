@@ -53,16 +53,27 @@ async function finish(out) {
   closeMenu();
   await refresh();
   mark();
-  say(out.changes ? plural(out.changes, "change") : "Nothing to change", out.change_set);
+  const left = (out.left || 0) + (out.locked || 0);
+  say((out.changes ? plural(out.changes, "change") : "Nothing to change") + (left ? ` · ${left.toLocaleString()} left alone (private, kept, protected or in use)` : ""), out.change_set);
+}
+// Marking something in a protected folder by hand asks first.
+async function editCall(args) {
+  let out = await call("edit", args);
+  if (out.protected) {
+    if (!await ask("This is in a protected folder. Mark it for Trash anyway?", { input: false, ok: "Mark it" })) return null;
+    out = await call("edit", { ...args, sure: true });
+  }
+  return out;
 }
 async function edit(action, extra = {}, items = [...selected.values()]) {
   if (!items.length) return;
-  await finish(await call("edit", {
+  const out = await editCall({
     action, ...extra,
     ids: items.filter(i => !i.folder && !i.pile).flatMap(i => i.ids),
     folders: items.filter(i => i.folder).map(i => i.folder),
     pile: items.filter(i => i.pile).map(i => i.pile),
-  }));
+  });
+  if (out) await finish(out);
 }
 async function undo() {
   const last = (await call("history")).find(c => !c.undone && c.author === "user");
@@ -220,6 +231,10 @@ function actions(at) {
 }
 function extras(at) {
   const list = [];
+  const only = selected.size === 1 && items()[0];
+  if (only && !onPile() && only.ids?.length === 1 && (only.dir || only.e?.kind === "dir")) {
+    list.push(["Protect folder", () => protect(only.ids[0], true)], ["Stop protecting", () => protect(only.ids[0], false)], null);
+  }
   if (planned() && items().some(i => i.e && i.e.kind !== "dir")) {
     for (const [mode, label] of [["type", "type"], ["year", "year"], ["month", "month"]]) list.push([`Sort into folders by ${label}`, () => sortIntoFolders(mode)]);
     list.push(null);
@@ -229,6 +244,11 @@ function extras(at) {
   if (!onPile()) list.push(["Verify", () => edit("verify")], ["Unverify", () => edit("unverify")],
     ["Take out of re-encode", () => edit("recode", { profile: "" })], ["Make private", () => edit("private")], ["Not private", () => edit("unprivate")], ["Set score…", () => scoreSel(at)]);
   return list;
+}
+async function protect(id, on) {
+  const out = await call("protect", { id, on });
+  await refresh(); mark(); show();
+  say(on ? "Protected: bulk actions leave it alone" : "No longer protected", out.change_set);
 }
 const menuItem = ([label, run, key, cls]) => h("button", { class: "mi " + (cls || ""), disabled: cls === "off" ? "" : null, onclick: ev => { ev.stopPropagation(); closeMenu(); run(); } },
   h("span", {}, label), h("kbd", {}, key || ""));

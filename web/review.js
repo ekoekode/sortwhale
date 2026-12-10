@@ -67,7 +67,10 @@ function folderNav({ folders, more_folders }) {
       ...folders.map(d => h("option", { value: d.name }, `${d.name} (${note(d)})`))) : null);
 }
 const redrawReview = () => show().then(sidebar);
-const act = async (action, ids) => finish(await call("edit", { action, ids }));
+const act = async (action, ids) => {
+  const out = await editCall({ action, ids });
+  if (out) await finish(out);
+};
 const quiet = run => ev => { ev.stopPropagation(); run(); };
 
 const STATE_COLORS = { deleted: COLORS.deleted, pending: COLORS.candidate, applied: COLORS.candidate, accepted: COLORS.verified, changed: COLORS.moved, rejected: COLORS.private };

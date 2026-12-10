@@ -176,7 +176,7 @@ pub(crate) fn backup_is_current(db: &Path) -> bool {
 
 const LANES: usize = 3;
 /// Requests that only read, and may be answered beside each other.
-const SIDE_BY_SIDE: [&str; 20] = ["list", "search", "info", "tags", "moves", "years", "media_summary", "recode_list", "projects", "folders",
+const SIDE_BY_SIDE: [&str; 23] = ["protected", "spare", "folder_sets", "list", "search", "info", "tags", "moves", "years", "media_summary", "recode_list", "projects", "folders",
     "deletions", "duplicates", "diff", "tiers", "pile", "conflicts", "history", "changes", "branch_changes", "compare"];
 
 struct Lane {

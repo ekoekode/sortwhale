@@ -7,6 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 use crate::browse::{head, name};
+use crate::folders::in_package;
 use crate::plan::{below, edit, Edit, Model};
 use crate::Result;
 
@@ -61,6 +62,10 @@ impl Model<'_> {
                SELECT sample_hash h, size, COUNT(DISTINCT dev||':'||inode) c, MIN(name) nm FROM nodes
                WHERE present=1 AND sample_hash IS NOT NULL{only}
                GROUP BY sample_hash HAVING c>1 ORDER BY {order}, h;
+             DELETE FROM temp.ranked WHERE h IN (
+               SELECT n.sample_hash FROM nodes n WHERE n.present=1 AND n.sample_hash IN (SELECT h FROM temp.ranked)
+                 GROUP BY n.sample_hash
+                 HAVING COUNT(*)=SUM(EXISTS(SELECT 1 FROM covered c WHERE c.node_id=n.id)));
              CREATE TEMP TABLE copies AS SELECT sample_hash h, parent_of(path) f, COUNT(*) c FROM nodes
                WHERE present=1 AND sample_hash IN (SELECT h FROM temp.ranked) GROUP BY 1,2;
              CREATE INDEX temp.copies_h ON copies(h);
@@ -171,7 +176,9 @@ impl Model<'_> {
 
     /// Under one heading, keep the copies in one folder and mark the rest for Trash. Groups
     /// with no copy there are left alone, and so are files a project uses.
-    pub fn keep_folder(&self, block: &[u8], keep: &[u8], sort: &str, within: bool) -> Result<Vec<Edit>> {
+    pub fn keep_folder(&self, block: &[u8], keep: &[u8], sort: &str, within: bool) -> Result<(Vec<Edit>, usize)> {
+        let guard = self.guard()?;
+        let mut left = 0;
         self.rank_sets(sort, within)?;
         let mut q = self.con.prepare(
             "SELECT n.id,n.path,EXISTS(SELECT 1 FROM refs WHERE node_id=n.id) FROM temp.home m
@@ -182,29 +189,47 @@ impl Model<'_> {
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
             let here = head(&r.get::<_, Vec<u8>>(1)?) == keep;
-            if here || !r.get::<_, bool>(2)? {
+            let path = r.get::<_, Vec<u8>>(1)?;
+            if !here && guard.why(&path).is_some() {
+                left += 1;
+            } else if here || !(r.get::<_, bool>(2)? || in_package(&path)) {
                 out.push(edit(r.get(0)?, "delete", Some(if here { "0" } else { "1" })));
             }
         }
-        Ok(out)
+        Ok((out, left))
     }
 
     /// Keep this copy and mark the other identical files, except any a project uses.
-    pub fn keep_only(&self, node: i64) -> Result<Vec<Edit>> {
+    pub fn keep_only(&self, node: i64) -> Result<(Vec<Edit>, usize)> {
+        let guard = self.guard()?;
         let digest: Option<String> = self
             .con
             .query_row("SELECT sample_hash FROM nodes WHERE id=?1 AND present=1", [node], |r| r.get(0))
             .optional()?
             .flatten();
         let digest = digest.ok_or("No identical copies known")?;
-        let ids: HashSet<i64> = self
+        // a file inside a project package is never taken out of it
+        let found: Vec<(i64, Vec<u8>)> = self
             .con
             .prepare(
-                "SELECT id FROM nodes WHERE sample_hash=?1 AND present=1 AND (id=?2
+                "SELECT id,path FROM nodes WHERE sample_hash=?1 AND present=1 AND (id=?2
                  OR id NOT IN (SELECT node_id FROM refs))",
             )?
-            .query_map(params![digest, node], |r| r.get(0))?
+            .query_map(params![digest, node], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        Ok(ids.into_iter().map(|i| edit(i, "delete", Some(if i == node { "0" } else { "1" }))).collect())
+        let mut left = 0;
+        let ids: HashSet<i64> = found
+            .into_iter()
+            .filter(|(i, p)| {
+                if *i == node {
+                    return true;
+                }
+                let held = guard.why(p).is_some();
+                left += usize::from(held);
+                !held && !in_package(p)
+            })
+            .map(|f| f.0)
+            .collect();
+        Ok((ids.into_iter().map(|i| edit(i, "delete", Some(if i == node { "0" } else { "1" }))).collect(), left))
     }
 }

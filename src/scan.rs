@@ -507,6 +507,16 @@ pub fn verify(con: &Connection, root: &Path, sets: &[String], tick: &mut Tick) -
             if planned {
                 t.execute("DELETE FROM decisions WHERE node_id=?1 AND field='delete' AND value='1'", [item.node])?;
             }
+            // nor may a folder holding it be thrown out as a copy
+            if planned {
+                t.execute(
+                    "WITH RECURSIVE up(id) AS (SELECT parent_id FROM nodes WHERE id=?1
+                       UNION SELECT n.parent_id FROM nodes n JOIN up ON n.id=up.id)
+                     DELETE FROM decisions WHERE field='delete' AND value='1'
+                       AND node_id IN (SELECT id FROM up) AND node_id IN (SELECT node_id FROM folder_members)",
+                    [item.node],
+                )?;
+            }
             differ.push(item.node);
         }
         t.commit()?;

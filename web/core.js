@@ -193,7 +193,7 @@ function preparing(info) {
 }
 
 // Questions that only read: while one is on its way, asking it again shares the answer.
-const READS = new Set(["index", "list", "moves", "years", "media_summary", "recode_list", "branches", "deletions", "duplicates", "conflicts", "folders", "projects", "search", "tags", "info", "history", "changes", "tiers", "pile", "diff", "compare"]);
+const READS = new Set(["index", "list", "moves", "years", "media_summary", "recode_list", "branches", "deletions", "protected", "spare", "folder_sets", "duplicates", "conflicts", "folders", "projects", "search", "tags", "info", "history", "changes", "tiers", "pile", "diff", "compare"]);
 const flying = new Map();
 function call(route, args = {}) {
   if (!READS.has(route)) return ask1(route, args);

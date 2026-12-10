@@ -17,7 +17,7 @@ use crate::browse::name;
 use crate::load::{self, Governor, Machine};
 use crate::plan::{dec, enc, Model};
 use crate::rules::Rules;
-use crate::{analyze, db, probe, projects, scan, slim, tasks, Result};
+use crate::{analyze, db, folders, probe, projects, scan, slim, tasks, Result};
 
 #[derive(Debug)]
 struct Stopped;
@@ -588,6 +588,7 @@ fn work(shared: &Shared, db_path: &Path, root: &Path, mode: &str, chosen: &Value
         let (proven, differ) = scan::verify(&con, &root, sets, &mut reading)?;
         if !differ.is_empty() {
             analyze::find_candidates(&con)?;
+            folders::find(&con, &root)?;
         }
         let mut label = format!("{proven} duplicate set{} proven identical", if proven == 1 { "" } else { "s" });
         if !differ.is_empty() {
@@ -662,6 +663,10 @@ fn work(shared: &Shared, db_path: &Path, root: &Path, mode: &str, chosen: &Value
                     }
                     Ok(())
                 })?;
+            }
+            "folders" => {
+                shared.set(4, "Comparing whole folders and projects", 0, 0, b"")?;
+                step(shared, &con, id, count("SELECT COUNT(*) FROM folder_sets"), || folders::find(&con, &root))?;
             }
             "moves" => {
                 shared.set(4, "Suggesting folders", 0, 0, b"")?;

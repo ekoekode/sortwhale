@@ -15,6 +15,10 @@ async function deletions() {
   const tags = await call("tags", { ids: out.rows.map(r => r.id) });
   const below = await call("folders", { tab: "deletes", under: reviewUnder, todo: todoOnly, filter: criteria("deletions") });
   const waiting = (await call("confirm_deletes", { dry: true })).changes;
+  const spare = await call("spare");
+  const markSpare = async () => {
+    if (await ask(`Mark ${plural(spare.files, "file")} (${size(spare.bytes)}) for Trash? These are renders, proxies, caches, previews and peak files. This can be undone.`, { input: false, ok: "Mark them" })) finish(await call("mark_spare"));
+  };
   const confirmAll = async () => {
     if (await ask(`Confirm all ${plural(waiting, "suggested delete")} in this plan, including ones you have not looked at? Apply will move them to the deleted folder.`, { input: false, ok: "Confirm all" })) finish(await call("confirm_deletes"));
   };
@@ -22,6 +26,7 @@ async function deletions() {
     more: [["category", REASONS], ["marked", [["", "Candidates and marked"], ["1", "Marked only"]]], ["min_score", [["", "Any score"], ...[5, 7, 8, 9, 10].map(n => [String(n), `Score ${n}+`])]]],
     sorts: [["size", "Largest first"], ["smallest", "Smallest first"], ["name", "Name"], ["newest", "Newest first"], ["oldest", "Oldest first"], ["created", "Created, newest"], ["created_old", "Created, oldest"], ["score", "Highest score"]] }),
   folderNav(below),
+  spare.files ? h("div", { class: "bar" }, btn(`Mark everything that can be made again · ${size(spare.bytes)}`, markSpare, "pri")) : null,
   h("p", { class: "meta" }, `${out.total.toLocaleString()} files${out.total > 500 ? ", first 500 shown" : ""}`),
   waiting ? h("div", { class: "bar" }, h("span", { class: "meta" }, `${plural(waiting, "suggested delete")} not reviewed. Apply is blocked until then.`),
     btn(`Confirm all ${waiting.toLocaleString()}`, confirmAll)) : null,
@@ -199,7 +204,76 @@ async function pile() {
 }
 
 // ---------- duplicates ----------
+const SET_KINDS = { identical: "Identical folders", same: "Same files, arranged differently",
+  contained: "Everything in one is also in the other", media: "Same original media, different project" };
+
+// Whole folders and projects that repeat each other, above the single files.
+async function folderSets(verify) {
+  const order = pref("setorder") || "kind";
+  const min = (filters.duplicates || {}).min || "";
+  const ask_ = offset => call("folder_sets", { offset, under: reviewUnder, todo: todoOnly, min, sort: order });
+  const first = await ask_(0);
+  if (!first.total) return null;
+  const leaf = p => p.slice(p.lastIndexOf("/") + 1);
+  const card = s => {
+    const media = s.kind === "media";
+    const holder = s.members.find(m => m.role === "holder");
+    const keep = async m => {
+      const other = s.members.find(x => x.id !== m.id);
+      if (media && !await ask(`Keep “${m.path}” and mark the other project${s.members.length > 2 ? "s" : ""} for Trash? Their edits and project files are not in this one. This can be undone.`, { input: false, ok: "Keep this one" })) return;
+      try { finish(await call("keep_set", { set: s.id, keep: m.id })); } catch (e) { say(e.message || `Could not mark ${other.path}`); }
+    };
+    const row = m => {
+      const el = h("div", { class: "copy" + (m.delete ? " gone st-del" : m.kept ? " st-ok" : "") },
+        h("span", { class: "path" }, m.path,
+          m.used ? chip("in a project", COLORS.verified) : null,
+          m.blocked ? chip(m.blocked, COLORS.conflict) : null,
+          m.role === "holder" ? chip("holds all of it", COLORS.verified) : null,
+          m.best && !holder && !m.delete ? chip("suggested keeper", COLORS.candidate) : null,
+          h("small", { class: "meta born" }, `${plural(m.files, "file")} · ${size(m.size)}${m.newest ? ` · newest ${new Date(m.newest * 1000).toLocaleDateString()}` : ""}`)),
+        m.delete ? chip("delete", COLORS.deleted) : h("span"),
+        holder ? (m === holder ? h("span") : btn("Throw out", quiet(() => keep(holder))))
+          : btn("Keep this one", quiet(() => keep(m))));
+      selectable(el, "u" + m.id, { ids: [m.id], size: m.size, dir: true });
+      return el;
+    };
+    // nothing to compare by eye: one line, which opens
+    const best = s.members.find(m => m.best);
+    const plain = s.kind === "identical" && best && !s.more && !s.members.some(m => m.used || m.blocked || m.protected) &&
+      new Set(s.members.map(m => `${leaf(m.path)}|${date(m.newest)}`)).size === 1;
+    const decided = s.members.some(m => m.delete);
+    const full = h("div", { class: "card group" },
+      h("div", { class: "ghead" }, icon("folder", COLORS.duplicate), h("h2", {}, SET_KINDS[s.kind]),
+        h("span", { class: "meta" }, `${size(s.bytes)} ${media ? "in the others" : "to save"}`),
+        media ? null : chip(s.verified ? "Verified identical (full hash)" : "Likely identical (sampled)", s.verified ? COLORS.verified : COLORS.candidate),
+        media || s.verified ? null : btn("Verify full hash", quiet(() => verify({ folder: (s.members.find(m => m !== holder) || s.members[0]).path })))),
+      ...s.members.map(row),
+      s.more ? h("p", { class: "meta" }, `${s.more} more not shown.`) : null);
+    if (!plain) return full;
+    return h("details", { class: "obvious" }, h("summary", {},
+      h("span", { class: "path" }, `Keep ${best.path}, remove ${plural(s.members.length - 1, "copy").replace("copys", "copies")}`),
+      h("span", { class: "meta" }, size(s.bytes)),
+      decided ? chip("marked", COLORS.deleted) : btn("Do it", ev => { ev.preventDefault(); keep(best); })), full);
+  };
+  const list = h("div", {}, ...first.sets.map(card));
+  let loaded = first.sets.length;
+  const more = loaded < first.total ? btn("Show more folders", async () => {
+    const page = await ask_(loaded);
+    loaded += page.sets.length;
+    list.append(...page.sets.map(card));
+    if (loaded >= first.total || !page.sets.length) more.remove();
+  }) : null;
+  return h("section", { class: "dupdir" },
+    h("div", { class: "ghead" }, icon("folder", COLORS.duplicate), h("h2", {}, "Folders and projects"),
+      h("span", { class: "meta" }, `${plural(first.total, "set")} · ${size(first.bytes)}`),
+      h("select", { "aria-label": "Order of folder sets", onchange: ev => { pref("setorder", ev.target.value); show(); } },
+        ...[["kind", "By kind"], ["space", "Most space first"]].map(([v, t]) => h("option", { value: v, selected: v === order ? "" : null }, t)))),
+    list, more);
+}
+
 async function duplicates() {
+  const kept_ = filters.duplicates ||= { min: pref("dupmin") || "" };
+  pref("dupmin", kept_.min || "");
   // one page of 100 groups now, the next when the end of the list is reached
   const ask_ = offset => call("duplicates", { offset, todo: todoOnly, under: reviewUnder, filter: criteria("duplicates"), sort: (filters.duplicates || {}).sort });
   const first = await ask_(0);
@@ -218,7 +292,7 @@ async function duplicates() {
   const below = await call("folders", { tab: "duplicates", under: reviewUnder, todo: todoOnly, filter: criteria("duplicates") });
   const group = (g, i) => {
     const first = g.files[0];
-    return h("div", { class: "card group", style: `animation-delay:${Math.min(i, 14) * 30}ms` },
+    const full = h("div", { class: "card group", style: `animation-delay:${Math.min(i, 14) * 30}ms` },
       h("div", { class: "ghead" }, icon(typeOf(first.name), COLORS.duplicate), h("h2", {}, first.name),
         h("span", { class: "meta" }, `${g.count} copies · ${size(g.size)} each · ${size(g.extra)} extra`),
         g.left ? null : h("span", { class: "chip", style: `--c:${COLORS.conflict}` }, "every copy is marked"),
@@ -234,6 +308,15 @@ async function duplicates() {
         return el;
       }),
       g.count > g.files.length ? h("p", { class: "meta" }, `${g.count - g.files.length} more copies not shown.`) : null);
+    const plain = g.count === g.files.length && !g.files.some(f => f.used) && new Set(g.files.map(f => `${f.name}|${date(f.born)}`)).size === 1;
+    if (!plain) return full;
+    const marked = g.files.filter(f => f.delete).length;
+    // keep the copy with the shortest path
+    const keeper = [...g.files].sort((a, b) => a.path.length - b.path.length)[0];
+    return h("details", { class: "obvious" }, h("summary", {},
+      h("span", { class: "path" }, `${first.name} · keep ${keeper.path.slice(0, keeper.path.lastIndexOf("/")) || "top level"}, remove ${g.count - 1}`),
+      h("span", { class: "meta" }, size(g.extra)),
+      marked ? chip("marked", COLORS.deleted) : btn("Do it", ev => { ev.preventDefault(); done("keep_only", { id: keeper.id }); })), full);
   };
   // Groups sharing a folder arrive next to each other: put one folder heading around them.
   const blocksOf = (groups, base) => {
@@ -274,11 +357,13 @@ async function duplicates() {
       ...cards.map(c => c[1]));
   };
   return [reviewTabs(), h("div", { class: "bar" }, h("h1", {}, "Duplicates"),
-    h("span", { class: "meta" }, total ? `${total.toLocaleString()} set${total === 1 ? "" : "s"} · ${size(extra)} in extra copies` : todoOnly ? "Nothing left to decide." : filtering("duplicates") ? "No matches." : "No identical files found.")),
+    h("span", { class: "meta" }, total ? `${total.toLocaleString()} set${total === 1 ? "" : "s"} · ${size(extra)} in extra copies` : todoOnly ? "Nothing left to decide." : filtering("duplicates") ? "No matches." : "No single files to review.")),
   total ? h("div", { class: "bar" }, h("span", { class: "meta" }, "Likely matches were compared by samples, not every byte."),
     btn("Verify all marked for deletion", async () => {
       if (await ask("Read every byte of the duplicates marked for deletion? On large files this can take hours. You can pause it.", { input: false, ok: "Verify" })) verify({ marked: true });
     })) : null,
+  await folderSets(verify),
+  total ? h("h2", {}, "Files") : null,
   filterBar("duplicates", show, { sorts: [["extra", "Most space to save"], ["size", "Largest file"], ["copies", "Most copies"], ["name", "Name"]] }),
   folderNav(below),
   windowed(blocksOf(first.groups, 0), { "data-list": "dupes", more: nextPage })].filter(Boolean);
@@ -509,6 +594,7 @@ const TASKS = {
   projects: ["Read project files", "Premiere and Final Cut projects"],
   candidates: ["Find files to review", "System files, caches, copies, unused footage"],
   slim: ["Mark project render files", "Final Cut renders, proxies and caches, marked to delete"],
+  folders: ["Compare whole folders", "Identical folders, contained copies and repeated projects"],
   moves: ["Suggest folders", "Dated events, libraries, backups"],
   build: ["Build the plan", "Plan 1 (Suggested) from the results"],
 };
@@ -937,6 +1023,21 @@ async function databasesCard(running) {
     create, ...data.databases.map(row));
 }
 
+async function protectedCard() {
+  const list = await call("protected");
+  const input = h("input", { type: "text", placeholder: "Folder path, e.g. Library/Masters", spellcheck: "false", "aria-label": "Folder to protect" });
+  const set = async args => {
+    try { await call("protect", args); } catch (e) { say(e.message || "Could not save"); return; }
+    show();
+  };
+  const add = () => { const path = input.value.trim().replace(/^\/+|\/+$/g, ""); if (path) set({ path, on: true }); };
+  input.onkeydown = ev => { if (ev.key === "Enter") { ev.preventDefault(); add(); } };
+  return h("div", { class: "card wide" }, h("h2", {}, "Protected folders"),
+    h("p", { class: "meta" }, "Bulk actions and suggestions never mark anything in these, and copies in them are kept. You can also protect a folder from its menu."),
+    ...list.map(f => h("div", { class: "bar" }, h("span", {}, f.path), btn("Stop protecting", () => set({ id: f.id, on: false })))),
+    h("div", { class: "bar" }, input, btn("Protect", add)));
+}
+
 async function setupPage() {
   const state = await call("index");
   const databases = await databasesCard(state.running);
@@ -945,6 +1046,7 @@ async function setupPage() {
     h("div", {}, h("b", {}, "Connect Agent"), h("small", {}, state.claude ? "Key set on this server. Finish the Mac steps." : "Let an AI agent help review your index. Takes five minutes.")),
     btn(state.claude ? "Open" : "Set up", () => go("agent"), state.claude ? "" : "pri"));
   return [h("div", { class: "bar" }, h("h1", {}, "Setup")), banner, fold(databases), fold(stepsCard(state)), ...[].concat(settingsCard(state)).map(c => fold(c)),
+    await protectedCard(),
     h("div", { class: "card wide" }, h("h2", {}, "Re-encode profiles"), h("p", { class: "meta" }, "The ffmpeg settings behind High, Medium and Low."), h("div", { class: "bar" }, btn("Edit profiles…", openProfiles)))];
 }
 

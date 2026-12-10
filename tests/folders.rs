@@ -1,0 +1,308 @@
+//! Folders and projects that repeat each other: what is found, and what may be thrown out.
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+
+use rusqlite::Connection;
+use serde_json::Value;
+use sortwhale::plan::{edit, Model};
+use sortwhale::{analyze, folders, projects, scan, slim};
+
+struct Site {
+    root: PathBuf,
+    con: Connection,
+}
+
+/// Files are named by their path; the same text means the same content.
+fn site(label: &str, files: &[(&str, &str)]) -> Site {
+    let base = std::env::temp_dir().join(format!("sortwhale-f-{}-{label}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let root = base.join("share");
+    for (rel, text) in files {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let (con, root) = scan::open(&root, &base.join("c.db")).unwrap();
+    let s = Site { root, con };
+    s.index();
+    s
+}
+
+impl Site {
+    fn index(&self) {
+        let con = &self.con;
+        scan::scan(con, &self.root, &HashSet::new(), &mut |_| Ok(())).unwrap();
+        scan::hash_candidates(con, &self.root, &mut |_| Ok(())).unwrap();
+        projects::read(con, &self.root, &mut |_, _, _| Ok(())).unwrap();
+        analyze::find_candidates(con).unwrap();
+        slim::find(con, &self.root).unwrap();
+        folders::find(con, &self.root).unwrap();
+    }
+
+    fn model(&self) -> Model<'_> {
+        Model::new(&self.con).unwrap()
+    }
+
+    fn node(&self, path: &str) -> i64 {
+        self.con.query_row("SELECT id FROM nodes WHERE path=?1", [path.as_bytes()], |r| r.get(0)).unwrap()
+    }
+
+    /// (kind, member paths) of every set
+    fn sets(&self) -> Vec<(String, Vec<String>)> {
+        let found = self.model().folder_sets(0, b"", false, 0, false).unwrap();
+        found["sets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                let mut paths: Vec<String> = s["members"].as_array().unwrap().iter().map(|m| m["path"].as_str().unwrap().into()).collect();
+                paths.sort();
+                (s["kind"].as_str().unwrap().into(), paths)
+            })
+            .collect()
+    }
+
+    fn set_of(&self, path: &str) -> i64 {
+        let found = self.model().folder_sets(0, b"", false, 0, false).unwrap();
+        let has = |s: &&Value| s["members"].as_array().unwrap().iter().any(|m| m["path"] == path);
+        found["sets"].as_array().unwrap().iter().find(has).unwrap()["id"].as_i64().unwrap()
+    }
+
+    fn keep(&self, set_with: &str, keep: &str) -> Result<(), String> {
+        let m = self.model();
+        let edits = m.keep_set(self.set_of(set_with), self.node(keep)).map_err(|e| e.to_string())?;
+        m.apply("user", "test", &edits).unwrap();
+        Ok(())
+    }
+
+    fn marked(&self, path: &str) -> bool {
+        self.model().refresh().unwrap();
+        self.con.query_row("SELECT dele FROM eff WHERE id=?1", [self.node(path)], |r| r.get(0)).unwrap()
+    }
+
+    fn file_sets(&self) -> i64 {
+        self.model().duplicates(0, "", false).unwrap()["total"].as_i64().unwrap()
+    }
+}
+
+fn list(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn identical_folders_make_one_card_at_the_top() {
+    let s = site("same", &[
+        ("Card/a.mov", "alpha-1"), ("Card/sub/b.mov", "bravo-22"), ("Card/sub/c.mov", "charlie-333"),
+        ("Backup/Card/a.mov", "alpha-1"), ("Backup/Card/sub/b.mov", "bravo-22"), ("Backup/Card/sub/c.mov", "charlie-333"),
+        ("Backup/Card/.DS_Store", "noise"), ("Backup/other.txt", "only here"),
+    ]);
+    assert_eq!(s.sets(), vec![("identical".to_string(), list(&["Backup/Card", "Card"]))]);
+    assert_eq!(s.file_sets(), 0, "the files are accounted for by the folder card");
+    s.keep("Card", "Card").unwrap();
+    assert!(s.marked("Backup/Card") && s.marked("Backup/Card/sub/b.mov") && !s.marked("Card"));
+    // choosing the other one instead swaps the mark
+    s.keep("Card", "Backup/Card").unwrap();
+    assert!(s.marked("Card") && !s.marked("Backup/Card"));
+}
+
+#[test]
+fn a_folder_inside_a_bigger_one_is_contained() {
+    let s = site("inside", &[
+        ("Archive/day/one.mov", "alpha-1"), ("Archive/two.mov", "bravo-22"), ("Archive/extra.mov", "extra-4444"),
+        ("Dump/one.mov", "alpha-1"), ("Dump/two.mov", "bravo-22"),
+    ]);
+    assert_eq!(s.sets(), vec![("contained".to_string(), list(&["Archive", "Dump"]))]);
+    assert!(s.keep("Dump", "Dump").is_err(), "the bigger folder is the one to keep");
+    s.keep("Dump", "Archive").unwrap();
+    assert!(s.marked("Dump") && !s.marked("Archive"));
+}
+
+#[test]
+fn two_copies_are_never_both_thrown_out() {
+    let s = site("loop", &[
+        ("A/x.mov", "alpha-1"), ("A/y.mov", "bravo-22"),
+        ("B/y.mov", "alpha-1"), ("B/z/x.mov", "bravo-22"),
+    ]);
+    assert_eq!(s.sets(), vec![("same".to_string(), list(&["A", "B"]))]);
+    s.keep("A", "A").unwrap();
+    let m = s.model();
+    m.apply("user", "test", &[edit(s.node("A"), "delete", Some("1"))]).unwrap();
+    assert!(s.marked("A") && s.marked("B"));
+    // asking to keep A lifts A's own mark
+    s.keep("A", "A").unwrap();
+    assert!(!s.marked("A") && s.marked("B"));
+    // one file of A marked on its own: throwing out B would now lose it
+    m.apply("user", "test", &[edit(s.node("B"), "delete", None), edit(s.node("A/x.mov"), "delete", Some("1"))]).unwrap();
+    assert!(s.keep("A", "A").unwrap_err().contains("no other copy"));
+    assert!(!s.marked("B"));
+}
+
+#[test]
+fn something_kept_private_or_skipped_blocks_it() {
+    let s = site("held", &[
+        ("A/x.mov", "alpha-1"), ("A/y.mov", "bravo-22"),
+        ("B/x.mov", "alpha-1"), ("B/y.mov", "bravo-22"),
+    ]);
+    let m = s.model();
+    m.apply("user", "test", &[edit(s.node("B/x.mov"), "private", Some("1"))]).unwrap();
+    assert!(s.keep("A", "A").unwrap_err().contains("private"));
+    assert!(!s.marked("B"));
+
+    fs::create_dir_all(s.root.join("A/#recycle")).unwrap();
+    s.index();
+    let found = s.model().folder_sets(0, b"", false, 0, false).unwrap();
+    assert!(found.to_string().contains("something in it was skipped"));
+}
+
+#[test]
+fn links_must_point_the_same_way() {
+    let s = site("links", &[("A/x.mov", "alpha-1"), ("A/y.mov", "bravo-22"), ("B/x.mov", "alpha-1"), ("B/y.mov", "bravo-22")]);
+    std::os::unix::fs::symlink("/somewhere/one", s.root.join("A/l")).unwrap();
+    std::os::unix::fs::symlink("/somewhere/two", s.root.join("B/l")).unwrap();
+    s.index();
+    assert!(s.sets().is_empty(), "{:?}", s.sets());
+}
+
+#[test]
+fn render_files_do_not_make_two_libraries_differ() {
+    let mut files = Vec::new();
+    for lib in ["Work/Film.fcpbundle", "Old/Film.fcpbundle"] {
+        for (rel, text) in [("Event/CurrentVersion.fcpevent", "database"), ("Event/Original Media/clip.mov", "footage-1234")] {
+            files.push((format!("{lib}/{rel}"), text));
+        }
+    }
+    files.push(("Work/Film.fcpbundle/Event/Render Files/r.mov".into(), "rendered-only-here"));
+    let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), *b)).collect();
+    let s = site("render", &files);
+    let sets = s.sets();
+    assert_eq!(sets.len(), 1, "{sets:?}");
+    assert_eq!(sets[0].0, "identical");
+    assert_eq!(s.file_sets(), 0);
+}
+
+#[test]
+fn projects_with_the_same_footage_are_only_shown() {
+    let s = site("media", &[
+        ("P/One.fcpbundle/E/CurrentVersion.fcpevent", "edit one"), ("P/One.fcpbundle/E/Original Media/c.mov", "footage-1234"),
+        ("Q/Two.fcpbundle/E/CurrentVersion.fcpevent", "edit two!"), ("Q/Two.fcpbundle/E/Original Media/c.mov", "footage-1234"),
+        ("loose/c.mov", "footage-1234"),
+    ]);
+    assert_eq!(s.sets(), vec![("media".to_string(), list(&["P/One.fcpbundle", "Q/Two.fcpbundle"]))]);
+    s.model().apply_suggestions().unwrap();
+    for path in ["P/One.fcpbundle", "Q/Two.fcpbundle", "P/One.fcpbundle/E/Original Media/c.mov", "Q/Two.fcpbundle/E/Original Media/c.mov"] {
+        assert!(!s.marked(path), "{path} must not be marked by the index");
+    }
+    s.keep("P/One.fcpbundle", "P/One.fcpbundle").unwrap();
+    assert!(s.marked("Q/Two.fcpbundle"));
+}
+
+#[test]
+fn suggestions_mark_the_folder_once_and_leave_one_copy_of_everything() {
+    let s = site("suggest", &[
+        ("A/x.mov", "alpha-1"), ("A/y.mov", "bravo-22"),
+        ("Longer/name/x.mov", "alpha-1"), ("Longer/name/y.mov", "bravo-22"),
+        ("z.mov", "alpha-1"),
+    ]);
+    s.model().apply_suggestions().unwrap();
+    assert!(s.marked("Longer/name") && !s.marked("A/x.mov") && !s.marked("A/y.mov"));
+    let direct: i64 = s.con.query_row(
+        "SELECT COUNT(*) FROM decisions d JOIN nodes n ON n.id=d.node_id WHERE d.field='delete' AND n.path>CAST('Longer/' AS BLOB) AND n.path<CAST('Longer0' AS BLOB) AND n.kind='file'",
+        [], |r| r.get(0)).unwrap();
+    assert_eq!(direct, 0, "the folder carries the mark");
+}
+
+#[test]
+fn a_full_check_that_differs_unmarks_the_folder() {
+    // two big files that agree where they are sampled and differ in between
+    let mut one = vec![7u8; 4_000_000];
+    let s = site("verify", &[("A/small.mov", "alpha-1"), ("B/small.mov", "alpha-1")]);
+    fs::write(s.root.join("A/big.mov"), &one).unwrap();
+    one[300_000] = 9;
+    fs::write(s.root.join("B/big.mov"), &one).unwrap();
+    s.index();
+    assert!(!s.sets().is_empty(), "the sampled pieces must not cover the changed byte");
+    s.keep("A", "A").unwrap();
+    let sets = s.model().sets_to_verify(None, Some(b"B"), false).unwrap();
+    let (_, differ) = scan::verify(&s.con, &s.root, &sets, &mut |_| Ok(())).unwrap();
+    assert!(!differ.is_empty());
+    assert!(!s.marked("B"));
+}
+
+#[test]
+fn a_part_copy_beside_two_whole_ones_is_one_card_not_one_per_folder() {
+    let mut files = Vec::new();
+    for top in ["One", "Two", "Part"] {
+        for day in ["d1", "d2", "d3"] {
+            if top == "Part" && day == "d3" {
+                continue;
+            }
+            for n in ["a", "b"] {
+                files.push((format!("{top}/{day}/{n}.mov"), format!("{day}-{n}-{}", day.repeat(3))));
+            }
+        }
+    }
+    let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let s = site("part", &files);
+    let sets = s.sets();
+    assert_eq!(sets.len(), 2, "{sets:?}");
+    assert_eq!(sets[0], ("identical".to_string(), list(&["One", "Two"])));
+    assert_eq!(sets[1].0, "contained");
+    assert!(sets[1].1.contains(&"Part".to_string()), "{sets:?}");
+    s.model().apply_suggestions().unwrap();
+    let whole = [s.marked("One"), s.marked("Two"), s.marked("Part")];
+    assert_eq!(whole.iter().filter(|m| **m).count(), 2, "one whole copy is left: {whole:?}");
+}
+
+#[test]
+fn a_folder_that_only_wraps_another_is_not_listed_twice() {
+    let s = site("wrap", &[
+        ("photos/2023/a.jpg", "alpha-1"), ("photos/2023/b.jpg", "bravo-22"),
+        ("old backup/photos 2023/a.jpg", "alpha-1"), ("old backup/photos 2023/b.jpg", "bravo-22"),
+    ]);
+    assert_eq!(s.sets(), vec![("identical".to_string(), list(&["old backup/photos 2023", "photos/2023"]))]);
+}
+
+#[test]
+fn protected_folders_are_never_marked_by_bulk_actions() {
+    let s = site("protect", &[
+        ("Masters/set/x.mov", "alpha-1"), ("Masters/set/y.mov", "bravo-22"),
+        ("A/x.mov", "alpha-1"), ("A/y.mov", "bravo-22"), ("loose.mov", "alpha-1"),
+    ]);
+    let m = s.model();
+    m.apply("index", "test", &[edit(s.node("Masters/set/x.mov"), "delete", Some("1"))]).unwrap();
+    m.protect(s.node("Masters"), true).unwrap();
+    assert!(!s.marked("Masters/set/x.mov"), "an earlier suggestion is taken back");
+    assert!(s.keep("A", "A").unwrap_err().contains("protected"));
+    let (edits, left) = m.keep_only(s.node("loose.mov")).unwrap();
+    assert!(left >= 1 && !edits.iter().any(|e| e.node == s.node("Masters/set/x.mov")));
+    m.apply_suggestions().unwrap();
+    assert!(!s.marked("Masters/set") && !s.marked("Masters/set/x.mov") && !s.marked("Masters/set/y.mov"));
+    assert!(s.marked("A"), "the other copy goes");
+}
+
+#[test]
+fn keep_only_leaves_private_and_kept_files() {
+    let s = site("held-files", &[("a/x.mov", "alpha-1"), ("b/x.mov", "alpha-1"), ("c/x.mov", "alpha-1"), ("d/x.mov", "alpha-1")]);
+    let m = s.model();
+    m.apply("user", "t", &[edit(s.node("b"), "private", Some("1")), edit(s.node("c/x.mov"), "delete", Some("0"))]).unwrap();
+    let (edits, left) = m.keep_only(s.node("a/x.mov")).unwrap();
+    assert_eq!(left, 2);
+    m.apply("user", "keep", &edits).unwrap();
+    assert!(s.marked("d/x.mov") && !s.marked("b/x.mov") && !s.marked("c/x.mov"));
+}
+
+#[test]
+fn everything_that_can_be_made_again_in_one_step() {
+    let s = site("spare", &[
+        ("Lib.fcpbundle/E/CurrentVersion.fcpevent", "database"), ("Lib.fcpbundle/E/Original Media/c.mov", "footage-1234"),
+        ("Lib.fcpbundle/E/Render Files/r.mov", "rendered-12345"), ("job/clip.pek", "peaks"), ("job/keep.pek", "peaks-too"),
+    ]);
+    let m = s.model();
+    m.apply("user", "t", &[edit(s.node("job/keep.pek"), "delete", Some("0"))]).unwrap();
+    let found = m.spare_summary().unwrap();
+    assert_eq!((found["files"].as_i64(), found["left"].as_i64()), (Some(2), Some(1)), "{found}");
+    m.mark_spare().unwrap();
+    assert!(s.marked("Lib.fcpbundle/E/Render Files") && s.marked("job/clip.pek") && !s.marked("job/keep.pek"));
+    assert!(!s.marked("Lib.fcpbundle/E/Original Media/c.mov"));
+}

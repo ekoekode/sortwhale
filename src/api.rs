@@ -19,7 +19,7 @@ struct View {
 }
 
 /// Routes whose answers take real work and only change when the data does.
-const CACHED: [&str; 9] = ["duplicates", "folders", "years", "moves", "deletions", "projects", "media_summary", "recode_list", "list"];
+const CACHED: [&str; 12] = ["protected", "spare", "folder_sets", "duplicates", "folders", "years", "moves", "deletions", "projects", "media_summary", "recode_list", "list"];
 const CACHE_ENTRIES: usize = 64;
 
 /// Answers shared by every connection that reads. Each is filed under the database's change
@@ -245,6 +245,13 @@ fn answer(model: &Model, route: &str, a: &Value) -> Result<Value> {
             let mut out = model.deletions(text(a, "category"), flag(&a["marked"]), score, sort, active)?;
             model.add_marks(out["rows"].as_array_mut().into_iter().flatten())?;
             out
+        }
+        "protected" => model.protected_list()?,
+        "spare" => model.spare_summary()?,
+        "folder_sets" => {
+            let offset = number(&a["offset"]).unwrap_or(0).max(0) as usize;
+            let min = number(&a["min"]).unwrap_or(0);
+            model.folder_sets(offset, &under, flag(&a["todo"]), min, sort == "space")?
         }
         "duplicates" => {
             let active = within(model, a, "duplicates", true)?;

@@ -184,7 +184,7 @@ fn index_records_each_task_and_counts_bytes() {
     assert_eq!(state["job"]["bytes"], 11 + 500 + 500);
     let tasks = state["tasks"].as_array().unwrap();
     let ids: Vec<&str> = tasks.iter().map(|t| t["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["scan", "ends", "samples", "media", "projects", "candidates", "slim", "moves", "build"]);
+    assert_eq!(ids, ["scan", "ends", "samples", "media", "projects", "candidates", "slim", "folders", "moves", "build"]);
     // media details wait for ffprobe, which a test machine may not have
     assert!(tasks.iter().all(|t| t["status"] == "done" || t["id"] == "media"), "{tasks:?}");
     assert_eq!(tasks[0]["count"], 3);
@@ -247,7 +247,7 @@ fn tasks_run_one_at_a_time_and_can_be_switched_off() {
     let state = wait(&site);
     assert_eq!((status(&state, "scan"), status(&state, "projects"), status(&state, "build")), ("done".into(), "never".into(), "done".into()));
     let enabled: Vec<bool> = state["tasks"].as_array().unwrap().iter().map(|t| t["enabled"].as_bool().unwrap()).collect();
-    assert_eq!(enabled, [true, true, true, true, false, false, false, false, true]);
+    assert_eq!(enabled, [true, true, true, true, false, false, false, false, false, true]);
     assert_eq!(site.post("index_run", TOKEN, &json!({ "phase": "suggestions" }).to_string()).0, 400);
     site.api("index_run", json!({ "tasks": ["moves"] }));
     assert_eq!(status(&wait(&site), "moves"), "done");
