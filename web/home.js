@@ -103,6 +103,7 @@ const chartKey = from => layout()[0] === "2col" ? `homechart-${from === "source"
 const chartPref = from => pref(chartKey(from)) || (layout()[0] === "2col" ? "sunburst" : "off");
 function homeChart(from, tree, openAt, up) {
   const kind_ = chartPref(from), svg = s("svg"), box = h("div", { class: "chart homechart" }, svg);
+  ringsOn(svg);
   const colour = from === "sorted" ? "moved" : from === "deleted" ? "deleted" : from === "recode" ? "recode" : "";
   // the chart code colours by flags, so say what this window means
   const dress = e => ({ ...e, flags: colour ? { [colour]: e.count } : {}, recode: e.marked === e.count ? { profile: "marked" } : null,
@@ -140,7 +141,7 @@ function homeChart(from, tree, openAt, up) {
       svg.append(hub, arrow);
     }
   };
-  setTimeout(draw); // once it is on the page, so a treemap knows its width
+  setTimeout(() => { draw(); paintCopies([box]); }); // once it is on the page, so a treemap knows its width
   return box;
 }
 
@@ -322,10 +323,76 @@ function paintLit(roots = [document]) {
 }
 let litAsked = 0;
 async function relight(roots) {
-  const mine = ++litAsked, found = litPicks.size ? await call("lit", { paths: [...litPicks] }) : {};
+  const mine = ++litAsked;
+  const wanted = home.tool === "duplicates" && (litPicks.size === 1 ? [...litPicks][0] : home.scope);
+  const [found, copies] = await Promise.all([litPicks.size ? call("lit", { paths: [...litPicks] }) : {}, wanted ? call("copies", { under: wanted }) : null]);
   if (mine !== litAsked) return;
   litAt = found;
+  copiesOf = copies?.files ? copies : null;
   paintLit(roots);
+  paintCopies(roots);
+  copiesNote(roots);
+}
+
+// ---------- duplicates: where the picked folder's copies are ----------
+let copiesOf = null;
+// rows carry the words; a chart shape only the outline
+function copyTag(el, text) {
+  // the folder tree is narrow, so its tag leaves the word out ("1 · 7")
+  const said = el.classList.contains("toolsrow") ? text.replace(/ cop(y|ies)$/, "") : text;
+  el.querySelector(".name")?.append(h("b", { class: "copytag", title: text }, said));
+}
+// In each window, the deepest row or shape shown that holds a copy; the five holding most, numbered.
+function paintCopies(roots = [document]) {
+  for (const root of roots) {
+    const all = [...root.querySelectorAll("[data-key^='home|'], .toolsleft [data-folder]")];
+    const panes = new Map();
+    for (const el of all) {
+      el.classList.remove("copyat", "selfheld");
+      el.querySelector(".copytag")?.remove();
+      const pane = el.closest(".toolsleft, .homepane") || root;
+      const kind = el.namespaceURI.includes("svg") ? "chart" : "list";
+      const key = panes.get(pane) || panes.set(pane, { chart: [], list: [] }).get(pane);
+      key[kind].push({ el, side: el.dataset.folder !== undefined ? "original" /* the Tools tree lists every folder */ : el.item.from, path: el.dataset.folder ?? el.item.path });
+    }
+    if (!copiesOf) continue;
+    for (const { chart, list } of panes.values()) {
+      for (const shown of [chart, list]) {
+        const hits = new Map();
+        for (const copy of copiesOf.at[shown[0]?.side] || []) {
+          let best = null;
+          for (const t of shown) if ((copy === t.path || copy.startsWith(t.path + "/")) && (!best || t.path.length > best.path.length)) best = t;
+          // the picked folder, and what is in it, is not "elsewhere"
+          if (best && best.path !== copiesOf.under && !best.path.startsWith(copiesOf.under + "/")) hits.set(best, (hits.get(best) || 0) + 1);
+        }
+        [...hits].sort((a, b) => b[1] - a[1]).slice(0, 5).forEach(([t, n], i) => {
+          t.el.classList.add("copyat");
+          copyTag(t.el, `${i + 1} · ${n.toLocaleString()} ${n === 1 ? "copy" : "copies"}`);
+        });
+        if (!copiesOf.elsewhere) for (const t of shown) if (t.path === copiesOf.under) {
+          t.el.classList.add("selfheld");
+          copyTag(t.el, "copies all inside");
+        }
+      }
+    }
+  }
+}
+// The same in words, above the tool's list.
+function copiesNote(roots = [document]) {
+  for (const root of roots) {
+    const pane = root.matches?.(".toolpane") ? root : root.querySelector(".toolpane");
+    if (!pane) continue;
+    pane.querySelector(".copiesnote")?.remove();
+    const c = copiesOf, list = pane.querySelector(".homelist");
+    if (!c || !list) continue;
+    const folder = c.under.split("/").pop();
+    list.before(h("div", { class: "copiesnote" + (c.elsewhere ? "" : " selfheld") },
+      h("b", {}, c.elsewhere ? `${c.elsewhere.toLocaleString()} of ${plural(c.files, "duplicated file")} in ${folder} also ${c.elsewhere === 1 ? "exists" : "exist"} elsewhere`
+        : `${folder} only repeats itself: every copy is inside it`),
+      ...c.top.map((t, i) => h("div", { class: "copyline", title: t.path }, h("i", {}, String(i + 1)), h("span", {}, t.path || "Top folder"),
+        h("small", {}, `${plural(t.files, "file")} · ${size(t.bytes)}`))),
+      c.more ? h("small", { class: "meta" }, `and ${plural(c.more, "more folder")}`) : null));
+  }
 }
 function unlight() { if (litPicks.size) { litPicks.clear(); relight(); } }
 // Every row of every tool: click picks it, ⌘ adds, ⇧ takes the range, click again lets go.

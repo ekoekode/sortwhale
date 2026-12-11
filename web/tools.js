@@ -64,6 +64,7 @@ const upFolder = () => { if (toolsAt.at) openFolder(toolsAt.at.split("/").slice(
 
 function toolsChart(tree, kind) {
   const svg = s("svg"), box = h("div", { class: "chart toolschart" }, svg);
+  ringsOn(svg);
   const flat = kind === "treemap";
   const draw = () => {
     const width = flat ? svg.clientWidth || 500 : 600, height = flat ? svg.clientHeight || 240 : 340;
@@ -111,7 +112,7 @@ function toolsChart(tree, kind) {
       svg.append(hub, arrow);
     }
   };
-  setTimeout(draw); // once it is on the page, so a treemap knows its width
+  setTimeout(() => { draw(); paintCopies([box]); }); // once it is on the page, so a treemap knows its width
   return box;
 }
 
@@ -119,19 +120,66 @@ function folderRow(e) {
   const el = h("button", { class: "toolsrow" + (e.hit ? "" : " none") + (toolsAt.picked === e.path ? " on" : ""), "data-folder": e.path, title: e.path },
     h("span", { class: "name" }, icon("folder"), h("span", {}, e.name)),
     h("span", { class: "splitbar" }, h("i", { style: `width:${Math.min(100, shareOf(e) * 100)}%` })),
-    h("span", { class: "meta" }, shareSaid(e)));
+    h("span", { class: "meta" }, byFiles() ? e.hit.toLocaleString() : size(e.hitsize)),
+    h("span", { class: "meta" }, byFiles() ? e.count.toLocaleString() : size(e.size)));
   el.onclick = () => chooseFolder(e);
   el.ondblclick = () => openFolder(e.path);
   return el;
+}
+
+// The folder list's columns: click a label to sort by it, again to turn it round.
+const total = e => byFiles() ? e.count : e.size;
+const flagged = e => byFiles() ? e.hit : e.hitsize;
+const SORTS = {
+  name: (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }),
+  hit: (a, b) => flagged(b) - flagged(a),
+  total: (a, b) => total(b) - total(a),
+};
+function sortedBy() {
+  const [key, turned] = (pref("toolssort_" + toolsAt.tool) || "hit").split(" ");
+  return [SORTS[key] ? key : "hit", turned === "turned"];
+}
+function folderHead() {
+  const [by, turned] = sortedBy();
+  const head = (key, label) => h("button", { class: key === by ? "on" : null, title: `Sort by ${label.toLowerCase()}`,
+    onclick: () => { pref("toolssort_" + toolsAt.tool, key === by && !turned ? key + " turned" : key); show(); } },
+    label, key === by ? h("i", {}, (key === "name") !== turned ? " ↑" : " ↓") : null);
+  return h("div", { class: "toolshead" }, head("name", "Name"),
+    h("span", {}, columnGrip(0), head("hit", tab().word)),
+    h("span", {}, columnGrip(1), head("total", byFiles() ? "Files" : "Size")));
+}
+
+// The two number columns can be dragged; the name takes what is left and never drops below its minimum.
+const COLUMNS_AT = [116, 68];
+const columnsNow = () => (pref("toolscols") || "").split(",").map(Number).filter(w => w > 0).length === 2 ? pref("toolscols").split(",").map(Number) : [...COLUMNS_AT];
+const columnsStyle = ([a, b]) => `--col1:${a}px;--col2:${b}px`;
+function columnGrip(which) {
+  const grip = h("i", { class: "grip", title: "Drag to resize, double-click to reset" });
+  const set = widths => { grip.closest(".toolsleft").style.cssText += ";" + columnsStyle(widths); };
+  grip.onpointerdown = ev => {
+    ev.preventDefault();
+    const cells = [...grip.closest(".toolshead").children].slice(1).map(c => c.getBoundingClientRect().width), from = ev.clientX;
+    let widths = cells;
+    grip.setPointerCapture(ev.pointerId);
+    grip.onpointermove = move => {
+      const by = move.clientX - from, fit = w => Math.round(Math.min(320, Math.max(60, w)));
+      // the first grip trades with the name; the second moves the line between the two numbers
+      widths = which === 0 ? [fit(cells[0] - by), fit(cells[1])] : [fit(cells[0] + by), fit(cells[1] - by)];
+      set(widths);
+    };
+    grip.onpointerup = () => { grip.onpointermove = grip.onpointerup = null; pref("toolscols", widths.map(Math.round).join(",")); };
+  };
+  grip.ondblclick = () => { pref("toolscols", ""); set(COLUMNS_AT); };
+  return grip;
 }
 
 async function toolsLeft(tree) {
   const kind = pref("toolschart") === "treemap" ? "treemap" : "sunburst", only = pref("toolsonly") === "1";
   const keep = (key, value) => { pref(key, value); show(); };
   const parts = tree.path.split("/").filter(Boolean);
-  const weigh = e => byFiles() ? e.hit : e.hitsize;
-  const rows = tree.children.filter(e => !only || e.hit).sort((a, b) => weigh(b) - weigh(a));
-  return h("section", { class: "toolsleft", style: `--c:${tab().colour}` },
+  const [by, turned] = sortedBy();
+  const rows = tree.children.filter(e => !only || e.hit).sort((a, b) => (turned ? -1 : 1) * SORTS[by](a, b));
+  return h("section", { class: "toolsleft", style: `--c:${tab().colour};${columnsStyle(columnsNow())}` },
     h("div", { class: "homebar" },
       h("div", { class: "seg" }, ...[["files", "Files"], ["space", "Space"]].map(([v, t]) =>
         h("button", { class: (v === "files") === byFiles() ? "on" : null, onclick: () => keep("toolsby_" + toolsAt.tool, v) }, t))),
@@ -141,8 +189,8 @@ async function toolsLeft(tree) {
     h("div", { class: "homebar" },
       h("div", { class: "crumbs" }, h("button", { onclick: () => openFolder("") }, "All folders"),
         ...parts.map((p, i) => h("button", { onclick: () => openFolder(parts.slice(0, i + 1).join("/")) }, p))),
-      h("label", { class: "todo" }, h("input", { type: "checkbox", checked: only ? "" : null, onchange: ev => keep("toolsonly", ev.target.checked ? "1" : "0") }), "Only these")),
-    h("div", { class: "toolsrows" }, ...rows.map(folderRow),
+      h("label", { class: "todo" }, h("input", { type: "checkbox", checked: only ? "" : null, onchange: ev => keep("toolsonly", ev.target.checked ? "1" : "0") }), "Hide folders with none")),
+    h("div", { class: "toolsrows" }, rows.length ? folderHead() : null, ...rows.map(folderRow),
       rows.length ? null : h("p", { class: "meta" }, tree.children.length ? "Nothing for this tool here." : "No folders inside this one.")));
 }
 
@@ -191,5 +239,6 @@ async function toolsPage() {
     toolsAt.at ? call("tool_tree", { tool: toolsAt.tool, at: "", depth: 1, ...shared() }).then(all => all.hitsize) : tree.hitsize,
     toolsLeft(tree), toolsDecisions(),
   ]);
+  setTimeout(() => relight()); // after the page is in place
   return [toolTabs(toolsAt.tool, total), h("div", { class: "toolspage" }, left, right)];
 }

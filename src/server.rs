@@ -197,7 +197,7 @@ pub(crate) fn backup_is_current(db: &Path) -> bool {
 
 const LANES: usize = 3;
 /// Requests that only read, and may be answered beside each other.
-const SIDE_BY_SIDE: [&str; 38] = ["summary", "branches", "sides", "stats", "tool_tree", "tool", "tool_media", "tool_moves", "tool_projects", "project_dates", "keeper_rules", "rules_preview", "like_preview", "only_here", "leftovers", "protected", "spare", "folder_sets", "list", "search", "info", "tags", "moves", "years", "media_summary", "recode_list", "projects", "folders",
+const SIDE_BY_SIDE: [&str; 39] = ["copies", "summary", "branches", "sides", "stats", "tool_tree", "tool", "tool_media", "tool_moves", "tool_projects", "project_dates", "keeper_rules", "rules_preview", "like_preview", "only_here", "leftovers", "protected", "spare", "folder_sets", "list", "search", "info", "tags", "moves", "years", "media_summary", "recode_list", "projects", "folders",
     "deletions", "duplicates", "diff", "tiers", "pile", "conflicts", "history", "changes", "branch_changes", "compare"];
 
 struct Lane {
@@ -331,6 +331,9 @@ fn begin(options: Options) -> Result<Running> {
             let mut stage = locked(&work.stage);
             (stage.0, stage.1) = (n, t.to_string());
         };
+        if let Some(folder) = db.parent() {
+            reencode::remember_in(folder);
+        }
         match open_app(&db, claude, moves, pace, &say) {
             Ok(app) => {
                 // the Setup and Index pages ask for these first; asked here, they are ready when the page is
@@ -1057,6 +1060,20 @@ impl Server {
     /// The list of databases, switching between them, new ones and deleting.
     /// Profiles, sample tests and the queue of files to re-encode.
     fn reencode(&self, route: &str, a: &Value) -> Result<Value> {
+        // testing takes a while, so it runs without holding up the page
+        if route == "recode_hardware" {
+            let action = a["action"].as_str().unwrap_or("");
+            if !action.is_empty() && self.app()?.encoder.busy() {
+                return Err("Wait for the encoding to finish".into());
+            }
+            match action {
+                "test" => reencode::test_hardware(),
+                "off" => reencode::set_hardware_off(Some("Turned off by you")),
+                "on" => reencode::set_hardware_off(None),
+                _ => {}
+            }
+            return Ok(reencode::encoder_info());
+        }
         let db = locked(&self.db).clone();
         let mut app = self.app()?;
         let App { con, job, runner, encoder, .. } = &mut *app;

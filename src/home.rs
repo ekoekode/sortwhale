@@ -234,6 +234,70 @@ impl Model<'_> {
         Ok(out.iter().map(|(key, _, found)| (key.to_string(), found.iter().take(2000).map(|p| json!(name(p))).collect())).collect::<serde_json::Map<_, _>>().into())
     }
 
+    /// Where the copies of a folder's duplicated files are, outside that folder: their places in
+    /// each window, and the folders holding the most of them. `elsewhere` is how many of the
+    /// folder's duplicated files have a copy outside it; none means it only repeats itself.
+    pub fn copies(&self, under: &[u8]) -> Result<Value> {
+        const MOST: usize = 20_000;
+        self.refresh()?;
+        if under.is_empty() {
+            return Ok(json!({}));
+        }
+        let places = self.places()?;
+        let (low, high) = below(under);
+        let mine: Vec<(i64, String)> = self
+            .con
+            .prepare(&format!(
+                "SELECT id,sample_hash FROM nodes WHERE ((path>?1 AND path<?2) OR path=?3) AND present=1 AND kind='file' AND size>0 AND sample_hash IS NOT NULL LIMIT {MOST}"
+            ))?
+            .query_map(params![low, high, under], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut q = self.con.prepare(&format!(
+            "SELECT {COLUMNS} FROM nodes n JOIN eff e ON e.id=n.id WHERE n.sample_hash=?1 AND n.present=1 AND n.kind='file'"
+        ))?;
+        let mut asked: HashMap<&str, bool> = HashMap::new(); // by content: is there a copy outside?
+        let (mut files, mut elsewhere) = (0, 0);
+        let mut at: [(&str, Side, BTreeSet<Vec<u8>>); 5] = [("original", Side::Original, BTreeSet::new()), ("source", Side::Source, BTreeSet::new()),
+            ("sorted", Side::Sorted, BTreeSet::new()), ("recode", Side::Recode, BTreeSet::new()), ("deleted", Side::Deleted, BTreeSet::new())];
+        let mut folders: HashMap<Vec<u8>, (i64, i64)> = HashMap::new(); // original folder: copies, bytes
+        let mut copied: HashSet<&str> = HashSet::new();
+        for (_, digest) in &mine {
+            if let Some(outside) = asked.get(digest.as_str()) {
+                if copied.contains(digest.as_str()) {
+                    files += 1;
+                    elsewhere += i64::from(*outside);
+                }
+                continue;
+            }
+            let all: Vec<File> = q.query_map([digest], read)?.collect::<rusqlite::Result<_>>()?;
+            let outside: Vec<&File> = all.iter().filter(|f| !inside(&f.path, under)).collect();
+            asked.insert(digest, !outside.is_empty());
+            if all.len() < 2 {
+                continue;
+            }
+            copied.insert(digest);
+            files += 1;
+            elsewhere += i64::from(!outside.is_empty());
+            for f in outside {
+                let folder = f.path.iter().rposition(|&c| c == b'/').map_or(&b""[..], |i| &f.path[..i]);
+                let total = folders.entry(folder.to_vec()).or_default();
+                total.0 += 1;
+                total.1 += f.size;
+                for (_, side, found) in at.iter_mut() {
+                    if places.holds(*side, f) && found.len() < 5000 {
+                        found.insert(shown(*side, f).to_vec());
+                    }
+                }
+            }
+        }
+        let mut top: Vec<(Vec<u8>, (i64, i64))> = folders.into_iter().collect();
+        top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let more = top.len().saturating_sub(5);
+        let top: Vec<Value> = top.iter().take(5).map(|(p, (n, bytes))| json!({ "path": name(p), "files": n, "bytes": bytes })).collect();
+        let at: serde_json::Map<_, _> = at.iter().map(|(key, _, found)| (key.to_string(), found.iter().map(|p| json!(name(p))).collect())).collect();
+        Ok(json!({ "under": name(under), "files": files, "elsewhere": elsewhere, "top": top, "more": more, "at": at, "partial": mine.len() == MOST }))
+    }
+
     /// The files one of the two small indexes holds.
     fn listed(&self, index: &str, test: &str) -> Result<Vec<File>> {
         let mut q = self.con.prepare(&format!(

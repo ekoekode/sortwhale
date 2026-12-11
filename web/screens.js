@@ -1245,6 +1245,23 @@ async function protectedCard() {
     h("div", { class: "bar" }, input, btn("Protect", add)));
 }
 
+// The hardware video encoder: tested once for this machine, switched off if it fails a file.
+async function hardwareCard() {
+  const card = h("div", { class: "card wide" });
+  const draw = info => {
+    const act = (label, action, kind) => btn(label, async ev => {
+      ev.target.disabled = true;
+      if (action === "test") ev.target.textContent = "Testing…";
+      try { draw(await call("recode_hardware", { action })); } catch (e) { say(e.message, null, true); draw(info); }
+    }, kind);
+    const said = info.hardware ? `On: ${info.name}.` : info.found ? `Off, so video is encoded in software. ${info.off || ""}` : "None found on this server, so video is encoded in software.";
+    card.replaceChildren(h("h2", {}, "Hardware encoder"), h("p", { class: "meta" }, said),
+      h("div", { class: "bar" }, info.hardware ? act("Turn off", "off") : info.found ? act("Turn on", "on", "pri") : null, act("Test again", "test")));
+  };
+  draw(await call("recode_hardware"));
+  return card;
+}
+
 async function setupPage() {
   const state = await call("index");
   const databases = await databasesCard(state.running);
@@ -1254,6 +1271,7 @@ async function setupPage() {
     btn(state.claude ? "Open" : "Set up", () => go("agent"), state.claude ? "" : "pri"));
   return [h("div", { class: "bar" }, h("h1", {}, "Setup")), banner, fold(databases), fold(stepsCard(state)), ...[].concat(settingsCard(state)).map(c => fold(c)),
     await protectedCard(),
+    await hardwareCard(),
     h("div", { class: "card wide" }, h("h2", {}, "Re-encode profiles"), h("p", { class: "meta" }, "The ffmpeg settings behind High, Medium and Low."), h("div", { class: "bar" }, btn("Edit profiles…", openProfiles)))];
 }
 

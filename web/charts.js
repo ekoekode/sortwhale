@@ -397,6 +397,7 @@ async function drawPane(side) {
 function buildPane(side) {
   const p = panes[side];
   p.svg = s("svg"); p.shapes = new Map(); p.drawn = null;
+  ringsOn(p.svg);
   p.title = h("h1"); p.crumbs = h("div", { class: "crumbs" }); p.list = h("div", { class: "list", "data-list": side, role: "listbox", "aria-multiselectable": "true" });
   p.list.onclick = ev => { if (ev.target === p.list) clearSelection(); };
   // dropping on the empty part of a plan's list moves into the folder it is showing

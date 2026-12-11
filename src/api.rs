@@ -319,6 +319,7 @@ fn answer(model: &Model, route: &str, a: &Value) -> Result<Value> {
         "tool_moves" => model.tool_moves(a)?,
         "tool_projects" => model.tool_projects(a)?,
         "sides" => model.side_list_with(text(a, "side"), text(a, "at"), a["depth"].as_u64().unwrap_or(0).min(6) as usize, flag(&a["hide"]), a)?,
+        "copies" => model.copies(&raw(text(a, "under")))?,
         "lit" => model.lit(&a["paths"].as_array().into_iter().flatten().filter_map(Value::as_str).map(raw).collect::<Vec<_>>())?,
         "project_dates" => model.project_dates()?,
         "keeper_rules" => model.keeper_rules()?,

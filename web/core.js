@@ -53,6 +53,31 @@ function h(tag, attrs = {}, ...kids) {
   el.append(...kids.filter(x => x != null));
   return el;
 }
+// A marked shape's outline is drawn again above everything, so a neighbour never covers part of it,
+// and cut to the shape, so it lies inside it.
+let rings = 0;
+function ringsOn(svg) {
+  let layer;
+  const watch = new MutationObserver(() => {
+    layer?.remove();
+    layer = s("g", { class: "rings" });
+    for (const el of svg.querySelectorAll(".shape:is(.sel,.on,.lit,.copyat,.selfheld)")) {
+      // only the geometry: nothing that looks for chart items may find the copy
+      const same = attrs => {
+        const made = s(el.tagName, attrs);
+        for (const name of ["d", "x", "y", "width", "height", "rx"]) if (el.hasAttribute(name)) made.setAttribute(name, el.getAttribute(name));
+        return made;
+      };
+      const id = `ring${++rings}`, clip = s("clipPath", { id });
+      clip.append(same({}));
+      const kind = el.classList.contains("selfheld") ? "ring copy dashed" : el.classList.contains("copyat") ? "ring copy" : "ring";
+      layer.append(clip, same({ class: kind, "clip-path": `url(#${id})` }));
+    }
+    svg.append(layer);
+    watch.takeRecords(); // our own change
+  });
+  watch.observe(svg, { subtree: true, childList: true, attributes: true, attributeFilter: ["class", "d", "x", "y", "width", "height"] });
+}
 const s = (tag, attrs = {}) => {
   const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
   for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
@@ -211,7 +236,7 @@ function preparing(info) {
 }
 
 // Questions that only read: while one is on its way, asking it again shares the answer.
-const READS = new Set(["summary", "tool_tree", "index", "list", "moves", "years", "media_summary", "recode_list", "branches", "deletions", "project_dates", "protected", "spare", "keeper_rules", "rules_preview", "like_preview", "only_here", "leftovers", "folder_sets", "duplicates", "conflicts", "folders", "projects", "search", "tags", "info", "history", "changes", "tiers", "pile", "diff", "compare", "sides", "stats", "tool", "tool_media", "tool_moves", "tool_projects", "lit"]);
+const READS = new Set(["summary", "tool_tree", "index", "list", "moves", "years", "media_summary", "recode_list", "branches", "deletions", "project_dates", "protected", "spare", "keeper_rules", "rules_preview", "like_preview", "only_here", "leftovers", "folder_sets", "duplicates", "conflicts", "folders", "projects", "search", "tags", "info", "history", "changes", "tiers", "pile", "diff", "compare", "sides", "stats", "tool", "tool_media", "tool_moves", "tool_projects", "lit", "copies"]);
 const flying = new Map();
 function call(route, args = {}) {
   if (!READS.has(route) || args.action) return ask1(route, args); // a branch action changes things

@@ -68,43 +68,129 @@ fn render_device() -> Option<String> {
     found.first().map(|n| format!("/dev/dri/{n}"))
 }
 
-/// HEVC in hardware if there is any, else H.264 in hardware, else none. Turn off with SORTWHALE_HWACCEL=0.
+/// What was found, and why it is not being used if it is switched off.
+#[derive(Clone, Default)]
+struct State {
+    found: Option<Hardware>,
+    off: Option<String>,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+static REMEMBER: OnceLock<PathBuf> = OnceLock::new();
+
+/// Keep the answer in `folder`, beside the databases, so the slow test runs once for this machine.
+pub fn remember_in(folder: &Path) {
+    let _ = REMEMBER.set(folder.join("hardware.json"));
+}
+
+/// What the answer depends on: a different ffmpeg or graphics device means asking again.
+fn machine(ffmpeg: &Path) -> String {
+    let stamp = std::fs::metadata(ffmpeg).ok().map(|m| (m.len(), m.modified().ok()));
+    format!("{ffmpeg:?} {stamp:?} {:?}", render_device())
+}
+
+fn hevc_or_h264(codec: &str) -> &'static str {
+    if codec == "hevc" { "hevc" } else { "h264" }
+}
+
+fn api_name(api: &str) -> Option<&'static str> {
+    ["videotoolbox", "nvenc", "vaapi", "qsv"].into_iter().find(|a| *a == api)
+}
+
+fn recall(file: &Path, key: &str) -> Option<State> {
+    let v: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    if v["machine"].as_str()? != key {
+        return None;
+    }
+    let found = v["api"].as_str().and_then(api_name).map(|api| {
+        let codec = hevc_or_h264(v["codec"].as_str().unwrap_or(""));
+        Hardware { codec, api, encoder: format!("{codec}_{api}"), device: render_device() }
+    });
+    Some(State { found, off: v["off"].as_str().map(String::from) })
+}
+
+fn keep(state: &State, key: &str) {
+    let Some(file) = REMEMBER.get() else { return };
+    let v = json!({ "machine": key, "codec": state.found.as_ref().map(|h| h.codec), "api": state.found.as_ref().map(|h| h.api), "off": state.off });
+    let _ = std::fs::write(file, v.to_string()); // not kept: it is only asked again
+}
+
+/// HEVC in hardware if there is any, else H.264 in hardware, else none.
+fn detect(ffmpeg: &Path) -> Option<Hardware> {
+    let device = render_device();
+    for codec in ["hevc", "h264"] {
+        for api in ["videotoolbox", "nvenc", "vaapi", "qsv"] {
+            let encoder = format!("{codec}_{api}");
+            let ok = match api {
+                "vaapi" => device.as_deref().is_some_and(|d| try_encoder(ffmpeg, &["-vaapi_device", d, "-vf", "format=nv12,hwupload", "-c:v", &encoder])),
+                _ => try_encoder(ffmpeg, &["-c:v", &encoder]),
+            };
+            if ok {
+                return Some(Hardware { codec: hevc_or_h264(codec), api: api_name(api)?, encoder, device: device.clone() });
+            }
+        }
+    }
+    None
+}
+
+/// The state, from memory, else from the file, else by testing. `again` tests whatever is saved.
+/// While a test runs, others still read the old answer.
+fn state(again: bool) -> State {
+    static TESTING: Mutex<()> = Mutex::new(());
+    if std::env::var("SORTWHALE_HWACCEL").is_ok_and(|v| v == "0") {
+        return State::default(); // switched off for this server: nothing is tested
+    }
+    let held = || locked(&STATE).clone();
+    if let (false, Some(state)) = (again, held()) {
+        return state;
+    }
+    let _one_at_a_time = locked(&TESTING);
+    if let (false, Some(state)) = (again, held()) {
+        return state;
+    }
+    let Some(ffmpeg) = probe::find("ffmpeg") else { return State::default() };
+    let key = machine(&ffmpeg);
+    let state = REMEMBER.get().filter(|_| !again).and_then(|f| recall(f, &key)).unwrap_or_else(|| {
+        let state = State { found: detect(&ffmpeg), off: None };
+        keep(&state, &key);
+        state
+    });
+    *locked(&STATE) = Some(state.clone());
+    state
+}
+
+/// The hardware encoder to use, if there is one and it is on. SORTWHALE_HWACCEL=0 turns it off.
 pub fn hardware() -> Option<Hardware> {
-    static FOUND: OnceLock<Option<Hardware>> = OnceLock::new();
-    FOUND
-        .get_or_init(|| {
-            if std::env::var("SORTWHALE_HWACCEL").is_ok_and(|v| v == "0") {
-                return None;
-            }
-            let ffmpeg = probe::find("ffmpeg")?;
-            let device = render_device();
-            for codec in ["hevc", "h264"] {
-                for api in ["videotoolbox", "nvenc", "vaapi", "qsv"] {
-                    let encoder = format!("{codec}_{api}");
-                    let ok = match api {
-                        "vaapi" => device.as_deref().is_some_and(|d| try_encoder(&ffmpeg, &["-vaapi_device", d, "-vf", "format=nv12,hwupload", "-c:v", &encoder])),
-                        _ => try_encoder(&ffmpeg, &["-c:v", &encoder]),
-                    };
-                    if ok {
-                        let api: &'static str = match api { "videotoolbox" => "videotoolbox", "nvenc" => "nvenc", "vaapi" => "vaapi", _ => "qsv" };
-                        return Some(Hardware { codec: if codec == "hevc" { "hevc" } else { "h264" }, api, encoder, device: device.clone() });
-                    }
-                }
-            }
-            None
-        })
-        .clone()
+    let state = state(false);
+    state.found.filter(|_| state.off.is_none())
+}
+
+/// Switch the hardware encoder off (`why`) or back on (None). Stays so after a restart.
+pub fn set_hardware_off(why: Option<&str>) {
+    let mut now = state(false);
+    now.off = why.map(String::from);
+    if let Some(ffmpeg) = probe::find("ffmpeg") {
+        keep(&now, &machine(&ffmpeg));
+    }
+    *locked(&STATE) = Some(now);
+}
+
+/// Test the machine again, which also switches back on what is found.
+pub fn test_hardware() {
+    state(true);
 }
 
 /// What the built-in profiles are using, for the page.
 pub fn encoder_info() -> Value {
+    let state = state(false);
+    let called = |h: &Hardware| format!("{} ({})", if h.codec == "hevc" { "HEVC" } else { "H.264" }, h.api);
+    let found = state.found.as_ref().map(called);
     match hardware() {
-        Some(h) => json!({ "hardware": true, "codec": h.codec, "name": format!("{} ({})", if h.codec == "hevc" { "HEVC" } else { "H.264" }, h.api), "encoder": h.encoder }),
-        None => json!({ "hardware": false, "codec": "h264", "name": "H.264 (software)", "encoder": "libx264" }),
+        Some(h) => json!({ "hardware": true, "codec": h.codec, "name": called(&h), "encoder": h.encoder, "found": found }),
+        None => json!({ "hardware": false, "codec": "h264", "name": "H.264 (software)", "encoder": "libx264", "found": found, "off": state.off }),
     }
 }
 
-/// The built-in profile for one level and kind: (extension, arguments). `{in}` and `{out}` stand for the files.
 /// With no hardware it is H.264 in software; with hardware, whatever it offers (HEVC first).
 /// None of them changes the size or frame rate of the picture, and video keeps every audio track.
 /// The extension "same" means the original's, wherever it can hold the result (see `fit`).
@@ -713,7 +799,7 @@ impl Encoder {
         }
         self.spawn("Re-encoding", move |shared, db| {
             let con = db::connect(db)?;
-            let profiles = profiles(&con)?;
+            let mut chosen_profiles = profiles(&con)?;
             let chosen = crate::jobs::settings(&con)?;
             let mut governor = Governor::new(chosen["autopause"].as_bool().unwrap_or(true), Machine::default()).full_speed(chosen["fullspeed"] == true);
             let total: i64 = con.query_row("SELECT COUNT(*) FROM reencodes WHERE status='waiting'", [], |r| r.get(0))?;
@@ -764,7 +850,7 @@ impl Encoder {
                     }
                 };
                 let kind = kind_of(&info);
-                let spec = &profiles[&profile][kind];
+                let spec = &chosen_profiles[&profile][kind];
                 let (template, ext) = (spec["args"].as_str().unwrap_or(""), spec["ext"].as_str().unwrap_or(SAME));
                 let place = match place {
                     Some(p) => p,
@@ -804,9 +890,14 @@ impl Encoder {
                 let mut result = run_ffmpeg(&ffmpeg, &args, length, shared, &|p| locked(&shared.state)["progress"] = p.into(), Some(&mut governor));
                 if let (Err(e), Some((_, sargs))) = (&result, &soft) {
                     if e != "stopped" {
+                        let said: String = format!("Failed on {}: {e}", name(&dst)).chars().take(300).collect();
                         let _ = std::fs::remove_file(&tmp);
                         let again = command(sargs, &safe_input(&input), &tmp, None)?;
                         result = run_ffmpeg(&ffmpeg, &again, length, shared, &|p| locked(&shared.state)["progress"] = p.into(), Some(&mut governor));
+                        // software managed what the hardware could not: leave the hardware off from now on
+                        if result.is_ok() {
+                            set_hardware_off(Some(&said));
+                        }
                     }
                 }
                 match result {
@@ -847,6 +938,7 @@ impl Encoder {
                     },
                 }
                 done += 1;
+                chosen_profiles = profiles(&con)?; // the built-ins change if the hardware was switched off
             }
         })
     }
@@ -1091,6 +1183,18 @@ pub fn sample_path(con: &Connection, db: &Path, id: i64, watch: bool) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hardware_answer_is_kept_for_this_machine_only() {
+        let file = std::env::temp_dir().join(format!("sortwhale-hw-{}.json", std::process::id()));
+        std::fs::write(&file, json!({ "machine": "this", "codec": "hevc", "api": "vaapi", "off": "Failed on a.mov" }).to_string()).unwrap();
+        let kept = recall(&file, "this").unwrap();
+        assert_eq!((kept.found.map(|h| h.encoder), kept.off.as_deref()), (Some("hevc_vaapi".to_string()), Some("Failed on a.mov")));
+        assert!(recall(&file, "another ffmpeg").is_none());
+        std::fs::write(&file, json!({ "machine": "this", "api": null }).to_string()).unwrap();
+        assert!(recall(&file, "this").unwrap().found.is_none(), "nothing found is kept too");
+        std::fs::remove_file(file).unwrap();
+    }
 
     #[test]
     fn a_turned_phone_video_is_the_same_picture() {

@@ -27,7 +27,7 @@ async function openProfiles() {
   const close = () => { d.close(); d.remove(); };
   d.oncancel = () => d.remove();
   d.append(h("div", { class: "bar" }, h("h2", {}, "Re-encode profiles"), h("span", { class: "grow" }), btn("Test…", () => { close(); openTest(); }), btn("Close", close)),
-    h("p", { class: "meta" }, `Built-in video profiles use ${data.encoder.name}${data.encoder.hardware ? ", found on this server" : ": no hardware encoder was found"}. If a hardware encode fails the built-in falls back to H.264 software.`),
+    h("p", { class: "meta" }, `Built-in video profiles use ${data.encoder.name}${data.encoder.hardware ? ", found on this server" : ": no hardware encoder was found"}. If a hardware encode fails, the file is encoded in software and the hardware is switched off until you turn it back on in Setup.`),
     h("p", { class: "meta" }, "Each profile is ffmpeg's arguments on one line. {in} and {out} stand for the files, and {out} comes last. Leave a box blank to use the built-in, shown in grey. Video profiles apply to files with a picture, audio profiles to the rest. Nothing runs through a shell."),
     ...(data.tools.ffmpeg ? [] : [h("p", { class: "meta", style: `color:${COLORS.deleted}` }, "ffmpeg was not found, so testing and encoding are off.")]),
     ...Object.keys(PROFILE_NAMES).flatMap(p => [field(p, "video"), field(p, "audio")]),

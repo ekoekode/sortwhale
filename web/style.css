@@ -93,7 +93,6 @@ svg .shape.thin{stroke:none}
 .chart.waiting::after{content:"";position:absolute;left:35%;right:35%;bottom:3px;height:2px;border-radius:2px;background:var(--aqua);animation:fetching .9s ease-in-out infinite alternate}
 @keyframes fetching{from{opacity:.15}to{opacity:1}}
 .list.waiting{opacity:.45;pointer-events:none;transition:opacity .2s .15s}
-svg .shape.sel{stroke:#fff;stroke-width:3}
 svg text{font:600 11px var(--sans);fill:#1a1a1c;pointer-events:none}
 svg .hub{cursor:pointer;fill:transparent;transition:fill .25s}
 svg .hub:hover{fill:rgba(246,196,83,.2)}
@@ -692,17 +691,18 @@ dialog.retest .card .bar input[type=range]{flex:1;min-width:80px}
 #busybar{position:fixed;left:0;right:0;top:0;height:3px;z-index:60;overflow:hidden;pointer-events:none}
 #busybar i{position:absolute;top:0;bottom:0;width:35%;border-radius:3px;background:linear-gradient(90deg,transparent,var(--gold,#e8b84a),transparent);animation:busybar 1.1s ease-in-out infinite}
 @keyframes busybar{from{left:-35%}to{left:100%}}
-#slownote{position:fixed;left:50%;top:5px;transform:translateX(-50%);z-index:60;display:flex;gap:10px;align-items:center;padding:8px 14px;border-radius:999px;background:var(--panel,#1c1c20);border:1px solid var(--line,#333);font-size:13px;box-shadow:0 6px 24px #0006;pointer-events:none}
+#slownote{position:fixed;left:50%;top:5px;transform:translateX(-50%);z-index:60;display:flex;gap:10px;align-items:center;padding:8px 14px;border-radius:999px;background:#f6c453;color:#231a02;border:1px solid #f6c453;font-size:13px;box-shadow:0 6px 24px #0006;pointer-events:none}
+#slownote .dots i{background:#231a02}
 #slownote[hidden],#busybar[hidden]{display:none}
 /* all at the very top, moving down only to make room for each other */
 body:has(#toast.up) #slownote:not([hidden]){top:60px}
-body:has(#slownote:not([hidden])) #preparing,body:has(#toast.up) #preparing{top:60px}
-body:has(#toast.up):has(#slownote:not([hidden])) #preparing{top:104px}
+/* getting the index ready: in the middle of the screen, the app blurred behind it */
+body:has(#preparing) .app{filter:blur(7px) brightness(.7)}
 .dots{display:inline-flex;gap:4px}
 .dots i{width:6px;height:6px;border-radius:50%;background:currentColor;opacity:.35;animation:blink 1.2s infinite}
 .dots i:nth-child(2){animation-delay:.2s}.dots i:nth-child(3){animation-delay:.4s}
 @keyframes blink{40%{opacity:1}}
-#preparing{left:50%;top:5px;transform:translateX(-50%);position:fixed;z-index:70;width:min(340px,92vw);box-sizing:border-box;padding:14px 16px;border-radius:14px;background:var(--panel,#1c1c20);border:1px solid var(--line,#333);box-shadow:0 10px 34px #0008;pointer-events:none}
+#preparing{left:50%;top:50%;transform:translate(-50%,-50%);position:fixed;max-height:92vh;overflow:auto;z-index:70;width:min(340px,92vw);box-sizing:border-box;padding:14px 16px;border-radius:14px;background:var(--panel,#1c1c20);border:1px solid var(--line,#333);box-shadow:0 10px 34px #0008;pointer-events:none}
 #preparing .ptitle{display:block;margin-bottom:9px;font-size:14px}
 #preparing.failed .ptitle,#preparing.failed .pnow{color:#f87171}
 .pbar{height:5px;border-radius:5px;background:#ffffff14;overflow:hidden;margin-bottom:10px}
@@ -948,10 +948,27 @@ dialog.treebox .treenew input{flex:1;min-width:0}
 .toolschart{flex:0 0 250px;min-height:0;padding:4px 8px}
 .toolschart svg{width:100%;height:100%}
 .toolschart .shape{cursor:pointer;stroke:var(--bg,#161618);stroke-width:1}
-.toolschart .shape.on{stroke:#f6c453;stroke-width:2.5}
 .toolschart .fill,.toolschart text{pointer-events:none}
 .toolsrows{flex:1;min-height:100px;overflow:auto;padding:4px;scrollbar-width:thin;scrollbar-color:#45454d transparent}
-.toolsrow{display:grid;grid-template-columns:minmax(0,1fr) minmax(50px,110px) minmax(96px,auto);align-items:center;gap:10px;width:100%;padding:3px 8px;border:1px solid transparent;border-radius:8px;background:none;color:var(--text);font:12.5px/1.35 var(--sans);text-align:left;cursor:pointer}
+.toolsrow,.toolshead{display:grid;grid-template-columns:minmax(150px,1fr) minmax(60px,var(--col1,116px)) minmax(60px,var(--col2,68px))}
+.toolsrow{align-items:center;gap:10px;width:100%;padding:3px 8px;border:1px solid transparent;border-radius:8px;background:none;color:var(--text);font:12.5px/1.35 var(--sans);text-align:left;cursor:pointer}
+.toolshead{position:sticky;top:-4px;z-index:2;gap:10px;margin-top:-4px;padding:6px 9px 4px;background:var(--panel,#17171a);border-bottom:1px solid var(--line,#333)}
+.toolshead>span{position:relative;display:flex;justify-content:flex-end;min-width:0}
+.toolshead button{padding:0;border:0;background:none;color:var(--mute);font:600 11.5px/1.35 var(--sans);text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
+.toolshead>span button{padding-right:6px;text-align:right}
+.toolshead button.on{color:var(--text)}
+.toolshead button i{font-style:normal}
+.toolshead .grip{position:absolute;left:-9px;top:-4px;bottom:-4px;width:9px;cursor:col-resize;touch-action:none}
+.toolshead .grip::after{content:"";position:absolute;left:4px;top:4px;bottom:4px;width:1px;background:#55555f}
+.toolshead .grip:hover::after{background:var(--gold)}
+/* the share bar: a thin line along the bottom of the row */
+.toolsrow>*{grid-row:1}
+.toolsrow{position:relative}
+.toolsrow .splitbar{position:absolute;left:8px;right:8px;bottom:0;height:2px;border-radius:1px;background:rgba(255,255,255,.07)}
+.toolsrow .splitbar i{opacity:.45} /* the colour stays quiet; the grey track is as it was */
+.toolsrow>.meta{padding-right:6px}
+.toolsrow>.meta:nth-of-type(3){grid-column:2}
+.toolsrow>.meta:nth-of-type(4){grid-column:3}
 .toolsrow:nth-child(even){background:rgba(255,255,255,.025)}
 .toolsrow:hover{border-color:rgba(246,196,83,.4)}
 .toolsrow.on{border-color:var(--aqua);background:rgba(246,196,83,.22)}
@@ -1030,4 +1047,34 @@ select.panepick{height:24px;max-width:none;margin-left:-4px;padding:0 20px 0 4px
 .toolrow.picked,.toolsleft .toolsrow.lit{box-shadow:inset 0 0 0 1px var(--gold)}
 .homelist .homerow.lit{border-color:var(--gold)}
 .homelist .homerow.lit.went{opacity:1}
-svg .shape.lit{stroke:var(--gold);stroke-width:3;fill:var(--gold)!important}
+/* a marked shape: a lighter fill of its colour, with the colour as a 2px outline inside it (ringsOn) */
+svg .shape.sel,svg .shape.sel+.fill,svg .shape.lit,svg .shape.lit+.fill,svg .shape.on,svg .shape.on+.fill{fill:#fbe3a4!important}
+svg .shape.sel+text,svg .shape.lit+text,svg .shape.on+text,svg .shape.on+.fill+text{fill:#141418!important}
+/* twice the width, since the half outside the shape is cut away */
+svg .rings .ring{fill:none;stroke:#e0a012;stroke-width:4;vector-effect:non-scaling-stroke;pointer-events:none}
+svg .rings .ring.copy{stroke:#7c3aed}
+svg .rings .ring.dashed{stroke-dasharray:5 3}
+
+/* duplicates: where the picked folder's copies are (purple), apart from the selection (gold) */
+.homelist .homerow.copyat,.toolsleft .toolsrow.copyat{border-color:rgba(255,255,255,.35);box-shadow:none;background:rgba(255,255,255,.07)}
+.homelist .homerow.selfheld,.toolsleft .toolsrow.selfheld{box-shadow:inset 0 0 0 1px rgba(255,255,255,.45)}
+.toolsleft .toolsrow.copyat .splitbar i{background:#dcc8ff}
+.copytag{flex:none;margin-left:6px;padding:0 7px;border-radius:99px;box-shadow:inset 0 0 0 1px #a78bfa;color:#e4d6ff;font-size:11px;font-weight:600;white-space:nowrap}
+.homerow .name>b.copytag{overflow:visible}
+.toolsrow .name{overflow:hidden}
+.toolsrow .name>span{flex-shrink:0;max-width:calc(100% - 23px)}
+.toolsrow .copytag{flex:0 1 auto;min-width:0;margin-left:0;overflow:hidden;text-overflow:ellipsis}
+/* in a chart the places holding copies turn a brighter purple */
+svg .shape.copyat{fill:#cdb4fb!important;opacity:1}
+svg .shape.copyat+.fill{fill:#dcc8ff!important}
+svg .shape.copyat+text,svg .shape.copyat+.fill+text{fill:#141418!important}
+.copiesnote{flex:none;margin:6px 10px;padding:8px 10px;border:1px solid rgba(167,139,250,.6);border-radius:10px;background:rgba(167,139,250,.1);font-size:12px;display:flex;flex-direction:column;gap:4px}
+.copiesnote.selfheld{border-style:dashed}
+.copyline{display:flex;gap:8px;align-items:baseline;min-width:0}
+.copyline i{flex:none;width:16px;height:16px;border-radius:99px;box-shadow:inset 0 0 0 1px #a78bfa;color:#e4d6ff;font:600 11px/16px var(--sans);font-style:normal;text-align:center}
+.copyline span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.copyline small{flex:none;opacity:.7}
+/* every marked row has a 2px outline: its 1px border and 1px inside it */
+.row.sel,.homerow.sel,.toolrow.picked,.homelist .homerow.lit,.toolsleft .toolsrow.on,.toolsleft .toolsrow.lit{border-color:var(--gold)!important;box-shadow:inset 0 0 0 1px var(--gold)!important}
+.homelist .homerow.copyat,.toolsleft .toolsrow.copyat{background:rgba(167,139,250,.24)!important;border-color:#a78bfa!important;box-shadow:inset 0 0 0 1px #a78bfa!important}
+.homelist .homerow.selfheld,.toolsleft .toolsrow.selfheld{border-style:dashed;border-color:#a78bfa!important}
