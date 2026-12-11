@@ -96,7 +96,7 @@ impl Tree {
         let mut nodes = Vec::new();
         let mut at: HashMap<i64, u32> = HashMap::new();
         let mut folders: HashMap<Vec<u8>, u32> = HashMap::new();
-        let mut contents: HashMap<Vec<u8>, u32> = HashMap::new();
+        let mut contents: HashMap<u128, u32> = HashMap::new(); // a digest of the digest: 16 bytes, not 90
         let mut parents = Vec::new();
         let mut q = con.prepare(
             "SELECT id,parent_id,path,name,kind,size,sample_hash,mtime_ns FROM nodes WHERE present=1",
@@ -116,7 +116,7 @@ impl Tree {
             let size: i64 = r.get(5)?;
             let mut content = |text: Vec<u8>| {
                 let next = contents.len() as u32 + 1;
-                *contents.entry(text).or_insert(next)
+                *contents.entry(print(text)).or_insert(next)
             };
             let key = match kind {
                 1 if size == 0 => 0,
@@ -150,6 +150,8 @@ impl Tree {
                 blocked: None,
             });
         }
+        let kinds_of_content = contents.len();
+        drop((contents, regen));
         // anything the scan could not see makes a folder unsafe to throw out
         let mut issues = con.prepare(
             "SELECT path,type,detail FROM issues WHERE scan_id=(SELECT MAX(id) FROM scans WHERE finished IS NOT NULL)",
@@ -174,18 +176,35 @@ impl Tree {
                 up = parent(up);
             }
         }
-        let mut children: Vec<Vec<u32>> = vec![Vec::new(); nodes.len()];
+        drop(folders);
         let mut top = None;
+        let mut from = vec![0u32; nodes.len() + 1]; // where each folder's run starts in `children`
         for (i, up) in parents.into_iter().enumerate() {
             match up.and_then(|id| at.get(&id)) {
                 Some(&p) => {
                     nodes[i].parent = p;
-                    children[p as usize].push(i as u32);
+                    from[p as usize + 1] += 1;
                 }
                 None if up.is_none() => top = Some(i as u32),
                 None => {} // under the Trash or re-encode folder
             }
         }
+        drop(at);
+        // one list for every folder's children, not a list each
+        for i in 1..from.len() {
+            from[i] += from[i - 1];
+        }
+        let mut next = from.clone();
+        let mut children = vec![0u32; from[nodes.len()] as usize];
+        for (i, n) in nodes.iter().enumerate() {
+            if n.parent != NONE {
+                let slot = &mut next[n.parent as usize];
+                children[*slot as usize] = i as u32;
+                *slot += 1;
+            }
+        }
+        drop(next);
+        let run = |i: usize| from[i] as usize..from[i + 1] as usize;
         let mut order = Vec::with_capacity(nodes.len());
         let mut stack: Vec<u32> = top.into_iter().collect();
         while let Some(i) = stack.pop() {
@@ -200,7 +219,7 @@ impl Tree {
             }
             nodes[i as usize].pre = order.len() as u32;
             order.push(i);
-            let kids = &mut children[i as usize];
+            let kids = &mut children[run(i as usize)];
             kids.sort_by(|&a, &b| nodes[b as usize].name.cmp(&nodes[a as usize].name));
             stack.extend(kids.iter().copied());
         }
@@ -217,7 +236,7 @@ impl Tree {
             } else {
                 let mut parts: Vec<(&[u8], u8, u128)> = Vec::new();
                 let (mut files, mut bytes, mut newest, mut complete, mut blocked) = (0, 0, 0, true, nodes[i].blocked);
-                for &c in &children[i] {
+                for &c in &children[run(i)] {
                     let c = &nodes[c as usize];
                     if c.ignored {
                         continue;
@@ -241,7 +260,8 @@ impl Tree {
                 nodes[up as usize].end = nodes[up as usize].end.max(end);
             }
         }
-        let mut places = vec![Vec::new(); contents.len() + 1];
+        drop((children, from));
+        let mut places = vec![Vec::new(); kinds_of_content + 1];
         for (place, &i) in order.iter().enumerate() {
             let n = &nodes[i as usize];
             if n.kind != 0 && !n.ignored && n.key != UNIQUE && n.key != 0 {
@@ -710,6 +730,7 @@ impl Model<'_> {
             return Ok(Some(format!("{shown}: a project elsewhere uses a file in it")));
         }
         let (_, bin) = db::folders(self.con)?;
+        let recode = db::recode_folder(self.con)?; // about to be re-encoded: not a copy to rely on
         let mut files = self.con.prepare_cached(
             "SELECT path,name,sample_hash FROM nodes WHERE path>=?1 AND path<?2 AND present=1 AND kind='file' AND size>0",
         )?;
@@ -738,7 +759,7 @@ impl Model<'_> {
             let mut stays = false;
             while let Some(c) = found.next()? {
                 let (at, gone): (Vec<u8>, bool) = (c.get(0)?, c.get(1)?);
-                let leaving = inside(&at, folder) || inside(&at, &bin) || thrown.iter().any(|t| inside(&at, t));
+                let leaving = inside(&at, folder) || inside(&at, &bin) || inside(&at, &recode) || thrown.iter().any(|t| inside(&at, t));
                 if !leaving && (!gone || spared.is_some_and(|s| inside(&at, s))) {
                     stays = true;
                     break;

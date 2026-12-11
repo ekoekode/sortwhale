@@ -319,9 +319,10 @@ impl Model<'_> {
         // the types there are to choose from in this folder
         let mut types = BTreeSet::new();
         if text(a, "tool") == "junk" {
-            let mut cats = self.con.prepare("SELECT cats FROM eff WHERE id=?1")?;
-            for id in self.tool_ids("junk", &under, &json!({ "kind": "*" }))? {
-                let all: String = cats.query_row([id], |r| r.get(0))?;
+            let ids = json!(self.tool_ids("junk", &under, &json!({ "kind": "*" }))?).to_string();
+            let mut cats = self.con.prepare("SELECT DISTINCT cats FROM eff WHERE id IN (SELECT value FROM json_each(?1))")?;
+            for all in cats.query_map([ids], |r| r.get::<_, String>(0))? {
+                let all = all?;
                 types.extend(all.split(',').filter(|c| !c.is_empty()).map(String::from));
             }
         }
@@ -366,12 +367,30 @@ impl Model<'_> {
     /// bulk button also leaves alone what you already chose to keep.
     pub fn tool_apply(&self, a: &Value) -> Result<Value> {
         self.refresh()?;
+        let keep = flag(&a["keep"]);
+        // repeated folders first, so the files left over are judged by what they leave behind
+        let (mut sets_done, mut sets_left, mut changes) = (Vec::new(), 0, 0);
+        for pair in a["sets"].as_array().into_iter().flatten() {
+            let set = number(&pair[0]).ok_or("Unknown id")?;
+            let edits = if keep {
+                let ids = self.ids_of("SELECT m.node_id FROM folder_members m JOIN nodes n ON n.id=m.node_id AND n.present=1 WHERE m.set_id=?1", set)?;
+                Ok(ids.iter().map(|&i| edit(i, "delete", Some("0"))).collect())
+            } else {
+                self.keep_set(set, number(&pair[1]).ok_or("Unknown id")?)
+            };
+            match edits.and_then(|e| self.apply("user", "Tools: folders", &e)) {
+                Ok(done) => {
+                    changes += done.changes;
+                    sets_done.extend(done.change_set);
+                }
+                Err(_) => sets_left += 1,
+            }
+        }
         let picked = number(&a["id"]);
         let ids = match picked {
             Some(id) => vec![id],
             None => self.tool_rows(&raw(text(a, "under")), a)?.0.into_iter().map(|r| r.0).collect(),
         };
-        let keep = flag(&a["keep"]);
         let (edits, left): (Vec<Edit>, usize) = if keep {
             (ids.iter().map(|&i| edit(i, "delete", Some("0"))).collect(), 0)
         } else {
@@ -410,7 +429,10 @@ impl Model<'_> {
         };
         let label = if keep { "Tools: keep" } else { "Tools: remove" };
         let done = self.apply("user", label, &edits)?;
-        Ok(json!({ "items": edits.len(), "left": left, "changes": done.changes, "change_set": done.change_set }))
+        // the whole click is one undo step
+        sets_done.extend(done.change_set);
+        let change_set = self.merge_sets(&sets_done, label)?;
+        Ok(json!({ "items": edits.len(), "left": left, "sets_left": sets_left, "changes": changes + done.changes, "change_set": change_set }))
     }
 
     /// Every folder planned under the sorted folder, at any depth, as paths relative to it.
@@ -446,16 +468,34 @@ impl Model<'_> {
         let older = number(&a["older"]).unwrap_or(0);
         let before = crate::db::now() - older as f64 * 365.25 * 86400.0;
         crate::probe::prepare(self.con)?; // an index that never read media details has no table yet
-        let mut q = self.con.prepare(
+        // Files picked by hand are looked up one by one. Everything is read in the table's own order:
+        // left to itself SQLite walks the path index, one disk seek per file.
+        let picked: Vec<i64> = a["ids"].as_array().into_iter().flatten().filter_map(number).collect();
+        let (from, which) = if !picked.is_empty() {
+            ("nodes n", "n.id IN (SELECT value FROM json_each(?1))")
+        } else if under.is_empty() {
+            ("nodes n NOT INDEXED", "1")
+        } else {
+            ("nodes n", "(n.path=?1 OR (n.path>=?2 AND n.path<?3))")
+        };
+        let mut q = self.con.prepare(&format!(
             "SELECT n.id,n.path,COALESCE(n.size,0),COALESCE(n.born,n.mtime_ns/1e9),m.v_codec,m.a_codec,m.width,m.height,m.bit_rate,e.rec,e.dele
-             FROM nodes n JOIN eff e ON e.id=n.id LEFT JOIN media m ON m.node_id=n.id AND m.error IS NULL
-             WHERE n.present=1 AND n.kind='file' AND (n.path=?1 OR (n.path>=?2 AND n.path<?3))",
-        )?;
-        let mut rows = q.query(rusqlite::params![under, low, high])?;
+             FROM {from} CROSS JOIN eff e ON e.id=n.id LEFT JOIN media m ON m.node_id=n.id AND m.error IS NULL
+             WHERE n.present=1 AND n.kind='file' AND {which}",
+        ))?;
+        let list = json!(picked).to_string();
+        let mut rows = if !picked.is_empty() {
+            q.query([&list])?
+        } else if under.is_empty() {
+            q.query([])?
+        } else {
+            q.query(rusqlite::params![under, low, high])?
+        };
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
             let path: Vec<u8> = r.get(1)?;
-            if !crate::probe::is_media(&path) || path.starts_with(&bin) {
+            let elsewhere = !picked.is_empty() && !under.is_empty() && path != under && !path.starts_with(&low);
+            if !crate::probe::is_media(&path) || path.starts_with(&bin) || elsewhere {
                 continue;
             }
             let video: Option<String> = r.get(4)?;
@@ -517,11 +557,22 @@ impl Model<'_> {
         Ok((out, hidden))
     }
 
+    /// The codecs there are under a folder, from the media details alone.
+    fn codecs_in(&self, under: &[u8]) -> Result<BTreeSet<String>> {
+        let (low, high) = if under.is_empty() { (vec![0], vec![0xff]) } else { below(under) };
+        let mut q = self.con.prepare(
+            "SELECT DISTINCT COALESCE(m.v_codec,m.a_codec) FROM media m CROSS JOIN nodes n ON n.id=m.node_id
+             WHERE m.error IS NULL AND n.present=1 AND (n.path=?1 OR (n.path>=?2 AND n.path<?3))",
+        )?;
+        let found = q.query_map(rusqlite::params![under, low, high], |r| r.get::<_, Option<String>>(0))?;
+        Ok(found.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().flatten().collect())
+    }
+
     pub fn tool_media(&self, a: &Value) -> Result<Value> {
         self.refresh()?;
         let under = raw(text(a, "under"));
         let (found, hidden) = self.media_rows(&under, a)?;
-        let codecs: BTreeSet<String> = self.media_found(&under, &json!({}))?.into_iter().filter_map(|m| m.codec).collect();
+        let codecs = self.codecs_in(&under)?;
         let offset = page(a, found.len());
         let rows: Vec<Value> = found
             .iter()

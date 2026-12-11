@@ -38,8 +38,10 @@ EOF
     openssl req -x509 -newkey rsa:2048 -nodes -days 820 -config secrets/cert.cnf \
         -keyout secrets/key.pem -out secrets/cert.pem 2>/dev/null
 fi
-printf 'ARCHIVE="%s"\nADDRESS=%s\nPORT=%s\nBIND=%s\nPUID=%s\nPGID=%s\n' \
-    "$ARCHIVE" "$ADDRESS" "$PORT" "$BIND" "$(id -u)" "$(id -g)" > .env
+# single quotes: Compose takes the path as written, "$" and all
+quoted=$(printf '%s' "$ARCHIVE" | sed "s/'/\\\\'/g")
+printf "ARCHIVE='%s'\nADDRESS=%s\nPORT=%s\nBIND=%s\nPUID=%s\nPGID=%s\n" \
+    "$quoted" "$ADDRESS" "$PORT" "$BIND" "$(id -u)" "$(id -g)" > .env
 
 echo "Ready. Next:  docker compose up -d --build"
 echo "Then open     https://$ADDRESS:$PORT"

@@ -12,6 +12,7 @@ services:
     ports: ["${BIND}:${PORT}:${PORT}"]
     environment:
       SQLITE_TMPDIR: /state
+      TZ: ${TZ:-UTC} # e.g. TZ=America/Los_Angeles in .env
     tmpfs: ["/tmp:size=64m,noexec,nosuid"]
     volumes:
       - "${ARCHIVE}:/data/archive:ro" # read-only: see "Moving files" in the README

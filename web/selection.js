@@ -89,6 +89,7 @@ async function edit(action, extra = {}, items = [...selected.values()]) {
     pile: items.filter(i => i.pile).map(i => i.pile),
   });
   if (out) await finish(out);
+  return out;
 }
 async function undo() {
   const last = (await call("history")).find(c => !c.undone && c.author === "user");
@@ -157,8 +158,10 @@ async function fileManager(item) {
   tab.opener = null;
   let path = item.pile;
   if (path === undefined && item.ids?.length) {
-    const [info] = await call("info", { ids: item.ids.slice(0, 1) });
-    path = info.kind === "dir" ? info.path : info.path.split("/").slice(0, -1).join("/");
+    try {
+      const [info] = await call("info", { ids: item.ids.slice(0, 1) });
+      path = info.kind === "dir" ? info.path : info.path.split("/").slice(0, -1).join("/");
+    } catch (e) { tab.close(); return say(e.message || "Could not open that", null, true); }
   }
   if (path === undefined) path = item.e?.path || "";
   tab.location = managerUrl(path);

@@ -297,6 +297,8 @@ pub fn read(con: &Connection, root: &Path, tick: &mut dyn FnMut(usize, usize, &[
             };
             let parsed = match kept.and_then(|k| serde_json::from_str::<HashSet<String>>(&k).ok()) {
                 Some(refs) => Ok(refs),
+                // a folder swapped for a link since the scan must not lead outside the archive
+                None if crate::executor::link_above(root, &path).is_some() => Err("a link is in the way".into()),
                 None => parse(&root.join(OsStr::from_bytes(&path)), e == FCPXML).inspect(|refs| {
                     if let Some(m) = stamp.0 {
                         let list = serde_json::to_string(refs).unwrap_or_default();

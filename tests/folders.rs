@@ -741,3 +741,39 @@ fn what_a_tool_highlights_is_found_in_every_window() {
     assert_eq!(lit("mix/deep")["sorted"], serde_json::json!(["sorted/Footage/deep"]));
     assert_eq!(lit("mix/deep/a.mov")["sorted"], serde_json::json!(["sorted/Footage/deep/a.mov"]));
 }
+
+#[test]
+fn answering_folders_and_files_together_is_one_undo_step() {
+    let s = site("onestep", &[("a/x/1.txt", "one"), ("a/x/2.txt", "two!"), ("b/x/1.txt", "one"), ("b/x/2.txt", "two!"), ("c/lone.txt", "same"), ("d/lone2.txt", "same")]);
+    let m = s.model();
+    let ask = serde_json::json!({ "tool": "duplicates", "under": "", "keep": false, "sets": [[s.set_of("a"), s.node("a")]] });
+    let out = m.tool_apply(&ask).unwrap();
+    let gone = || s.con.query_row("SELECT COUNT(*) FROM eff WHERE dele=1 AND isdir=0", [], |r| r.get::<_, i64>(0)).unwrap();
+    assert!(gone() >= 3, "{out}");
+    assert_eq!(s.con.query_row("SELECT COUNT(*) FROM change_sets", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    m.flip(out["change_set"].as_i64().unwrap()).unwrap();
+    assert_eq!(gone(), 0);
+}
+
+#[test]
+fn a_folder_dragged_within_sorted_stays_one_decision() {
+    let s = site("redrag", &[("a/shoot/1.mov", "one"), ("a/shoot/deep/2.mov", "two!")]);
+    let m = s.model();
+    let drag = |into: &str, from: &str, path: &str| m.arrange("sorted", into, &serde_json::json!([{ "from": from, "path": path }]), false, false).unwrap();
+    drag("sorted/Footage", "source", "a/shoot");
+    drag("sorted/Library", "sorted", "sorted/Footage/shoot");
+    let dests: Vec<i64> = s.con.prepare("SELECT node_id FROM decisions WHERE field='dest'").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(dests, [s.node("a/shoot")]);
+    let at: Vec<u8> = s.con.query_row("SELECT vpath FROM eff WHERE id=?1", [s.node("a/shoot/deep/2.mov")], |r| r.get(0)).unwrap();
+    assert_eq!(at, b"sorted/Library/shoot/deep/2.mov");
+}
+
+#[test]
+fn a_numbered_package_keeps_its_extension() {
+    let s = site("numbered", &[("a/Wedding.fcpbundle/x.txt", "one"), ("b/Wedding.fcpbundle/y.txt", "two!")]);
+    let m = s.model();
+    let rows = serde_json::json!([{ "id": s.node("a/Wedding.fcpbundle") }, { "id": s.node("b/Wedding.fcpbundle") }]);
+    m.file_projects(&rows, "sorted/Projects", false).unwrap();
+    let at: Vec<u8> = s.con.query_row("SELECT vpath FROM eff WHERE id=?1", [s.node("b/Wedding.fcpbundle")], |r| r.get(0)).unwrap();
+    assert_eq!(at, b"sorted/Projects/Wedding_2.fcpbundle");
+}

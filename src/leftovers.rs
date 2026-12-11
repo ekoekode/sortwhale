@@ -57,7 +57,7 @@ impl Model<'_> {
             }
         };
         let mut folders: Vec<(i64, Vec<u8>)> = Vec::new();
-        let mut q = self.con.prepare("SELECT id,path,kind,name FROM nodes WHERE present=1 AND path<>CAST('' AS BLOB)")?;
+        let mut q = self.con.prepare("SELECT id,path,kind,name FROM nodes NOT INDEXED WHERE present=1 AND path<>CAST('' AS BLOB)")?;
         let mut rows = q.query([])?;
         while let Some(r) = rows.next()? {
             let (path, kind): (Vec<u8>, String) = (r.get(1)?, r.get(2)?);

@@ -99,3 +99,16 @@ fn moving_on_the_files_page_counts_as_a_change() {
     // so it waits while files are being moved, and saved answers are thrown away
     assert!(sortwhale::writes::changes("arrange", &serde_json::json!({})));
 }
+
+#[test]
+fn what_the_agent_queues_may_not_collide_either() {
+    let con = site("agent");
+    let m = Model::over(&con);
+    let _choice = choose("");
+    let branches = || con.query_row("SELECT COUNT(*) FROM lines WHERE name LIKE 'claude%'", [], |r| r.get::<_, i64>(0)).unwrap();
+    let refused = m.apply("claude", "merge folders", &[edit(node(&con, "b"), "dest", Some(&enc(b"a")))]).unwrap_err();
+    assert!(refused.downcast_ref::<Clash>().is_some(), "{refused}");
+    assert_eq!(branches(), 0, "nothing is queued");
+    let done = m.apply("claude", "tidy", &[edit(node(&con, "c/free.txt"), "dest", Some(&enc(b"a/free.txt")))]).unwrap();
+    assert_eq!((done.changes, branches(), at(&con, "c/free.txt").as_str()), (1, 1, "c/free.txt"), "queued, the plan untouched");
+}

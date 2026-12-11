@@ -95,15 +95,19 @@ fn count(delta: &mut HashMap<i64, Totals>, row: &Counted, sign: i64) {
     if row.dir {
         return;
     }
-    for folder in [row.cdir, row.pdir] {
+    for (folder, planned) in [(row.cdir, false), (row.pdir, true)] {
         let total = delta.entry(folder).or_default();
-        for (t, v) in total.iter_mut().zip(row.totals) {
-            *t += sign * v;
+        for (i, (t, v)) in total.iter_mut().zip(row.totals).enumerate() {
+            // names only collide where files are planned to be, so only that side counts it
+            if planned || i != CONFLICT {
+                *t += sign * v;
+            }
         }
     }
 }
 
-fn lower(raw: &[u8]) -> Vec<u8> {
+/// Names folded for comparing, accents too: the one way used everywhere.
+pub(crate) fn lower(raw: &[u8]) -> Vec<u8> {
     match std::str::from_utf8(raw) {
         Ok(s) => s.to_lowercase().into_bytes(),
         Err(_) => raw.to_ascii_lowercase(),

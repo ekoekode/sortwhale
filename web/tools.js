@@ -187,6 +187,9 @@ async function toolsPage() {
   toolsAt.tree = tree;
   home.tool = listShown();
   home.scope = toolsAt.picked ?? toolsAt.at;
-  const total = toolsAt.at ? (await call("tool_tree", { tool: toolsAt.tool, at: "", depth: 1, ...shared() })).hitsize : tree.hitsize;
-  return [toolTabs(toolsAt.tool, total), h("div", { class: "toolspage" }, await toolsLeft(tree), await toolsDecisions())];
+  const [total, left, right] = await Promise.all([
+    toolsAt.at ? call("tool_tree", { tool: toolsAt.tool, at: "", depth: 1, ...shared() }).then(all => all.hitsize) : tree.hitsize,
+    toolsLeft(tree), toolsDecisions(),
+  ]);
+  return [toolTabs(toolsAt.tool, total), h("div", { class: "toolspage" }, left, right)];
 }

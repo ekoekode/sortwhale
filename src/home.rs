@@ -371,42 +371,33 @@ impl Model<'_> {
                 json!({ "files": self.files, "size": self.size })
             }
         }
-        let [mut total, mut sorted, mut saved, mut deleted, mut unsorted, mut marked, mut unmeasured, mut later] = [Sum::default(); 8];
-        let mut q = self.con.prepare(&format!(
-            "SELECT {COLUMNS} FROM nodes n NOT INDEXED CROSS JOIN eff e ON e.id=n.id WHERE n.present=1 AND n.kind='file'"
-        ))?;
-        let mut rows = q.query([])?;
-        while let Some(r) = rows.next()? {
-            let f = read(r)?;
-            if inside(&f.path, &places.bin) {
-                continue; // thrown out before this version
-            }
-            total.add(f.size);
-            if f.dele {
-                deleted.add(f.size);
+        let [mut saved, mut marked, mut unmeasured, mut later] = [Sum::default(); 4];
+        // from the saved totals; only the files marked for re-encoding are looked at one by one
+        let all = self.folder_total(0, b"")?;
+        let binned = self.folder_total(0, &places.bin)?; // thrown out before this version
+        let there = self.folder_total(1, &places.sorted)?;
+        let (gone, gone_binned, gone_sorted) = (self.deleted_in(0, b"")?, self.deleted_in(0, &places.bin)?, self.deleted_in(1, &places.sorted)?);
+        let total = Sum { files: all.1 - binned.1, size: all.2 - binned.2 };
+        let deleted = Sum { files: gone.0 - gone_binned.0, size: gone.1 - gone_binned.1 };
+        let mut sorted = Sum { files: there.1 - gone_sorted.0, size: there.2 - gone_sorted.1 };
+        let unsorted = Sum { files: total.files - deleted.files - sorted.files, size: total.size - deleted.size - sorted.size };
+        for f in self.listed("eff_rec", "e.rec IS NOT NULL")? {
+            if f.dele || inside(&f.path, &places.bin) {
                 continue;
             }
-            let there = inside(&f.vpath, &places.sorted);
             let smaller = f.rec.as_ref().and_then(|p| ratios.get(p)).map(|r| f.size - (f.size as f64 * r) as i64).filter(|&s| s > 0);
-            let mut after = f.size;
-            if there {
-                if f.rec.is_some() {
-                    marked.add(f.size);
-                    match smaller {
-                        Some(s) => {
-                            saved.add(s);
-                            after -= s;
-                        }
-                        None if !f.rec.as_ref().is_some_and(|p| ratios.contains_key(p)) => unmeasured.add(f.size),
-                        None => {}
+            if inside(&f.vpath, &places.sorted) {
+                marked.add(f.size);
+                match smaller {
+                    Some(s) => {
+                        saved.add(s);
+                        sorted.size -= s;
                     }
+                    None if !f.rec.as_ref().is_some_and(|p| ratios.contains_key(p)) => unmeasured.add(f.size),
+                    None => {}
                 }
-                sorted.add(after);
             } else {
-                unsorted.add(f.size);
-                if f.rec.is_some() {
-                    later.add(smaller.unwrap_or(0));
-                }
+                later.add(smaller.unwrap_or(0));
             }
         }
         Ok(json!({ "total": total.json(), "sorted": sorted.json(), "saved": saved.json(), "deleted": deleted.json(),
@@ -554,8 +545,12 @@ impl Model<'_> {
         let sorted_total = self.folder_total(1, &places.sorted)?;
         let (gone, gone_sorted) = (self.deleted_in(0, b"")?, self.deleted_in(1, &places.sorted)?);
         let waiting = self.listed("eff_rec", "e.rec IS NOT NULL")?;
+        let mut left = stay_files.len() as i64;
+        for dir in &stay_dirs {
+            left += self.folder_total(0, dir)?.1;
+        }
         let quick = matched.is_none() && order.iter().all(|k| matches!(k.0.as_str(), "name" | "size" | "files"))
-            && gone.0 + sorted_total.1 + waiting.len() as i64 <= MANY_DECIDED;
+            && gone.0 + sorted_total.1 + waiting.len() as i64 + left <= MANY_DECIDED;
         // marked files one by one, only where this window needs them
         let mut marked = waiting.clone();
         if quick && (source || side == Side::Deleted || (side == Side::Sorted && gone_sorted.0 > 0)) {
@@ -811,7 +806,18 @@ impl Model<'_> {
                         params![low, high],
                         |r| r.get(0),
                     )?;
-                    let whole = if from == Side::Source && held == files.len() as i64 { node_at(&path)? } else { None };
+                    let (whole, low, high) = match from {
+                        Side::Source if held == files.len() as i64 => (node_at(&path)?, low, high),
+                        // or one that sits in Sorted just as it was, nothing added or taken out
+                        Side::Sorted => match self.intact(&path, &files)? {
+                            Some((top, original)) => {
+                                let (low, high) = below(&original);
+                                (Some(top), low, high)
+                            }
+                            None => (None, low, high),
+                        },
+                        _ => (None, low, high),
+                    };
                     if let Some(top) = whole {
                         edits.push(edit(top, "dest", Some(&enc(&base))));
                         let mut q = self.con.prepare("SELECT id FROM nodes WHERE present=1 AND path>=?1 AND path<?2")?;
@@ -850,6 +856,23 @@ impl Model<'_> {
         let done: Applied = self.apply("user", &format!("{what} ({count})"), &edits)?;
         let removed = self.drop_buckets(&places.sorted, &dropped)?;
         Ok(json!({ "changes": done.changes, "locked": done.locked, "change_set": done.change_set, "removed": removed }))
+    }
+
+    /// The one original folder planned at `at` whose files are exactly these, laid out as they
+    /// were: its id and original path.
+    fn intact(&self, at: &[u8], files: &[File]) -> Result<Option<(i64, Vec<u8>)>> {
+        let mut q = self.con.prepare("SELECT n.id,n.path FROM eff e JOIN nodes n ON n.id=e.id WHERE e.vpath=?1 AND e.isdir=1 AND n.present=1 LIMIT 2")?;
+        let found: Vec<(i64, Vec<u8>)> = q.query_map([at], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let [(id, original)] = &found[..] else { return Ok(None) };
+        let (low, high) = below(original);
+        let held: i64 = self.con.query_row(
+            "SELECT COUNT(*) FROM nodes WHERE present=1 AND kind='file' AND path>=?1 AND path<?2",
+            params![low, high],
+            |r| r.get(0),
+        )?;
+        let same = held == files.len() as i64
+            && files.iter().all(|f| !f.dele && inside(&f.path, original) && inside(&f.vpath, at) && f.vpath[at.len()..] == f.path[original.len()..]);
+        Ok(same.then(|| (*id, original.clone())))
     }
 
     /// Back to the original path, no longer deleted. A re-encode mark stays.

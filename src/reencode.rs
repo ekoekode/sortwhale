@@ -431,7 +431,18 @@ pub fn prepare(con: &Connection) -> Result<()> {
            status TEXT NOT NULL DEFAULT 'waiting', path TEXT, view TEXT, in_size INTEGER, out_size INTEGER, seconds REAL,
            codec TEXT, bit_rate INTEGER, width INTEGER, height INTEGER, error TEXT, created REAL);",
     )?;
+    // where the new file goes, and where the original went: the folder names can change later
+    for column in ["place", "retired"] {
+        if !con.prepare("SELECT 1 FROM pragma_table_info('reencodes') WHERE name=?1")?.exists([column])? {
+            con.execute(&format!("ALTER TABLE reencodes ADD COLUMN {column} BLOB"), [])?;
+        }
+    }
     Ok(())
+}
+
+/// The new file goes where the plan sorted it: the waiting path without the re-encode folder.
+pub(crate) fn sorted_place(waiting: &[u8], dst: &[u8]) -> Vec<u8> {
+    dst.strip_prefix(waiting).and_then(|p| p.strip_prefix(b"/")).unwrap_or(dst).to_vec()
 }
 
 // ---------- running ffmpeg ----------
@@ -568,29 +579,33 @@ fn same_length(a: f64, b: f64) -> bool {
 }
 
 /// The temporary name, and a final name nothing has yet (a second file with the same stem gets a number).
-fn final_name(dir: &Path, stem: &str, ext: &str) -> (PathBuf, PathBuf) {
+fn final_name(dir: &Path, stem: &OsStr, ext: &str) -> (PathBuf, PathBuf) {
+    let named = |before: &str, after: String| OsStr::from_bytes(&[before.as_bytes(), stem.as_bytes(), after.as_bytes()].concat()).to_os_string();
     let mut n = 1;
     let out = loop {
-        let name = if n == 1 { format!("{stem}.{ext}") } else { format!("{stem} {n}.{ext}") };
+        let name = named("", if n == 1 { format!(".{ext}") } else { format!(" {n}.{ext}") });
         let out = dir.join(name);
         if std::fs::symlink_metadata(&out).is_err() {
             break out;
         }
         n += 1;
     };
-    (dir.join(format!(".{stem}.encoding.{ext}")), out)
+    (dir.join(named(".", format!(".encoding.{ext}"))), out)
 }
 
 fn same_picture(before: &probe::Info, after: &probe::Info) -> bool {
+    // a phone's variable frame rate moves a little when it is encoded again
     let rate = match (before.fps, after.fps) {
-        (Some(a), Some(b)) => (a - b).abs() < 0.1,
+        (Some(a), Some(b)) => (a - b).abs() < (a * 0.02).max(0.1),
         _ => true,
     };
-    before.width == after.width && before.height == after.height && rate
+    // a portrait phone video is stored sideways with a rotate tag: ffmpeg writes it upright
+    let size = (before.width, before.height) == (after.width, after.height) || (before.width, before.height) == (after.height, after.width);
+    size && rate
 }
 
 /// Move an encoded original to the deleted folder, under its original path.
-fn retire(con: &Connection, root: &Path, input: &Path, src: &[u8]) -> Result<()> {
+fn retire(con: &Connection, root: &Path, input: &Path, src: &[u8]) -> Result<Vec<u8>> {
     let place = [&db::folders(con)?.1[..], b"/", src].concat();
     let to = root.join(OsStr::from_bytes(&place));
     if crate::executor::link_above(root, &place).is_some() {
@@ -598,7 +613,7 @@ fn retire(con: &Connection, root: &Path, input: &Path, src: &[u8]) -> Result<()>
     }
     crate::runner::make_folders(to.parent().ok_or("Unsafe path")?)?;
     crate::runner::no_replace(input, &to)?;
-    Ok(())
+    Ok(place)
 }
 
 impl Encoder {
@@ -607,14 +622,16 @@ impl Encoder {
         if let Ok(con) = db::connect(db) {
             if prepare(&con).is_ok() {
                 // the half-written file of an encode that was cut off is not kept
-                if let (Ok(root), Ok(mut q)) = (crate::executor::root(&con), con.prepare("SELECT dst FROM reencodes WHERE status='running'")) {
-                    let rows: Vec<Vec<u8>> = q.query_map([], |r| r.get(0)).map(|m| m.flatten().collect()).unwrap_or_default();
-                    for dst in rows {
-                        let full = root.join(OsStr::from_bytes(&dst));
-                        let (Some(dir), Some(stem)) = (full.parent(), full.file_stem().map(|s| s.to_string_lossy().into_owned())) else { continue };
-                        let prefix = format!(".{stem}.encoding.");
+                let waiting = db::recode_folder(&con).unwrap_or_default();
+                if let (Ok(root), Ok(mut q)) = (crate::executor::root(&con), con.prepare("SELECT dst,place FROM reencodes WHERE status='running'")) {
+                    let rows: Vec<(Vec<u8>, Option<Vec<u8>>)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|m| m.flatten().collect()).unwrap_or_default();
+                    for (dst, place) in rows {
+                        let place = place.unwrap_or_else(|| sorted_place(&waiting, &dst));
+                        let full = root.join(OsStr::from_bytes(&place));
+                        let (Some(dir), Some(stem)) = (full.parent(), full.file_stem()) else { continue };
+                        let prefix = [b".", stem.as_bytes(), b".encoding."].concat();
                         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                            if e.file_name().to_string_lossy().starts_with(&prefix) {
+                            if e.file_name().as_bytes().starts_with(&prefix) {
                                 let _ = std::fs::remove_file(e.path());
                             }
                         }
@@ -660,7 +677,12 @@ impl Encoder {
         *locked(&self.shared.state) = json!({ "label": label, "done": 0, "total": 0, "progress": 0.0, "current": "" });
         let (shared, db) = (self.shared.clone(), self.db.clone());
         self.handle = Some(std::thread::spawn(move || {
-            let outcome = work(&shared, &db);
+            // whatever happens, nothing stays "running" with nothing working on it
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&shared, &db)))
+                .unwrap_or_else(|_| Err("The encoder stopped unexpectedly".into()));
+            if let Ok(con) = db::connect(&db) {
+                let _ = con.execute("UPDATE reencodes SET status='waiting' WHERE status='running'", []);
+            }
             let mut s = locked(&shared.state);
             match outcome {
                 Ok(()) => s["label"] = "Finished".into(),
@@ -700,10 +722,11 @@ impl Encoder {
                 if shared.want.load(Ordering::SeqCst) == STOP {
                     return Err("stopped".into());
                 }
-                let next: Option<(Vec<u8>, Option<String>, Vec<u8>)> = con
-                    .query_row("SELECT dst,profile,src FROM reencodes WHERE status='waiting' ORDER BY rowid LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                type Next = (Vec<u8>, Option<String>, Vec<u8>, Option<Vec<u8>>);
+                let next: Option<Next> = con
+                    .query_row("SELECT dst,profile,src,place FROM reencodes WHERE status='waiting' ORDER BY rowid LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
                     .optional()?;
-                let Some((dst, profile, src)) = next else { return Ok(()) };
+                let Some((dst, profile, src, place)) = next else { return Ok(()) };
                 // rest or wait while the server is busy; a stop while waiting ends the run
                 governor.step(
                     &|| if shared.want.load(Ordering::SeqCst) == STOP { Err("stopped".into()) } else { Ok(()) },
@@ -743,9 +766,10 @@ impl Encoder {
                 let kind = kind_of(&info);
                 let spec = &profiles[&profile][kind];
                 let (template, ext) = (spec["args"].as_str().unwrap_or(""), spec["ext"].as_str().unwrap_or(SAME));
-                // the new file goes where the plan sorted it: the waiting path without the re-encode folder
-                let waiting = db::recode_folder(&con)?;
-                let place = dst.strip_prefix(&waiting[..]).and_then(|p| p.strip_prefix(b"/")).unwrap_or(&dst).to_vec();
+                let place = match place {
+                    Some(p) => p,
+                    None => sorted_place(&db::recode_folder(&con)?, &dst),
+                };
                 let target = root.join(OsStr::from_bytes(&place));
                 let dir = target.parent().unwrap_or(&root).to_path_buf();
                 if crate::executor::link_above(&root, &place).is_some() || crate::runner::make_folders(&dir).is_err() {
@@ -753,7 +777,7 @@ impl Encoder {
                     done += 1;
                     continue;
                 }
-                let stem = target.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+                let stem = target.file_stem().unwrap_or(OsStr::new("file")).to_os_string(); // the bytes as they are
                 let old = target.extension().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                 let builtin_now = template == defaults()[&profile][kind]["args"].as_str().unwrap_or("");
                 // hardware encoders can quietly drop 10-bit or 4:2:2, so those go to software
@@ -767,8 +791,15 @@ impl Encoder {
                 let (tmp, out) = final_name(&dir, &stem, &ext);
                 let _ = std::fs::remove_file(&tmp);
                 let in_size = std::fs::metadata(&input).map(|m| m.len() as i64).unwrap_or(0);
-                con.execute("UPDATE reencodes SET status='running', started=?2, in_size=?3, error=NULL WHERE dst=?1", params![dst, started, in_size])?;
-                let args = command(&template, &safe_input(&input), &tmp, None)?;
+                let args = match command(&template, &safe_input(&input), &tmp, None) {
+                    Ok(args) => args,
+                    Err(e) => {
+                        fail("failed", &e.to_string())?;
+                        done += 1;
+                        continue;
+                    }
+                };
+                con.execute("UPDATE reencodes SET status='running', started=?2, in_size=?3, place=?4, error=NULL WHERE dst=?1", params![dst, started, in_size, place])?;
                 let length = info.duration.unwrap_or(0.0);
                 let mut result = run_ffmpeg(&ffmpeg, &args, length, shared, &|p| locked(&shared.state)["progress"] = p.into(), Some(&mut governor));
                 if let (Err(e), Some((_, sargs))) = (&result, &soft) {
@@ -795,11 +826,14 @@ impl Encoder {
                         }
                         Ok(made) if same_length(length, made.duration.unwrap_or(0.0)) && crate::runner::no_replace(&tmp, &out).is_ok() => {
                             // the new file is in place and reads: only now does the original go to the deleted folder
-                            let kept = retire(&con, &root, &input, &src).err().map(|e| format!("Original left in the re-encode folder: {e}"));
+                            let (gone_to, kept) = match retire(&con, &root, &input, &src) {
+                                Ok(to) => (Some(to), None),
+                                Err(e) => (None, Some(format!("Original left in the re-encode folder: {e}"))),
+                            };
                             let out_size = std::fs::metadata(&out).map(|m| m.len() as i64).unwrap_or(0);
                             con.execute(
-                                "UPDATE reencodes SET status='done', finished=?2, seconds=?3, out_size=?4, out=?5, error=?6 WHERE dst=?1",
-                                params![dst, db::now(), db::now() - started, out_size, out.strip_prefix(&root).unwrap_or(&out).as_os_str().as_bytes(), kept],
+                                "UPDATE reencodes SET status='done', finished=?2, seconds=?3, out_size=?4, out=?5, error=?6, retired=?7 WHERE dst=?1",
+                                params![dst, db::now(), db::now() - started, out_size, out.strip_prefix(&root).unwrap_or(&out).as_os_str().as_bytes(), kept, gone_to],
                             )?;
                         }
                         Ok(_) => {
@@ -1057,6 +1091,14 @@ pub fn sample_path(con: &Connection, db: &Path, id: i64, watch: bool) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turned_phone_video_is_the_same_picture() {
+        let info = |width, height, fps| probe::Info { width: Some(width), height: Some(height), fps: Some(fps), ..Default::default() };
+        assert!(same_picture(&info(1920, 1080, 29.97), &info(1080, 1920, 30.2)));
+        assert!(!same_picture(&info(1920, 1080, 30.0), &info(1280, 720, 30.0)));
+        assert!(!same_picture(&info(1920, 1080, 60.0), &info(1920, 1080, 30.0)));
+    }
 
     #[test]
     fn arguments_split_like_a_command_line_without_a_shell() {

@@ -206,10 +206,11 @@ impl Runner {
             }
             // files sent to be re-encoded wait in a queue of their own, with the profile chosen now
             crate::reencode::prepare(&t)?;
+            let waiting = db::recode_folder(&t)?;
             for m in moves.iter().filter(|m| m.recode) {
                 t.execute(
-                    "INSERT OR REPLACE INTO reencodes(dst,src,profile,status) VALUES (?1,?2,?3,'waiting')",
-                    params![m.dst, m.src, m.profile],
+                    "INSERT OR REPLACE INTO reencodes(dst,src,profile,status,place) VALUES (?1,?2,?3,'waiting',?4)",
+                    params![m.dst, m.src, m.profile, crate::reencode::sorted_place(&waiting, &m.dst)],
                 )?;
             }
         }
@@ -522,11 +523,12 @@ fn retired(con: &Connection, root: &Path, dst: &[u8]) -> Result<Option<Vec<u8>>>
     if !con.prepare("SELECT 1 FROM sqlite_master WHERE name='reencodes'")?.exists([])? || fs::symlink_metadata(join(root, dst)).is_ok() {
         return Ok(None);
     }
-    let src: Option<Vec<u8>> = con
-        .query_row("SELECT src FROM reencodes WHERE dst=?1 AND status='done'", [dst], |r| r.get(0))
+    crate::reencode::prepare(con)?;
+    let found: Option<(Vec<u8>, Option<Vec<u8>>)> = con
+        .query_row("SELECT src,retired FROM reencodes WHERE dst=?1 AND status='done'", [dst], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     let bin = db::folders(con)?.1;
-    Ok(src.map(|s| [&bin[..], b"/", &s].concat()).filter(|p| fs::symlink_metadata(join(root, p)).is_ok()))
+    Ok(found.map(|(src, went)| went.unwrap_or_else(|| [&bin[..], b"/", &src].concat())).filter(|p| fs::symlink_metadata(join(root, p)).is_ok()))
 }
 
 /// Encoded originals have moved on to the deleted folder: bring them back before undoing the

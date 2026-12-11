@@ -11,6 +11,7 @@ use crate::browse::{name, raw};
 use crate::plan::{check_dest_in, edit, enc, Applied, Model};
 use crate::projects::{ext, is_media, is_package, parent};
 use crate::rules::Rules;
+use crate::tree::lower;
 use crate::{db, Result};
 
 const FIRST_YEAR: f64 = 788_918_400.0; // 1995: anything older is a camera or drive with no clock
@@ -32,6 +33,14 @@ pub(crate) fn package_of(path: &[u8]) -> Option<&[u8]> {
         }
     }
     None
+}
+
+/// The folder's name with a number; a package keeps its extension, or its app cannot open it.
+fn numbered(path: &[u8], n: usize) -> Vec<u8> {
+    let name = leaf(path);
+    let package = package_of(path).is_some_and(|p| p.len() == path.len());
+    let dot = name.iter().rposition(|&c| c == b'.').filter(|&i| package && i > 0).unwrap_or(name.len());
+    [&name[..dot], format!("_{n}").as_bytes(), &name[dot..]].concat()
 }
 
 /// "My Launch Film" -> "My-Launch-Film"; a date already at the front is dropped.
@@ -214,7 +223,7 @@ impl Model<'_> {
             if !is_filed && !date.is_empty() {
                 dest = self.filing(&projects, &date, &title, &unit.path, &mut taken);
             } else if is_filed {
-                taken.insert(now.to_ascii_lowercase());
+                taken.insert(lower(&now));
             }
             out.push(json!({ "id": id, "path": name(&now), "date": date, "source": source, "name": title,
                 "check": source != "media created" || !notes.is_empty(), "note": notes.join(" · "),
@@ -240,7 +249,7 @@ impl Model<'_> {
             if package {
                 dest = [&dest[..], b"/", leaf(path)].concat();
             }
-            if taken.insert(dest.to_ascii_lowercase()) {
+            if taken.insert(lower(&dest)) {
                 return dest;
             }
             n += 1;
@@ -263,7 +272,7 @@ impl Model<'_> {
         let mut q = self.con.prepare("SELECT vpath FROM eff WHERE vpath>=?1 AND vpath<?2")?;
         let mut found = q.query(params![low, high])?;
         while let Some(r) = found.next()? {
-            taken.insert(r.get::<_, Vec<u8>>(0)?.to_ascii_lowercase());
+            taken.insert(lower(&r.get::<_, Vec<u8>>(0)?));
         }
         let mut edits = Vec::new();
         for row in rows.as_array().ok_or("Nothing to file")? {
@@ -273,9 +282,9 @@ impl Model<'_> {
                 let path: Vec<u8> = self.con.query_row("SELECT path FROM nodes WHERE id=?1 AND present=1", [id], |r| r.get(0))?;
                 let mut dest = [&projects[..], b"/", leaf(&path)].concat();
                 let mut n = 1;
-                while !taken.insert(dest.to_ascii_lowercase()) {
+                while !taken.insert(lower(&dest)) {
                     n += 1;
-                    dest = [&projects[..], b"/", leaf(&path), format!("_{n}").as_bytes()].concat();
+                    dest = [&projects[..], b"/", &numbered(&path, n)].concat();
                 }
                 check_dest_in(&dest, &[&bin, &recode])?;
                 edits.push(edit(id, "dest", Some(&enc(&dest))));

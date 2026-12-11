@@ -28,10 +28,12 @@ impl Model<'_> {
         functions(self.con)?;
         // The ranking only depends on the files, the sort and the filter. If it was just built for
         // the same ones, the next page of the same list reuses it (it is dropped on any write).
-        let hits: (i64, i64) = if within {
-            self.con.query_row("SELECT COUNT(*), COALESCE(SUM(id),0) FROM temp.hit", [], |r| Ok((r.get(0)?, r.get(1)?)))?
+        // count and sum alone are the same for {1,4} and {2,3}
+        let hits: [i64; 5] = if within {
+            self.con.query_row("SELECT COUNT(*), COALESCE(SUM(id),0), COALESCE(MIN(id),0), COALESCE(MAX(id),0), COALESCE(SUM((id*id)%1000003),0) FROM temp.hit",
+                [], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?]))?
         } else {
-            (0, 0)
+            [0; 5]
         };
         let key = format!("{sort}|{within}|{hits:?}|{:?}|{}", self.meta("generation")?, self.open_line()?);
         let kept: Option<String> = self

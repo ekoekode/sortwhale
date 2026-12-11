@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 use crate::browse::name;
 use crate::plan::{below, Model};
+use crate::tree::lower;
 use crate::{db, Result};
 
 const MOST_PROBLEMS: usize = 50;
@@ -91,10 +92,6 @@ fn each(con: &Connection, bin: &[u8], recode: &[u8], dirs: bool, f: &mut dyn FnM
         f(read(r)?);
     }
     Ok(())
-}
-
-fn lower(path: &[u8]) -> Vec<u8> {
-    path.to_ascii_lowercase()
 }
 
 /// Every folder above `path`, outermost first.

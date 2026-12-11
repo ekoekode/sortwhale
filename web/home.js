@@ -47,9 +47,9 @@ const renameBucket = (at, one) => field(at, "Rename", one.e.name, async v => {
   try {
     if (v.includes("/")) throw new Error("Use a plain folder name");
     const old = inSorted(one.path);
-    await call("buckets", { old, name: [...old.split("/").slice(0, -1), v].join("/") });
-    if (one.files) await edit("rename", { rename: v.trim() });
-    else { clearSelection(); show(); }
+    const renamed = () => call("buckets", { old, name: [...old.split("/").slice(0, -1), v].join("/") });
+    if (!one.files) { await renamed(); clearSelection(); show(); }
+    else if (await edit("rename", { rename: v.trim() })) { await renamed(); show(); }
   } catch (e) { say(e.message || "Could not rename that", null, true); }
 });
 const newBucket = (spot, at) => field({ x: spot.clientX ?? spot.x, y: spot.clientY ?? spot.y }, "New folder", "", async v => {
@@ -257,8 +257,7 @@ const EMPTY = { source: "Everything is sorted or deleted here.", sorted: "Drag f
 async function homePage() {
   const [shape, , count] = layout(), keys = paneKeys().slice(0, count);
   const load = (side, depth) => call("sides", { side, at: home[side], depth: depth ?? (chartPref(side) === "off" ? 0 : levels), hide: todoOnly, ...sfArgs(`files:${side}`) });
-  const sides = {};
-  for (const key of keys) if (EMPTY[key]) sides[key] = await load(key);
+  const sides = Object.fromEntries(await Promise.all(keys.filter(key => EMPTY[key]).map(async key => [key, await load(key)])));
   const any = sides.sorted || Object.values(sides)[0] || await load("sorted", 0);
   home.sortedRoot = any.sorted;
   home.buckets = any.buckets;
@@ -266,9 +265,11 @@ async function homePage() {
   home.tool = keys.find(isTool)?.slice(5) || null;
   const stats = t => `${plural(t.files, "file")} · ${size(t.size)}`;
   const windows = [];
+  const numbers = keys.includes("stats") ? call("stats") : null;
+  numbers?.catch(() => {}); // reported where it is awaited
   for (const [slot, key] of keys.entries()) {
     const el = isTool(key) ? await toolWindow(slot)
-      : key === "stats" ? statsWindow(await call("stats"), panePicker(slot, key))
+      : key === "stats" ? statsWindow(await numbers, panePicker(slot, key))
       : homeWindow(key, sides[key], panePicker(slot, key), key === "source" ? "Not sorted yet" : stats(sides[key].totals[key]), EMPTY[key]);
     el.style.gridArea = "abcd"[slot];
     windows.push(el);
@@ -469,18 +470,17 @@ async function listTool(tool, under) {
       if (!more.length) break;
       every.push(...more);
     }
+    // one request, so one Undo puts it all back
+    const chosen = [];
     for (const set of every.filter(open_)) {
-      try {
-        if (keep) await call("keep_set_all", { set: set.id });
-        else {
-          const best = set.members.find(m => m.role === "holder") || set.members.find(m => m.best);
-          // projects that differ, and part matches, are yours to judge one by one
-          if (!best || set.kind === "media" || set.kind === "partial" || set.members.some(m => m.delete || m.kept)) { skipped++; continue; }
-          await call("keep_set", { set: set.id, keep: best.id });
-        }
-      } catch { skipped++; }
+      const best = set.members.find(m => m.role === "holder") || set.members.find(m => m.best);
+      if (keep) chosen.push([set.id]);
+      // projects that differ, and part matches, are yours to judge one by one
+      else if (!best || set.kind === "media" || set.kind === "partial" || set.members.some(m => m.delete || m.kept)) skipped++;
+      else chosen.push([set.id, best.id]);
     }
-    await toolDone("tool_apply", { tool, under, kind, loose, keep, ...narrow_() });
+    const out = await toolDone("tool_apply", { tool, under, kind, loose, keep, sets: chosen, ...narrow_() });
+    skipped += out?.sets_left || 0;
     if (skipped) say(`${plural(skipped, "folder set")} left for you to decide`);
   };
   const something = out.total || shownSets.length;

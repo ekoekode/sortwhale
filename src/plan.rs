@@ -451,8 +451,12 @@ impl<'a> Model<'a> {
         }
         out.changes = todo.len();
         let name: String = self.con.query_row("SELECT name FROM lines WHERE id=?1", [line], |r| r.get(0))?;
-        if author == CLAUDE && !name.starts_with(CLAUDE) {
+        // what the agent queues is tried on the plan first when it may not collide
+        let queued = author == CLAUDE && !name.starts_with(CLAUDE);
+        if queued {
             out.branch = Some(self.claude_branch()?);
+        }
+        if queued && (dry_run || todo.is_empty() || crate::clash::choice() != crate::clash::OnClash::Refuse) {
             if !dry_run {
                 out.changes = self.queue(&open_edits)?;
             }
@@ -491,6 +495,11 @@ impl<'a> Model<'a> {
             let new: Vec<crate::clash::Hit> =
                 if asked { self.clashing()?.into_iter().filter(|h| !before.contains(&h.0)).collect() } else { Vec::new() };
             if new.is_empty() {
+                if queued {
+                    t.rollback()?; // only a trial: it goes to the agent's branch
+                    out.changes = self.queue(&open_edits)?;
+                    return Ok(out);
+                }
                 t.commit()?;
                 out.change_set = Some(set);
                 out.changes = todo.len();
@@ -527,6 +536,51 @@ impl<'a> Model<'a> {
 
     /// Undo a change set, or redo an undone one. Later edits are left alone.
     /// Returns (now undone, edits skipped because something changed since).
+    /// Make several changes just applied into one: what was there before the first, and what the last left.
+    pub(crate) fn merge_sets(&self, sets: &[i64], label: &str) -> Result<Option<i64>> {
+        let Some((&keep, rest)) = sets.split_first() else { return Ok(None) };
+        if rest.is_empty() {
+            return Ok(Some(keep));
+        }
+        type Said = (Option<String>, Option<String>);
+        let t = self.con.unchecked_transaction()?;
+        let mut order: Vec<(i64, String)> = Vec::new();
+        let mut rows: HashMap<(i64, String), (Said, Said)> = HashMap::new();
+        {
+            let mut q = t.prepare("SELECT node_id,field,old,old_author,new,new_author FROM changes WHERE set_id=?1 ORDER BY rowid")?;
+            for &set in sets {
+                let mut found = q.query([set])?;
+                while let Some(r) = found.next()? {
+                    let key: (i64, String) = (r.get(0)?, r.get(1)?);
+                    let new: Said = (r.get(4)?, r.get(5)?);
+                    match rows.get_mut(&key) {
+                        Some(row) => row.1 = new,
+                        None => {
+                            order.push(key.clone());
+                            rows.insert(key, ((r.get(2)?, r.get(3)?), new));
+                        }
+                    }
+                }
+            }
+        }
+        for &set in sets {
+            t.execute("DELETE FROM changes WHERE set_id=?1", [set])?;
+        }
+        for &set in rest {
+            t.execute("DELETE FROM change_sets WHERE id=?1", [set])?;
+        }
+        {
+            let mut add = t.prepare("INSERT INTO changes(set_id,node_id,field,old,old_author,new,new_author) VALUES (?1,?2,?3,?4,?5,?6,?7)")?;
+            for key in &order {
+                let (old, new) = &rows[key];
+                add.execute(params![keep, key.0, key.1, old.0, old.1, new.0, new.1])?;
+            }
+        }
+        t.execute("UPDATE change_sets SET label=?2 WHERE id=?1", params![keep, label])?;
+        t.commit()?;
+        Ok(Some(keep))
+    }
+
     pub fn flip(&self, set: i64) -> Result<(bool, usize)> {
         self.refresh()?;
         let found: Option<(bool, i64)> = self
