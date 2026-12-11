@@ -41,7 +41,7 @@ it are skipped.
 Setup lists every database (one index per folder). Switch with Activate once indexing is paused or stopped, or add a folder with New database. Delete removes only that index (not your files, and not its earlier backups) and asks for your password. The choice is remembered across updates. In Docker a new folder has to be one the container can see, so mount it first.
 
 ## Connect Agent (MCP)
-Open **Plan, Connect Agent** in the sidebar of the app: it shows the exact commands for your address, with Copy buttons. In short, an agent (Claude Code, or any MCP client) can read the whole index (names, sizes, hashes, duplicates, projects, suggestions, every plan and branch) and queue plan changes on a branch of any plan for you to accept. It can save the whole index as an SQLite database on your computer to query there. It can also save a snapshot of any plan or branch (CSV of names and marks) to your computer and upload an edited one as a new branch; **Manage plans** does the same by hand. It never gets file contents and has no request that touches files. Turn it off by removing the flag.
+Open **Plan, Connect Agent** in the sidebar of the app: it shows the exact commands for your address, with Copy buttons. In short, an agent (Claude Code, or any MCP client) can read the whole index (names, sizes, hashes, duplicates, projects, suggestions, every plan and branch) and queue plan changes on a branch of any plan for you to accept. It can save the whole index as an SQLite database on your computer to query there, or (`format: "index"`) as a copy of the index itself that `sortwhale serve` opens on that computer; the server builds that copy in the background and the progress is written to a `.status` file beside it. It can also save a snapshot of any plan or branch (CSV of names and marks) to your computer and upload an edited one as a new branch; **Manage plans** does the same by hand. It never gets file contents and has no request that touches files. Turn it off by removing the flag.
 
 1. Make a key on the server: `openssl rand -hex 32 > secrets/claude.key`
 2. Add `--claude-key-file /secrets/claude.key` to the command in `compose.yaml`, then `docker compose up -d`.
@@ -49,8 +49,13 @@ Open **Plan, Connect Agent** in the sidebar of the app: it shows the exact comma
 
 ```sh
 security add-generic-password -s sortwhale-claude -a claude -w
-claude mcp add sortwhale -- /path/to/sortwhale mcp https://ADDRESS:8765 --ca secrets/cert.pem
+claude mcp add --transport http --scope user sortwhale https://ADDRESS:8765/mcp --header "Authorization: Bearer KEY"
 ```
+
+The first time it connects it keeps the server's own certificate (in `~/.sortwhale/trusted`) and accepts only that one after; nothing secret is sent while it is fetched. If you would rather check the certificate yourself, copy `secrets/cert.pem` and add `--ca secrets/cert.pem`. If the certificate is replaced on purpose, delete that server's file in `~/.sortwhale/trusted`.
+
+## A Mac app for a copy of your index
+`mac/make-app.sh` makes `/Applications/SortWhale.app` from the Mac build (`cargo build --release`). Opening it starts SortWhale on a copy of your index kept in `~/SortWhale-copy` (it asks for the database file the first time) and opens the page in Safari; quitting it (Cmd-Q) stops the program. The log is `~/SortWhale-copy/server.log`. The Mac has no access to the archive, so previews and Apply do not work there.
 
 ## Moving files
 The archive is mounted read-only, so Apply can only check. To let it move files: take a snapshot or
@@ -72,3 +77,6 @@ The page in `web/` is built into the program.
 
 ## Licence
 MIT. See [SECURITY.md](SECURITY.md) for what is protected and what is not.
+
+
+The server speaks MCP itself at `/mcp` (key as a bearer token): query, app, suggestions and change need no program on your computer. The Connect Agent page shows the command with your key filled in and a Test connection button. Saving a snapshot or the database copy, and uploading, still go through `sortwhale mcp`. If Claude Code warns about the self-signed certificate, start it with `NODE_EXTRA_CA_CERTS=/path/to/cert.pem`, or give the server a trusted certificate with `--tls-cert`/`--tls-key`.

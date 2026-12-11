@@ -1147,16 +1147,6 @@ async function agentPage() {
     if (typed == null) return;
     if (await tryCall(route, agent.password ? { password: typed } : { confirm: typed })) reload();
   };
-  // the key stays hidden until you point at it; Copy always gives the whole key
-  const keyBox = async () => {
-    const { key } = await call("agent_key");
-    const real = h("span", { class: "real" }, key), mask = h("span", { class: "mask" }, "•".repeat(24));
-    return h("div", { class: "cmd" }, h("div", {}, h("code", { class: "key", tabindex: "0", title: "Hover or tap to show" }, mask, real),
-      h("button", { class: "btn", onclick: async ev => {
-        try { await navigator.clipboard.writeText(key); ev.target.textContent = "Copied"; setTimeout(() => ev.target.textContent = "Copy", 1500); }
-        catch { const r = document.createRange(); r.selectNodeContents(real); getSelection().removeAllRanges(); getSelection().addRange(r); }
-      } }, "Copy")));
-  };
   const step = (n, title, ...kids) => h("li", {}, h("i", {}, String(n)), h("div", {}, h("b", {}, title), ...kids));
   const list = (title, cls, ...items) => h("div", { class: cls }, h("h3", {}, title), h("ul", {}, ...items.map(t => h("li", {}, t))));
 
@@ -1172,21 +1162,52 @@ async function agentPage() {
     list("It can", "yes", "Read every file’s name, size and date", "Suggest changes on a branch you approve"),
     list("It can’t", "no", "Open, preview or download files", "Move, rename or delete anything", "Change your decisions"));
 
-  const setup = !on ? null : h("div", { class: "card" }, h("h2", {}, "Set up on your Mac"),
+  // the key is part of these commands, so they show it hidden; Copy gives the whole command
+  const secret = !on ? "" : agent.flag ? "YOUR_KEY" : (await call("agent_key")).key;
+  const url = `${location.origin}/mcp`;
+  const hidden = text => text.split(secret).join("•".repeat(12));
+  const secretBox = (label, text) => {
+    const box = copyBox(label, hidden(text));
+    box.querySelector("button").onclick = async ev => {
+      try { await navigator.clipboard.writeText(text); ev.target.textContent = "Copied"; setTimeout(() => ev.target.textContent = "Copy", 1500); }
+      catch { ev.target.textContent = "Copy failed"; }
+    };
+    return box;
+  };
+  const result = h("small", { class: "meta" }, "");
+  const test = async () => {
+    result.textContent = "Testing…";
+    try {
+      const r = await fetch("/mcp", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${secret}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
+      const j = await r.json().catch(() => ({}));
+      result.textContent = r.ok && j.result ? `Works: the key is accepted and ${j.result.tools.length} tools are offered.`
+        : r.status == 403 ? "The key was refused." : r.status == 429 ? "Too many wrong tries. Wait five minutes." : `The server answered ${r.status}.`;
+    } catch { result.textContent = "Could not reach the server from this page."; }
+  };
+  const setup = !on ? null : h("div", { class: "card" }, h("h2", {}, "Connect your agent"),
     h("ol", { class: "agentsteps" },
-      step(1, "Copy your key", agent.flag ? h("small", {}, "Set by the server’s start command, so it isn’t shown here.") : await keyBox()),
-      step(2, "Save it to your Keychain", copyBox("Paste the key when asked", "security add-generic-password -s sortwhale-claude -a claude -w")),
-      step(3, "Add SortWhale to Claude Code", copyBox("Replace /path/to with where the program is", `claude mcp add sortwhale -- /path/to/sortwhale mcp ${location.origin} --ca secrets/cert.pem`))),
+      step(1, "Add SortWhale to Claude Code", secretBox("Run this on any computer that can reach this server. Nothing to install.",
+        `claude mcp add --transport http --scope user sortwhale ${url} --header "Authorization: Bearer ${secret}"`),
+        agent.flag ? h("small", {}, "The key was set by the server’s start command, so it isn’t shown. Put it in place of YOUR_KEY.") : null),
+      step(2, "Test it", h("div", { class: "acts" }, btn("Test connection", test), result)),
+      step(3, "Other apps (Claude Desktop, other clients)", secretBox("Add to the client’s MCP settings, or a .mcp.json",
+        JSON.stringify({ mcpServers: { sortwhale: { type: "http", url, headers: { Authorization: `Bearer ${secret}` } } } }, null, 1)))),
     h("p", { class: "meta" }, "Then ask it: “Which folders hold the most duplicates?”"));
 
-  const more = h("details", { class: "card agentmore" }, h("summary", {}, "Other options"),
-    h("p", { class: "meta" }, "Other MCP clients: run sortwhale mcp ADDRESS --ca CERT as a local server."),
-    h("p", { class: "meta" }, "Snapshots: an agent can save one (CSV) to your Mac and upload edits as a new branch. The program on your Mac must be as new as this server."),
+  const trust = h("details", { class: "card agentmore" }, h("summary", {}, "Certificate warnings"),
+    h("p", { class: "meta" }, "A certificate this server made for itself is not known to your agent’s computer. Either trust it there, e.g. save it from this page’s address bar and start Claude with NODE_EXTRA_CA_CERTS=/path/to/cert.pem, or give the server one your computer already trusts (Let’s Encrypt, Tailscale, or a reverse proxy) with --tls-cert and --tls-key."),
+    h("p", { class: "meta" }, "Plain http works only on this computer. Anywhere else the key would cross the network unprotected, so use https, or a VPN you trust."));
+
+  const more = h("details", { class: "card agentmore" }, h("summary", {}, "The local program (snapshots and the database copy)"),
+    h("p", { class: "meta" }, "Saving a snapshot or the whole database to your computer, and uploading edits as a branch, go through the sortwhale program on your computer, not the address above. The program must be as new as this server."),
+    secretBox("Save the key to your Keychain (it asks for the key)", "security add-generic-password -s sortwhale-claude -a claude -w"),
+    copyBox("Add the program (replace /path/to). The first connection keeps this server’s certificate", `claude mcp add sortwhale-files -- /path/to/sortwhale mcp ${location.origin}`),
     copyBox("Set your own key: make it on the server", "openssl rand -hex 32 > secrets/claude.key"),
     copyBox("Add to the start command, then restart. The key is then hidden here", "--claude-key-file /secrets/claude.key"));
 
   return [h("div", { class: "bar" }, h("h1", {}, "Connect Agent"), h("span", { class: "meta" }, "Optional AI help with reviewing")),
-    head, can, setup, more].filter(Boolean);
+    head, can, setup, trust, more].filter(Boolean);
 }
 
 // ---------- databases: one index per folder, one active at a time ----------

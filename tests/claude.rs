@@ -8,9 +8,13 @@ use sortwhale::plan::{edit, Model};
 use sortwhale::server::{start, Options};
 use sortwhale::{analyze, db, projects, scan};
 
+/// The server keeps one copy of the index in the making per process, so tests that make one take turns.
+static EXPORTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const KEY: &str = "claude-test-key-0123456789-abcdefgh";
 
 struct Site {
+    port: u16,
     base: PathBuf,
     db: PathBuf,
     remote: Remote,
@@ -53,9 +57,10 @@ fn site(label: &str, key: Option<&str>) -> Site {
             .unwrap();
     }
     let running = start(options(database.clone(), key)).unwrap();
-    let address = format!("http://127.0.0.1:{}", running.address.port());
+    let port = running.address.port();
+    let address = format!("http://127.0.0.1:{port}");
     std::thread::spawn(|| running.serve());
-    Site { db: database, remote: Remote::new(&address, None, KEY.into()).unwrap(), base }
+    Site { port, db: database, remote: Remote::new(&address, None, KEY.into()).unwrap(), base }
 }
 
 impl Site {
@@ -155,6 +160,7 @@ fn a_change_can_target_another_plan_and_your_open_one_stays() {
 
 #[test]
 fn the_whole_index_can_be_kept_as_a_database() {
+    let _turn = EXPORTING.lock().unwrap_or_else(|e| e.into_inner());
     let site = site("database", Some(KEY));
     std::env::set_var("HOME", &site.base); // the bridge saves under the home folder
     let call = |args: Value| {
@@ -177,4 +183,86 @@ fn the_whole_index_can_be_kept_as_a_database() {
     assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).unwrap().permissions()) & 0o777, 0o600);
     assert!(call(json!({ "file": "../elsewhere.db" }))["isError"] == true);
     assert!(!site.base.join("c.db.export").exists() && !site.base.join("c.db.export.gz").exists());
+    // the index itself, as the program reads it (the home folder is shared, so this is one test)
+    let indexed = call(json!({ "format": "index", "file": "mac/index.db" }));
+    assert!(indexed["isError"].is_null(), "{indexed}");
+    let file = site.base.join("sortwhale-snapshots/mac/index.db");
+    // the program's own tables, paths as bytes, and opens the way the program opens an index
+    {
+        let con = db::connect(&file).unwrap();
+        let kind: String = con.query_row("SELECT typeof(path) FROM nodes WHERE path=CAST('open/a.mp4' AS BLOB)", [], |r| r.get(0)).unwrap();
+        assert_eq!(kind, "blob");
+        let left: i64 = con.query_row("SELECT COUNT(*) FROM meta WHERE key IN ('settings','link')", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "settings stay on the server");
+        assert!(Model::new(&con).is_ok());
+    }
+    assert!(!std::fs::read(&file).unwrap().windows(KEY.len()).any(|w| w == KEY.as_bytes()));
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).unwrap().permissions()) & 0o777, 0o600);
+    // nothing is left behind, here or on the server
+    let beside = |end: &str| {
+        let mut p = site.db.clone().into_os_string();
+        p.push(end);
+        PathBuf::from(p)
+    };
+    assert!(!beside(".index-export").exists() && !beside(".index-export.gz").exists());
+    assert!(!site.base.join("sortwhale-snapshots/mac/index.db.status").exists());
+    // a copy is handed over once: asking again without building says so
+    let again = site.remote.call("database", &json!({ "format": "index" }));
+    assert!(again.is_err());
+}
+
+impl Site {
+    /// One POST to /mcp the way an agent app sends it; the status and the body.
+    fn mcp(&self, bearer: &str, body: &str) -> (u16, Value) {
+        use std::io::{Read, Write};
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        let head = format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", self.port, body.len());
+        c.write_all(head.as_bytes()).unwrap();
+        c.write_all(body.as_bytes()).unwrap();
+        let mut said = String::new();
+        c.read_to_string(&mut said).unwrap();
+        let code = said[9..12].parse().unwrap();
+        (code, serde_json::from_str(said.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap_or(Value::Null))
+    }
+}
+
+#[test]
+fn an_agent_can_connect_over_http_with_its_key() {
+    let _turn = EXPORTING.lock().unwrap_or_else(|e| e.into_inner());
+    let site = site("http", Some(KEY));
+    assert_eq!(site.mcp("wrong-key", r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).0, 403);
+    let (code, listed) = site.mcp(KEY, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+    assert_eq!(code, 200);
+    let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["query", "app", "suggestions", "change", "database"], "nothing that touches the agent's files");
+    let (_, rows) = site.mcp(KEY, r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"query","arguments":{"sql":"SELECT path FROM files WHERE path='open/a.mp4'"}}}"#);
+    assert!(rows["result"]["content"][0]["text"].as_str().unwrap().contains("open/a.mp4"), "{rows}");
+    // the database comes as a one-time address, built in the background
+    let ask = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"database","arguments":{}}}"#;
+    let mut url = String::new();
+    for _ in 0..60 {
+        let (_, said) = site.mcp(KEY, ask);
+        let text: Value = serde_json::from_str(said["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        if text["state"] == "ready" {
+            url = text["url"].as_str().unwrap().to_string();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(url.contains("/download/") && !url.contains(KEY), "{url}");
+    let path = url.split(&format!("127.0.0.1:{}", site.port)).nth(1).unwrap().to_string();
+    let get = |path: &str| -> (u16, Vec<u8>) {
+        use std::io::{Read, Write};
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", site.port)).unwrap();
+        write!(c, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", site.port).unwrap();
+        let mut said = Vec::new();
+        c.read_to_end(&mut said).unwrap();
+        let at = said.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        (String::from_utf8_lossy(&said[9..12]).parse().unwrap(), said[at..].to_vec())
+    };
+    let (code, packed) = get(&path);
+    assert_eq!(code, 200);
+    assert_eq!(&packed[..2], &[0x1f, 0x8b], "a gzip file");
+    assert_eq!(get(&path).0, 404, "the address works once");
+    assert_eq!(site.mcp(KEY, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).0, 202);
 }

@@ -427,5 +427,165 @@ fn share(model: &Model) -> Result<()> {
 /// So a stale copy from before never outlives turning Claude's access off.
 pub fn remove(database: &Path) {
     let _ = fs::remove_file(copy_path(database));
+    let _ = fs::remove_file(beside(database, ".index-export"));
+    let _ = fs::remove_file(beside(database, ".index-export.gz"));
+    let mut state = index_export();
+    if state.of.as_deref() == Some(database) {
+        *state = IDLE;
+    }
+}
+
+fn beside(database: &Path, end: &str) -> PathBuf {
+    let mut p = database.as_os_str().to_owned();
+    p.push(end);
+    PathBuf::from(p)
+}
+
+/// A copy of the index itself, as the program reads it (so `serve` opens it on a Mac), built in the
+/// background with progress. Settings and the file manager link are left out; so are the agent key
+/// and password, which never live in the database.
+struct IndexExport {
+    of: Option<PathBuf>, // the index it is a copy of
+    running: bool,
+    started: f64,
+    step: String,
+    done: u64,
+    total: u64,
+    ready: Option<(PathBuf, u64)>,
+    link: Option<(String, f64)>, // the one-time download address: its secret part, and when it stops working
+    error: Option<String>,
+}
+
+const IDLE: IndexExport = IndexExport { of: None, running: false, started: 0.0, step: String::new(), done: 0, total: 0, ready: None, link: None, error: None };
+static INDEX_EXPORT: std::sync::Mutex<IndexExport> = std::sync::Mutex::new(IDLE);
+
+fn index_export() -> std::sync::MutexGuard<'static, IndexExport> {
+    INDEX_EXPORT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn say_step(step: &str) {
+    index_export().step = step.to_string();
+}
+
+fn build_index_copy(database: &Path) -> Result<(PathBuf, u64)> {
+    let (plain, packed) = (beside(database, ".index-export"), beside(database, ".index-export.gz"));
+    let _ = fs::remove_file(&plain);
+    let _ = fs::remove_file(&packed);
+    say_step("Copying the index");
+    // owner-only before anything is written into it; VACUUM INTO accepts an empty file
+    OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&plain)?;
+    {
+        let con = crate::db::connect(database)?;
+        con.execute("VACUUM INTO ?1", [plain.to_str().ok_or("Database path")?])?;
+    }
+    say_step("Leaving out settings");
+    Connection::open(&plain)?.execute("DELETE FROM meta WHERE key IN ('settings','link')", [])?;
+    let total = fs::metadata(&plain)?.len();
+    {
+        let mut state = index_export();
+        state.step = "Compressing".into();
+        state.total = total;
+        state.done = 0;
+    }
+    let out = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&packed)?;
+    let mut gz = flate2::write::GzEncoder::new(out, flate2::Compression::fast());
+    let mut input = fs::File::open(&plain)?;
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let n = std::io::Read::read(&mut input, &mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        std::io::Write::write_all(&mut gz, &buffer[..n])?;
+        index_export().done += n as u64;
+    }
+    gz.finish()?;
+    let _ = fs::remove_file(&plain);
+    let length = fs::metadata(&packed)?.len();
+    Ok((packed, length))
+}
+
+/// Start building the copy of the index; if one is already being built, say so and wait for it.
+pub fn start_index_export(database: &Path) -> Value {
+    {
+        let mut state = index_export();
+        if state.running && state.of.as_deref() == Some(database) {
+            drop(state);
+            return index_export_status(database);
+        }
+        if let Some((old, _)) = state.ready.take() {
+            let _ = fs::remove_file(old); // an earlier copy nobody fetched
+        }
+        *state = IndexExport { of: Some(database.to_path_buf()), running: true, started: crate::db::now(), step: "Starting".into(), ..IDLE };
+    }
+    let key = database.to_path_buf();
+    let database = key.clone();
+    std::thread::spawn(move || {
+        let outcome = std::panic::catch_unwind(|| build_index_copy(&database)).unwrap_or_else(|_| Err("The export stopped unexpectedly".into()));
+        let mut state = index_export();
+        if state.of.as_deref() != Some(database.as_path()) {
+            let _ = fs::remove_file(beside(&database, ".index-export"));
+            let _ = fs::remove_file(beside(&database, ".index-export.gz"));
+            return; // switched off or replaced while it was being made
+        }
+        state.running = false;
+        match outcome {
+            Ok(ready) => state.ready = Some(ready),
+            Err(e) => {
+                state.error = Some(e.to_string());
+                let _ = fs::remove_file(beside(&database, ".index-export"));
+                let _ = fs::remove_file(beside(&database, ".index-export.gz"));
+            }
+        }
+    });
+    index_export_status(&key)
+}
+
+pub fn index_export_status(database: &Path) -> Value {
+    let state = index_export();
+    let state = if state.of.as_deref() == Some(database) { state } else { return json!({ "state": "idle" }) };
+    let word = if state.running { "building" } else if state.error.is_some() { "failed" } else if state.ready.is_some() { "ready" } else { "idle" };
+    json!({ "state": word, "step": state.step, "seconds": (crate::db::now() - state.started).max(0.0).round(),
+        "done": state.done, "total": state.total, "size": state.ready.as_ref().map(|r| r.1), "error": state.error })
+}
+
+/// A one-time address for the finished copy, so an agent can fetch it without the program. The secret
+/// part is good for fifteen minutes and one download; it is not the agent key.
+pub fn index_export_link(database: &Path, token: String) -> Option<String> {
+    let mut state = index_export();
+    if state.of.as_deref() != Some(database) || state.ready.is_none() {
+        return None;
+    }
+    let now = crate::db::now();
+    match &state.link {
+        Some((t, until)) if *until > now => Some(t.clone()),
+        _ => {
+            state.link = Some((token.clone(), now + 900.0));
+            Some(token)
+        }
+    }
+}
+
+/// The copy for that address, once; the address stops working.
+pub fn take_index_by_link(database: &Path, token: &str) -> Result<(fs::File, u64)> {
+    {
+        let mut state = index_export();
+        let good = state.of.as_deref() == Some(database)
+            && state.link.as_ref().is_some_and(|(t, until)| *until > crate::db::now() && t == token);
+        if !good {
+            return Err("This address has expired or was already used".into());
+        }
+        state.link = None;
+    }
+    take_index_export(database)
+}
+
+/// The finished copy, once. The file is removed as it is handed over, so it does not stay on the server.
+pub fn take_index_export(database: &Path) -> Result<(fs::File, u64)> {
+    let mut state = index_export();
+    let (path, length) = Some(&mut *state).filter(|s| s.of.as_deref() == Some(database)).and_then(|s| s.ready.take()).ok_or("No copy is ready: start the export, then wait until it says ready")?;
+    let file = fs::File::open(&path);
+    let _ = fs::remove_file(&path); // an open file stays readable until it is sent
+    Ok((file?, length))
 }
 

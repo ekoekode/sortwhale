@@ -725,6 +725,14 @@ impl Server {
         let target = request.target.clone();
         let (path, query) = target.split_once('?').unwrap_or((&target, ""));
         match request.method.as_str() {
+            "GET" if known && path.starts_with("/download/") => {
+                let made = claude::take_index_by_link(&locked(&self.db).clone(), &path[10..]);
+                match made {
+                    Ok((file, length)) => Reply { code: 200, headers: vec![("Content-Type", "application/gzip".into()),
+                        ("Content-Disposition", "attachment; filename=\"sortwhale.db.gz\"".into())], body: Content::File(file, length) },
+                    Err(e) => self.json(404, &json!({ "error": e.to_string() })),
+                }
+            }
             "GET" if known && path.starts_with("/file/") => {
                 self.file(request, &path[6..], query)
             }
@@ -739,6 +747,7 @@ impl Server {
                     None => self.reply(404, "text/plain", b""),
                 }
             }
+            "POST" if path == "/mcp" => self.mcp(request),
             "POST" => {
                 let route = path.strip_prefix("/api/").unwrap_or("").to_string();
                 if let Some(route) = route.strip_prefix("claude/") {
@@ -833,8 +842,17 @@ impl Server {
 
     /// Claude's requests carry its own key, which opens nothing else.
     fn claude(&self, request: &mut Request, route: &str, query: &str) -> Reply {
+        let given = request.header("x-claude-key").to_string();
+        if let Some(refused) = self.agent_refused(request, &given) {
+            return refused;
+        }
+        self.claude_routes(request, route, query)
+    }
+
+    /// Why an agent request is turned away, or None when its key is right.
+    fn agent_refused(&self, request: &Request, given: &str) -> Option<Reply> {
         let known = self.allowed.contains(&request.header("host").to_lowercase());
-        let right = locked(&self.claude_key).as_ref().is_some_and(|k| same(request.header("x-claude-key"), k));
+        let right = locked(&self.claude_key).as_ref().is_some_and(|k| same(given, k));
         if !known || !right {
             let now = db::now();
             let blocked = {
@@ -848,11 +866,15 @@ impl Server {
                 full
             };
             if blocked {
-                return self.json(429, &json!({ "error": "Too many tries. Wait five minutes." }));
+                return Some(self.json(429, &json!({ "error": "Too many tries. Wait five minutes." })));
             }
             std::thread::sleep(Duration::from_secs(1));
-            return self.json(403, &json!({ "error": "Not authorized" }));
+            return Some(self.json(403, &json!({ "error": "Not authorized" })));
         }
+        None
+    }
+
+    fn claude_routes(&self, request: &mut Request, route: &str, query: &str) -> Reply {
         if route == "snapshot" {
             let made = request.body(100_000, PATIENCE).and_then(|b| {
                 let a: Value = serde_json::from_slice(&b)?;
@@ -863,8 +885,21 @@ impl Server {
                 Err(e) => self.json(400, &json!({ "error": e.to_string() })),
             };
         }
+        // the copy of the index itself is built in the background, so nothing waits on it
+        if route == "database_build" {
+            let _ = request.body(100_000, PATIENCE);
+            return self.json(200, &claude::start_index_export(&locked(&self.db).clone()));
+        }
+        if route == "database_status" {
+            let _ = request.body(100_000, PATIENCE);
+            return self.json(200, &claude::index_export_status(&locked(&self.db).clone()));
+        }
         if route == "database" {
-            let made = request.body(100_000, PATIENCE).and_then(|_| {
+            let made = request.body(100_000, PATIENCE).and_then(|b| {
+                let args: Value = if b.is_empty() { json!({}) } else { serde_json::from_slice(&b)? };
+                if args["format"] == "index" {
+                    return claude::take_index_export(&locked(&self.db).clone());
+                }
                 let app = self.app()?;
                 if app.job.running() || app.runner.busy() || app.encoder.busy() {
                     return Err("Wait for the indexing or the run to finish".into());
@@ -882,8 +917,81 @@ impl Server {
                 Err(e) => self.json(400, &json!({ "error": e.to_string() })),
             };
         }
-        let answer = request.body(100_000, PATIENCE).and_then(|b| {
-            let a: Value = serde_json::from_slice(&b)?;
+        let answer = request.body(100_000, PATIENCE).and_then(|b| self.agent_answer(route, &serde_json::from_slice(&b)?));
+        match answer {
+            Ok(out) => self.json(200, &out),
+            Err(e) => self.json(400, &json!({ "error": e.to_string() })),
+        }
+    }
+
+    /// MCP over HTTP: the agent key as a bearer token, JSON in and out. Only the tools that need no file
+    /// on the agent's computer; saving a snapshot or the database still goes through the program.
+    fn mcp(&self, request: &mut Request) -> Reply {
+        let given = request.header("authorization").strip_prefix("Bearer ").unwrap_or("").trim().to_string();
+        if let Some(refused) = self.agent_refused(request, &given) {
+            return refused;
+        }
+        let message: Value = match request.body(1_000_000, PATIENCE).and_then(|b| Ok(serde_json::from_slice(&b)?)) {
+            Ok(m) => m,
+            Err(e) => return self.json(400, &json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": e.to_string() } })),
+        };
+        let Some(id) = message.get("id").cloned() else {
+            return self.reply(202, "text/plain", b""); // a notification: nothing to answer
+        };
+        let params = &message["params"];
+        let result = match message["method"].as_str().unwrap_or("") {
+            "initialize" => json!({
+                "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "sortwhale", "version": env!("CARGO_PKG_VERSION") },
+            }),
+            "tools/list" => json!({ "tools": crate::bridge::server_tools() }),
+            "ping" => json!({}),
+            "tools/call" => {
+                let tool = params["name"].as_str().unwrap_or("");
+                let args = if params["arguments"].is_object() { params["arguments"].clone() } else { json!({}) };
+                let named = crate::bridge::server_tools().as_array().is_some_and(|t| t.iter().any(|x| x["name"] == tool));
+                let host = request.header("host").to_string();
+                let outcome = if tool == "database" { self.database_link(&host) } else if named { self.agent_answer(tool, &args) } else {
+                    Err("Not available over /mcp. Use the sortwhale program for snapshot, database and upload".into())
+                };
+                match outcome {
+                    Ok(out) => json!({ "content": [{ "type": "text", "text": out.to_string() }] }),
+                    Err(e) => json!({ "content": [{ "type": "text", "text": format!("Error: {e}") }], "isError": true }),
+                }
+            }
+            _ => return self.json(200, &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "Method not found" } })),
+        };
+        self.json(200, &json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+    }
+
+    /// The `database` tool over /mcp: start building, report progress, then give a one-time address.
+    fn database_link(&self, host: &str) -> Result<Value> {
+        let db = locked(&self.db).clone();
+        {
+            let app = self.app()?;
+            if app.job.running() || app.runner.busy() || app.encoder.busy() {
+                return Err("Wait for the indexing or the run to finish".into());
+            }
+        }
+        let mut status = claude::index_export_status(&db);
+        if status["state"] == "idle" || status["state"] == "failed" {
+            status = claude::start_index_export(&db);
+        }
+        if status["state"] == "ready" {
+            if let Some(token) = claude::index_export_link(&db, secret()?) {
+                let scheme = if self.tls.is_some() { "https" } else { "http" };
+                let url = format!("{scheme}://{host}/download/{token}");
+                return Ok(json!({ "state": "ready", "size": status["size"], "url": url,
+                    "curl": format!("curl -fL -o sortwhale.db.gz '{url}' && gunzip sortwhale.db.gz"),
+                    "note": "Works once, for 15 minutes. If the server's certificate is self-signed, add --cacert or -k to curl." }));
+            }
+        }
+        Ok(status)
+    }
+
+    /// What the agent's read and change requests do, whether they came by the bridge or by /mcp.
+    fn agent_answer(&self, route: &str, a: &Value) -> Result<Value> {
             if route == "query" {
                 {
                     let app = self.app()?;
@@ -924,12 +1032,7 @@ impl Server {
                 return Err("A run is in progress".into());
             }
             let _choice = crate::clash::choose(""); // the agent is told what clashes, and nothing is saved
-            claude::answer(&locked(&self.db).clone(), &Model::over(&app.con), route, &a)
-        });
-        match answer {
-            Ok(out) => self.json(200, &out),
-            Err(e) => self.json(400, &json!({ "error": e.to_string() })),
-        }
+            claude::answer(&locked(&self.db).clone(), &Model::over(&app.con), route, a)
     }
 
     fn login(&self, request: &mut Request) -> Reply {
