@@ -96,9 +96,9 @@ pub fn connect(path: &Path) -> Result<Connection> {
     con.busy_timeout(Duration::from_secs(600))?;
     // TRUNCATE rather than WAL: safe on shared and network volumes.
     con.query_row("PRAGMA journal_mode=TRUNCATE", [], |_| Ok(()))?;
-    // 48 MiB of table and index pages kept in memory (the default is 2): repeat page loads on a big index
-    // then come from memory and not from the NAS disks
-    con.execute_batch("PRAGMA cache_size=-49152")?;
+    // up to 100 MiB of table and index pages kept in memory per connection (the default is 2): repeat
+    // page loads on a big index then come from memory and not from the NAS disks
+    con.execute_batch("PRAGMA cache_size=-102400")?;
     con.execute_batch(SCHEMA)?;
     // a tasks table made before `stale` existed
     if !con.prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name='stale'")?.exists([])? {

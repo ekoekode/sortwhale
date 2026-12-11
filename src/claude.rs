@@ -351,6 +351,79 @@ pub fn answer(database: &Path, model: &Model, route: &str, a: &Value) -> Result<
     }
 }
 
+/// What goes into the copy an agent may keep, besides `files`. Named one by one: settings, keys
+/// and anything added later stay on the server unless listed here.
+const SHARED: [&str; 22] = ["candidates", "proposals", "projects", "refs", "groups", "members", "folder_sets", "folder_members",
+    "covered", "protected", "regen", "issues", "scans", "tasks", "lines", "decisions", "change_sets", "changes", "reencodes",
+    "runs", "steps", "skips"];
+
+/// One SQLite database of the whole index, gzipped, for an agent to query on its own computer.
+/// Names, marks and history only; no file contents.
+pub fn export(model: &Model, database: &Path) -> Result<(fs::File, u64)> {
+    refresh(model, database)?;
+    let beside = |end: &str| {
+        let mut p = database.as_os_str().to_owned();
+        p.push(end);
+        PathBuf::from(p)
+    };
+    let (plain, packed) = (beside(".export"), beside(".export.gz"));
+    let made = (|| -> Result<(fs::File, u64)> {
+        let _ = fs::remove_file(&plain);
+        let _ = fs::remove_file(&packed);
+        OpenOptions::new().write(true).create_new(true).mode(0o600).open(&plain)?;
+        fs::copy(copy_path(database), &plain)?;
+        let con = model.con;
+        con.execute("ATTACH DATABASE ?1 AS out", [plain.to_str().ok_or("Database path")?])?;
+        let added = share(model);
+        con.execute_batch("DETACH DATABASE out")?;
+        added?;
+        let out = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&packed)?;
+        let mut gz = flate2::write::GzEncoder::new(out, flate2::Compression::fast());
+        std::io::copy(&mut fs::File::open(&plain)?, &mut gz)?;
+        gz.finish()?;
+        let file = fs::File::open(&packed)?;
+        let length = file.metadata()?.len();
+        Ok((file, length))
+    })();
+    let _ = fs::remove_file(&plain);
+    let _ = fs::remove_file(&packed); // an open file stays readable until it is sent
+    made
+}
+
+fn share(model: &Model) -> Result<()> {
+    let con = model.con;
+    let t = con.unchecked_transaction()?;
+    for table in SHARED {
+        let columns: Vec<String> = t
+            .prepare("SELECT name FROM pragma_table_info(?1)")?
+            .query_map([table], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if columns.is_empty() {
+            continue; // made the first time it is needed
+        }
+        let select: Vec<String> = columns
+            .iter()
+            .map(|c| match (table, c.as_str()) {
+                // planned places are kept as hex; give them as paths
+                ("decisions", "value" | "base") | ("changes", "old" | "new") => format!(
+                    "CASE WHEN field='dest' AND \"{c}\" IS NOT NULL THEN CAST(unhex(\"{c}\") AS TEXT) ELSE \"{c}\" END AS \"{c}\""
+                ),
+                _ => format!("CASE typeof(\"{c}\") WHEN 'blob' THEN CAST(\"{c}\" AS TEXT) ELSE \"{c}\" END AS \"{c}\""),
+            })
+            .collect();
+        t.execute_batch(&format!("CREATE TABLE out.\"{table}\" AS SELECT {} FROM main.\"{table}\"", select.join(",")))?;
+    }
+    t.execute_batch(
+        "CREATE INDEX out.files_path ON files(path); CREATE INDEX out.files_hash ON files(hash);
+         CREATE TABLE out.about (key TEXT PRIMARY KEY, value TEXT)",
+    )?;
+    for (key, value) in [("open_plan", model.name_of(model.open_line()?)?), ("made", crate::db::now().to_string())] {
+        t.execute("INSERT INTO out.about VALUES (?1,?2)", params![key, value])?;
+    }
+    t.commit()?;
+    Ok(())
+}
+
 /// So a stale copy from before never outlives turning Claude's access off.
 pub fn remove(database: &Path) {
     let _ = fs::remove_file(copy_path(database));

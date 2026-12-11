@@ -860,6 +860,19 @@ impl Server {
                 Err(e) => self.json(400, &json!({ "error": e.to_string() })),
             };
         }
+        if route == "database" {
+            let made = request.body(100_000, PATIENCE).and_then(|_| {
+                let app = self.app()?;
+                if app.job.running() || app.runner.busy() || app.encoder.busy() {
+                    return Err("Wait for the indexing or the run to finish".into());
+                }
+                claude::export(&Model::over(&app.con), &locked(&self.db).clone())
+            });
+            return match made {
+                Ok((file, length)) => Reply { code: 200, headers: vec![("Content-Type", "application/gzip".into())], body: Content::File(file, length) },
+                Err(e) => self.json(400, &json!({ "error": e.to_string() })),
+            };
+        }
         if route == "upload" {
             return match request.body(UPLOAD_MOST, UPLOAD_PATIENCE).and_then(|b| self.upload(&b, query)) {
                 Ok(out) => self.json(200, &out),

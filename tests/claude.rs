@@ -134,7 +134,7 @@ fn the_key_opens_nothing_else_and_nothing_else_opens_claude() {
     std::thread::sleep(Duration::from_millis(10));
     // through the protocol Claude Code speaks
     let list = handle(&on.remote, &json!({ "id": 1, "method": "tools/list" })).unwrap();
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 7);
     let call = handle(&on.remote, &json!({ "id": 2, "method": "tools/call",
         "params": { "name": "query", "arguments": { "sql": "SELECT COUNT(*) FROM files" } } }))
     .unwrap();
@@ -151,4 +151,30 @@ fn a_change_can_target_another_plan_and_your_open_one_stays() {
     let before = open(&con);
     ask("claude").ok(); // may or may not exist yet: either way the open plan is put back
     assert_eq!(open(&con), before);
+}
+
+#[test]
+fn the_whole_index_can_be_kept_as_a_database() {
+    let site = site("database", Some(KEY));
+    std::env::set_var("HOME", &site.base); // the bridge saves under the home folder
+    let call = |args: Value| {
+        let message = json!({ "id": 1, "method": "tools/call", "params": { "name": "database", "arguments": args } });
+        handle(&site.remote, &message).unwrap()["result"].clone()
+    };
+    let moved = site.remote.call("change", &json!({ "label": "tidy", "where": "path='open/a.mp4'", "action": "move", "value": "kept", "apply": true }));
+    assert!(moved.is_ok(), "{moved:?}");
+    let out = call(json!({}));
+    assert!(out["isError"].is_null(), "{out}");
+    let file = site.base.join("sortwhale-snapshots/sortwhale.db");
+    let con = rusqlite::Connection::open(&file).unwrap();
+    let one = |sql: &str| con.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(one("SELECT path FROM files WHERE path='open/a.mp4'"), "open/a.mp4");
+    // planned places come as paths, from every plan and branch
+    assert_eq!(one("SELECT value FROM decisions d JOIN files f ON f.id=d.node_id WHERE f.path='open/a.mp4' AND d.field='dest' AND d.line!=1"), "kept/a.mp4");
+    assert!(one("SELECT group_concat(name) FROM sqlite_master WHERE type='table'").split(',').all(|t| !["meta", "project_cache", "nodes"].contains(&t)));
+    assert!(!std::fs::read(&file).unwrap().windows(KEY.len()).any(|w| w == KEY.as_bytes()));
+    // only the one file, owner-only, and nowhere else on the computer
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).unwrap().permissions()) & 0o777, 0o600);
+    assert!(call(json!({ "file": "../elsewhere.db" }))["isError"] == true);
+    assert!(!site.base.join("c.db.export").exists() && !site.base.join("c.db.export.gz").exists());
 }
