@@ -98,6 +98,7 @@ async function sidebar() {
   const now = await call("summary");
   BRANCHES = now.branches;
   toolbar();
+  if (now.flags.conflict) offerClashes(`${BRANCHES.current}:${now.flags.conflict}`);
   const flags = now.flags, pending = now.moves, recodeCount = now.recode;
   const nav = (id, label, count, onclick) => item(id, label, view === id, onclick || (() => go(id)), count ? count.toLocaleString() : "");
   const clearing = ["duplicates", "deletions", "leftovers"].includes(view);
@@ -178,6 +179,18 @@ async function show() {
   box.dataset.view = view;
   box.replaceChildren(...(tabs ? [tabs] : []), h("div", { class: "panes" + (sides.length === 3 ? " two three" : sides.length === 2 ? " two" : "") }, ...sides.map(buildPane)));
   await Promise.all(sides.map(drawPane));
+}
+
+// A new index can put files where the plan wants to put others: ask once, for each plan.
+async function offerClashes(key) {
+  if (sessionStorage.getItem("clashes") === key || $("ask").open) return;
+  sessionStorage.setItem("clashes", key);
+  try {
+    const found = await call("clashes");
+    if (!found.skip || $("ask").open) return; // nothing the plan moved: nothing to choose
+    const choice = await askClash(found, { title: "collide in this plan", note: "New files may have appeared where the plan puts others.", skip: "Leave in Source", cancel: "Not now" });
+    if (choice) await finish(await call("clashes", { action: choice === "skip" ? "source" : choice }));
+  } catch (e) { say(e.message, null, true); }
 }
 
 async function go(next) {

@@ -1,10 +1,7 @@
 # Plan: a plan can never hold a conflict
 
-Status (2026-12-10): partly built. Done: the check in `apply_as` and `flip` (`src/clash.rs`), the
-Rename / Skip / Undo all popup, Conflicts moved to All tools, and Move files leaving colliding items
-behind with the reason and a button that renames them all.
-Not built: re-encode extension clashes; a popup after re-indexing; comparing Unicode forms; offering
-to rename the folder around an editing project; asking once for bulk loops; checking whether a
+Status (2026-12-10): built except re-encode extension clashes (an encode never overwrites; it fails
+and is listed), offering to rename the folder around an editing project, and checking whether a
 refused merge leaves you on the other plan.
 
 ## Rule

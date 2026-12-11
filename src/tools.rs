@@ -370,14 +370,16 @@ impl Model<'_> {
         let keep = flag(&a["keep"]);
         // repeated folders first, so the files left over are judged by what they leave behind
         let (mut sets_done, mut sets_left, mut changes) = (Vec::new(), 0, 0);
+        // keeping goes with the files in one change, so a collision is asked about once
+        let mut kept: Vec<Edit> = Vec::new();
         for pair in a["sets"].as_array().into_iter().flatten() {
             let set = number(&pair[0]).ok_or("Unknown id")?;
-            let edits = if keep {
+            if keep {
                 let ids = self.ids_of("SELECT m.node_id FROM folder_members m JOIN nodes n ON n.id=m.node_id AND n.present=1 WHERE m.set_id=?1", set)?;
-                Ok(ids.iter().map(|&i| edit(i, "delete", Some("0"))).collect())
-            } else {
-                self.keep_set(set, number(&pair[1]).ok_or("Unknown id")?)
-            };
+                kept.extend(ids.iter().map(|&i| edit(i, "delete", Some("0"))));
+                continue;
+            }
+            let edits = self.keep_set(set, number(&pair[1]).ok_or("Unknown id")?);
             match edits.and_then(|e| self.apply("user", "Tools: folders", &e)) {
                 Ok(done) => {
                     changes += done.changes;
@@ -392,7 +394,8 @@ impl Model<'_> {
             None => self.tool_rows(&raw(text(a, "under")), a)?.0.into_iter().map(|r| r.0).collect(),
         };
         let (edits, left): (Vec<Edit>, usize) = if keep {
-            (ids.iter().map(|&i| edit(i, "delete", Some("0"))).collect(), 0)
+            kept.extend(ids.iter().map(|&i| edit(i, "delete", Some("0"))));
+            (kept, 0)
         } else {
             let guard = self.guard()?;
             let used: HashSet<i64> = self.ids("SELECT node_id FROM refs")?.into_iter().collect();

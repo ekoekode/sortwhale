@@ -41,9 +41,11 @@ Logic has no proxy or optimized media, so there is much less to gain than with F
 
 Anything not named in these tables is left alone.
 
+A Final Cut library that looks open (`-wal` or `-journal` beside a database) is not slimmed or moved.
+Not tried on a real library. Logic has no such sign, so close projects before applying.
+
 ## Not built
 - A suggested folder for loose projects (`Projects/Final Cut/<year>/`, `Projects/Logic/<year>/`). Projects move only if you or another rule moves them.
-- Skipping a library that looks open (`-wal` or `-journal` beside its database). Close projects before applying.
 - A list before marking of what was held back for a missing original.
 
 ## Needed before real use

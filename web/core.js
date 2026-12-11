@@ -238,19 +238,19 @@ function hold(key, version, text) {
 
 let pageBuild = null;
 // Nothing was saved because two files would end up at one path. Resolves to the choice, or null.
-function askClash(clash) {
+function askClash(clash, { note = "Nothing has changed yet.", skip = "Skip these", cancel = "Undo all", title = "would collide" } = {}) {
   const d = $("ask");
   return new Promise(done => {
     const finish = v => { d.close(); done(v); };
     const first = clash.paths[0] || "";
-    d.replaceChildren(...[h("h2", {}, `${clash.count.toLocaleString()} file${clash.count === 1 ? "" : "s"} would collide`),
-      h("p", { class: "meta clashat" }, `${first}${clash.count > 1 ? ` and ${(clash.count - 1).toLocaleString()} more` : ""} would share a name. Nothing has changed yet.`),
+    d.replaceChildren(...[h("h2", {}, `${clash.count.toLocaleString()} file${clash.count === 1 ? "" : "s"} ${title}`),
+      h("p", { class: "meta clashat" }, `${first}${clash.count > 1 ? ` and ${(clash.count - 1).toLocaleString()} more` : ""} would share a name. ${note}`),
       clash.rename ? h("ul", { class: "clashlist" }, ...clash.renames.map(([from, to]) => h("li", { title: from }, h("span", {}, from.split("/").pop()), h("b", {}, `→ ${to}`))),
         clash.count > clash.renames.length ? h("li", { class: "meta" }, `${(clash.count - clash.renames.length).toLocaleString()} more, numbered the same way`) : null)
         : clash.skip ? h("p", { class: "meta clashat" }, "Files inside an editing project keep their names, so renaming is not offered.") : null,
       h("div", { class: "acts" }, clash.rename ? h("button", { class: "btn pri", onclick: () => finish("rename") }, "Rename") : null,
-        clash.skip ? h("button", { class: "btn", onclick: () => finish("skip") }, "Skip these") : null,
-        h("button", { class: "btn", onclick: () => finish(null) }, "Undo all"))].filter(Boolean));
+        clash.skip ? h("button", { class: "btn", onclick: () => finish("skip") }, skip) : null,
+        h("button", { class: "btn", onclick: () => finish(null) }, cancel))].filter(Boolean));
     d.oncancel = () => done(null);
     d.showModal();
   });

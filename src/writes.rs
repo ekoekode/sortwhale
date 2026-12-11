@@ -10,6 +10,7 @@ use crate::{db, Result};
 
 pub fn changes(route: &str, a: &Value) -> bool {
     matches!(route, "edit" | "flip" | "keep_only" | "keep_folder" | "keep_set" | "protect" | "mark_spare" | "mark_leftovers" | "keep_all" | "keep_set_all" | "apply_page" | "tool_apply" | "tool_recode" | "put_back" | "buckets" | "rules_save" | "rules_run" | "like_apply" | "file_projects" | "suggest_all" | "confirm_deletes" | "rename_skipped" | "arrange")
+        || (route == "clashes" && !text(a, "action").is_empty())
         || (route == "branches" && !text(a, "action").is_empty())
 }
 
@@ -100,6 +101,7 @@ pub fn answer(model: &Model, route: &str, a: &Value) -> Result<Value> {
         "apply_page" => model.apply_page(a),
         "tool_apply" => model.tool_apply(a),
         "tool_recode" => model.tool_recode(a),
+        "clashes" => model.standing_clashes(text(a, "action")),
         "put_back" => {
             let paths: Vec<Vec<u8>> = a["paths"].as_array().into_iter().flatten().filter_map(|p| p.as_str()).map(raw).collect();
             Ok(applied(model.put_back(&paths)?))

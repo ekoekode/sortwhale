@@ -1,6 +1,7 @@
 //! The browsable tree kept in the database: `eff` is each node's effective state, `vd` the
 //! folders with their totals. Only what an edit reaches is recomputed, so millions of files
 //! are never held in memory.
+use unicode_normalization::UnicodeNormalization;
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -109,7 +110,8 @@ fn count(delta: &mut HashMap<i64, Totals>, row: &Counted, sign: i64) {
 /// Names folded for comparing, accents too: the one way used everywhere.
 pub(crate) fn lower(raw: &[u8]) -> Vec<u8> {
     match std::str::from_utf8(raw) {
-        Ok(s) => s.to_lowercase().into_bytes(),
+        // "é" written as one character or two is the same name
+        Ok(s) => s.nfc().collect::<String>().to_lowercase().into_bytes(),
         Err(_) => raw.to_ascii_lowercase(),
     }
 }

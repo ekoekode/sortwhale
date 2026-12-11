@@ -109,5 +109,9 @@ pub fn connect(path: &Path) -> Result<Connection> {
         con.execute("ALTER TABLE nodes ADD COLUMN first_scan INTEGER", [])?;
     }
     con.execute("CREATE INDEX IF NOT EXISTS nodes_first ON nodes(first_scan) WHERE first_scan IS NOT NULL", [])?;
+    // the folder tree keeps folded names: build it again once when the folding changes
+    if !con.prepare("SELECT 1 FROM meta WHERE key='folding' AND value='nfc'")?.exists([])? {
+        con.execute_batch("DELETE FROM meta WHERE key='built'; INSERT OR REPLACE INTO meta(key,value) VALUES ('folding','nfc');")?;
+    }
     Ok(con)
 }

@@ -284,6 +284,11 @@ fn blockers(model: &Model, line: i64) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Is `path` the folder itself, or something in it?
+fn within(path: &[u8], folder: &[u8]) -> bool {
+    path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+}
+
 /// Separate the moves that can be made from those with something in the way, by the index and by
 /// what is on disk now.
 fn apart(con: &Connection, moves: Vec<Move>) -> Result<(Vec<Move>, Vec<Skip>)> {
@@ -305,12 +310,25 @@ fn apart(con: &Connection, moves: Vec<Move>) -> Result<(Vec<Move>, Vec<Skip>)> {
     }
     let disk = root(con).ok();
     let bin = below(&db::folders(con)?.1).0;
+    // a library the app has open is not moved, nor anything in or around it
+    let open: Vec<Vec<u8>> = match &disk {
+        Some(r) => con
+            .prepare("SELECT path FROM nodes WHERE present=1 AND kind='dir' AND lower(CAST(name AS TEXT)) LIKE '%.fcpbundle'")?
+            .query_map([], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|l| moves.iter().any(|m| within(&m.src, l) || within(l, &m.src)) && crate::slim::looks_open(&join(r, l)))
+            .collect(),
+        None => Vec::new(),
+    };
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
     let (mut go, mut skipped) = (Vec::new(), Vec::new());
     for m in moves {
         let key = lower(&m.dst);
         let blocked = above(&key).find(|f| files_there.contains(*f)).map(name);
-        let (reason, renamable) = if let Some(file) = blocked {
+        let (reason, renamable) = if open.iter().any(|l| within(&m.src, l) || within(l, &m.src)) {
+            ("A Final Cut library here looks open. Close it, then move again".to_string(), false)
+        } else if let Some(file) = blocked {
             (format!("A file is where a folder has to go: {file}"), false)
         } else if key.starts_with(&below(&lower(&m.src)).0) {
             ("A folder would move into itself".to_string(), false)

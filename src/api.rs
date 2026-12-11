@@ -364,6 +364,7 @@ fn answer(model: &Model, route: &str, a: &Value) -> Result<Value> {
                 model.pile(&raw(text(a, "path")))?
             }
         }
+        "clashes" => model.standing_clashes("")?,
         "conflicts" => {
             let active = model.hits(&filter(a))?;
             model.collisions(active)?

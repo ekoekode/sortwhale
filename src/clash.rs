@@ -5,10 +5,12 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use rusqlite::OptionalExtension;
+use serde_json::{json, Value};
 
 use crate::browse::name;
 use crate::organize::package_of;
 use crate::plan::{enc, Edit, Key, Model, Said};
+use crate::tree::lower;
 use crate::Result;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -106,18 +108,19 @@ impl Model<'_> {
     pub(crate) fn weigh_clash(&self, new: &[Hit], old: &HashMap<i64, (Vec<u8>, bool)>) -> Result<Found> {
         // the ones this change brought there; one already in place is left alone
         let came: Vec<&Hit> = new.iter().filter(|h| old.get(&h.0).is_some_and(|was| *was != (h.1.clone(), h.2))).collect();
-        let settled: HashSet<String> = new.iter().filter(|h| !came.iter().any(|c| c.0 == h.0)).map(|h| name(&h.1).to_lowercase()).collect();
-        let mut met: HashSet<String> = HashSet::new();
+        let arriving: HashSet<i64> = came.iter().map(|h| h.0).collect();
+        let settled: HashSet<Vec<u8>> = new.iter().filter(|h| !arriving.contains(&h.0)).map(|h| lower(&h.1)).collect();
+        let mut met: HashSet<Vec<u8>> = HashSet::new();
         let movers: Vec<&Hit> = came
             .iter()
             .copied()
             // where two arrive at an empty place, the first keeps the name
             .filter(|h| {
-                let key = name(&h.1).to_lowercase(); // as the tree folds names, accents too
+                let key = lower(&h.1); // as the tree folds names
                 settled.contains(&key) || !met.insert(key)
             })
             .collect();
-        let mut taken: HashSet<(i64, String)> = HashSet::new();
+        let mut taken: HashSet<(i64, Vec<u8>)> = HashSet::new();
         let mut renamed = Vec::new();
         let mut packaged = false;
         let mut exists = self.con.prepare("SELECT 1 FROM eff WHERE pdir=?1 AND lname=?2")?;
@@ -127,8 +130,8 @@ impl Model<'_> {
             let pdir: i64 = self.con.query_row("SELECT pdir FROM eff WHERE id=?1", [id], |r| r.get(0))?;
             for n in 2.. {
                 let fresh = numbered(leaf, n);
-                let lower = name(&fresh).to_lowercase();
-                if !exists.exists(rusqlite::params![pdir, lower.as_bytes()])? && taken.insert((pdir, lower)) {
+                let folded = lower(&fresh);
+                if !exists.exists(rusqlite::params![pdir, folded])? && taken.insert((pdir, folded)) {
                     renamed.push((*id, if folder.is_empty() { fresh } else { [folder, b"/", &fresh].concat() }));
                     break;
                 }
@@ -150,6 +153,35 @@ impl Model<'_> {
             can_skip: !movers.is_empty(),
         };
         Ok(Found { movers: movers.iter().map(|h| h.0).collect(), renamed, report })
+    }
+
+    /// Clashes already in the plan, which a new index can bring: report them, or settle them by
+    /// renaming what was planned to go there, or leaving it in Source.
+    pub fn standing_clashes(&self, action: &str) -> Result<Value> {
+        self.refresh()?;
+        let new = self.clashing()?;
+        let mut path = self.con.prepare("SELECT path FROM nodes WHERE id=?1")?;
+        let mut old = HashMap::new();
+        for hit in &new {
+            old.insert(hit.0, (path.query_row([hit.0], |r| r.get::<_, Vec<u8>>(0))?, false));
+        }
+        let found = self.weigh_clash(&new, &old)?;
+        let applied = match action {
+            "rename" if found.report.can_rename => {
+                let edits: Vec<Edit> = found.renamed.iter().map(|(id, to)| crate::plan::edit(*id, "dest", Some(&enc(to)))).collect();
+                self.apply("user", "Rename clashing files", &edits)?
+            }
+            "source" if found.report.can_skip => {
+                let paths: Vec<Vec<u8>> = found.movers.iter().filter_map(|id| old.remove(id)).map(|(p, _)| p).collect();
+                self.put_back(&paths)?
+            }
+            "" => {
+                let c = found.report;
+                return Ok(json!({ "count": c.count, "paths": c.paths, "renames": c.renames, "rename": c.can_rename, "skip": c.can_skip }));
+            }
+            _ => return Err("That cannot be done for these files".into()),
+        };
+        Ok(json!({ "changes": applied.changes, "change_set": applied.change_set }))
     }
 
     /// Change what is about to be saved as chosen, or give back the refusal. Call after the

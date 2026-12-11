@@ -958,7 +958,7 @@ dialog.treebox .treenew input{flex:1;min-width:0}
 .toolsrow .meta{text-align:right;white-space:nowrap}
 .splitbar{height:6px;border-radius:3px;background:#4a4a52;overflow:hidden}
 .splitbar i{display:block;height:100%;background:var(--c)}
-.clashat{white-space:normal;word-break:break-all;margin:0 0 6px}
+.clashat{white-space:normal;overflow-wrap:anywhere;margin:0 0 6px}
 .clashlist{list-style:none;margin:8px 0;padding:0;max-height:220px;overflow:auto;font-size:12.5px}
 .clashlist li{display:flex;justify-content:space-between;gap:12px;padding:2px 0}
 .clashlist span,.clashlist b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}

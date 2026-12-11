@@ -181,7 +181,7 @@ impl Runner {
         if moves.is_empty() {
             return Err(match skipped.len() {
                 0 => "Nothing to move".into(),
-                n => format!("Nothing to move: all {n} would collide. See the skipped list.").into(),
+                n => format!("Nothing to move: all {n} would be left out. See the skipped list.").into(),
             });
         }
         if !writable(&executor::root(con)?) {

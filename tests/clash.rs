@@ -112,3 +112,47 @@ fn what_the_agent_queues_may_not_collide_either() {
     let done = m.apply("claude", "tidy", &[edit(node(&con, "c/free.txt"), "dest", Some(&enc(b"a/free.txt")))]).unwrap();
     assert_eq!((done.changes, branches(), at(&con, "c/free.txt").as_str()), (1, 1, "c/free.txt"), "queued, the plan untouched");
 }
+
+#[test]
+fn a_clash_already_in_the_plan_can_be_renamed_or_left_in_source() {
+    for (action, expect) in [("rename", "a/Clip (2).mov"), ("source", "b/Clip.mov")] {
+        let con = site(&format!("standing-{action}"));
+        let m = Model::over(&con);
+        // as after a new index: saved without anyone being asked
+        m.apply("user", "move", &[edit(node(&con, "b/Clip.mov"), "dest", Some(&enc(b"a/Clip.mov")))]).unwrap();
+        let found = m.standing_clashes("").unwrap();
+        assert_eq!((found["count"].as_i64(), found["skip"].as_bool()), (Some(1), Some(true)), "{found}");
+        m.standing_clashes(action).unwrap();
+        assert_eq!((at(&con, "b/Clip.mov").as_str(), at(&con, "a/clip.mov").as_str(), colliding(&con)), (expect, "a/clip.mov", 0));
+    }
+}
+
+#[test]
+fn the_same_accent_written_two_ways_is_one_name() {
+    let con = site("forms");
+    let m = Model::over(&con);
+    m.apply("user", "one", &[edit(node(&con, "c/free.txt"), "dest", Some(&enc("a/caf\u{e9}.mov".as_bytes())))]).unwrap();
+    let _choice = choose("");
+    let two = [edit(node(&con, "b/other.mov"), "dest", Some(&enc("a/cafe\u{301}.mov".as_bytes())))];
+    assert!(m.apply("user", "two", &two).unwrap_err().downcast_ref::<Clash>().is_some());
+}
+
+#[test]
+fn an_open_final_cut_library_is_not_moved() {
+    let base = std::env::temp_dir().join(format!("sortwhale-c-{}-open", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let library = base.join("share/Show.fcpbundle");
+    fs::create_dir_all(&library).unwrap();
+    fs::write(library.join("CurrentVersion.flexolibrary"), "db").unwrap();
+    let (con, root) = scan::open(&base.join("share"), &base.join("c.db")).unwrap();
+    scan::scan(&con, &root, &HashSet::new(), &mut |_| Ok(())).unwrap();
+    analyze::find_candidates(&con).unwrap();
+    let m = Model::new(&con).unwrap();
+    m.apply("user", "move", &[edit(node(&con, "Show.fcpbundle"), "dest", Some(&enc(b"Projects/Show.fcpbundle")))]).unwrap();
+    assert!(!sortwhale::slim::looks_open(&library));
+    // opened after indexing: the disk is what counts
+    fs::write(library.join("CurrentVersion.flexolibrary-wal"), "").unwrap();
+    assert!(sortwhale::slim::looks_open(&library));
+    let (moves, _, skipped) = sortwhale::executor::planned(&m).unwrap();
+    assert_eq!((moves.len(), skipped.len()), (0, 1));
+}
