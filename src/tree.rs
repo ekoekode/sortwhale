@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS vd (
   candidate INTEGER DEFAULT 0, verified INTEGER DEFAULT 0, private INTEGER DEFAULT 0,
   conflict INTEGER DEFAULT 0, dsize INTEGER DEFAULT 0, dupsize INTEGER DEFAULT 0, UNIQUE (side, path));
 ";
+/// Edits reaching more files than this are applied by building the tree again.
+const REBUILD_FROM: usize = 20_000;
 const INDEXES: [(&str, &str); 11] = [
     ("eff_dele", "eff(dele) WHERE dele=1"),
     ("eff_conflict", "eff(conflict) WHERE conflict=1"),
@@ -371,18 +373,38 @@ impl Model<'_> {
     /// Recompute nodes after an edit. `deep`: ids whose contents are affected too.
     pub(crate) fn update(&self, deep: &HashSet<i64>, shallow: &HashSet<i64>) -> Result<()> {
         let mut wanted: HashSet<i64> = deep.union(shallow).copied().collect();
+        // a folder inside another that is read anyway needs no second look at what it holds
+        let mut tops: Vec<Vec<u8>> = Vec::new();
         for &id in deep {
             let found: Option<(Vec<u8>, bool)> = self
                 .con
                 .query_row("SELECT path,kind='dir' FROM nodes WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()?;
-            let Some((path, true)) = found else { continue };
-            let (low, high) = if path.is_empty() { (Vec::new(), vec![0xff; 8]) } else { below(&path) };
+            if let Some((path, true)) = found {
+                tops.push(path);
+            }
+        }
+        tops.sort();
+        let mut kept: Vec<Vec<u8>> = Vec::new();
+        for path in tops {
+            let inside = kept.last().is_some_and(|k| k.is_empty() || (path.starts_with(k) && path.get(k.len()) == Some(&b'/')));
+            if !inside {
+                kept.push(path);
+            }
+        }
+        let everything = self.con.query_row("SELECT COALESCE(MAX(id),0) FROM eff", [], |r| r.get::<_, i64>(0))? as usize;
+        for path in &kept {
+            let (low, high) = if path.is_empty() { (Vec::new(), vec![0xff; 8]) } else { below(path) };
             let mut q = self.con.prepare_cached("SELECT id FROM nodes WHERE present=1 AND path>=?1 AND path<?2")?;
             for child in q.query_map(params![low, high], |r| r.get(0))? {
                 wanted.insert(child?);
             }
+            // so much changes that building it again, with the indexes made once at the end, is faster
+            if wanted.len() > REBUILD_FROM && wanted.len() * 4 > everything {
+                return self.rebuild();
+            }
         }
+
         let mut nodes = Vec::new();
         let mut read = self.con.prepare_cached(&format!("{NODE} WHERE n.present=1 AND n.id=?1"))?;
         for id in wanted {
